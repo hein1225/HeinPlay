@@ -17,34 +17,33 @@ import 'video_render_mode.dart';
 ///   兼容性最稳，与 Android 版默认走 ExoPlayer 的策略保持一致；mpv 保留作
 ///   非标准源 / 自签证书 / 硬解偏好用户的备选。
 ///
-/// 🔴 2026-10-06：fvp（libmdk/ffmpeg）已从鸿蒙侧彻底移除。
+/// 🔴 2026-10-06：原 libmdk/ffmpeg 后端已从鸿蒙侧彻底移除。
 /// mpv-arkts 在真机验证通过：硬解 ohcodec + ohaudio + 纹理出画，点播/直播均正常，
-/// 已接管 fvp 全部角色（含此前 fvp 唯一优势的「非标准源/自签证书兼容」，
+/// 已接管全部播放角色（含此前该内核唯一优势的「非标准源/自签证书兼容」，
 /// 现由 mpv 的 `tls_verify=0` 等价项 + 去广告代理承担）。
 ///
 /// 鸿蒙可用后端（[availableBackends]）：
 /// - [avplayer]：**默认**，系统原生 AVPlayer，起播快、兼容性最稳。
 /// - [mpv]：备选，基于 @mpv-ohos/mpv-arkts 的 libmpv 封装，硬解、续播语义正确。
 ///
-/// [PlayerBackendType] 枚举保留 `exo` / `vlc` / `fvp` 三个值，用途仅为：
+/// [PlayerBackendType] 枚举保留 `exo` / `vlc` 两个值，用途仅为：
 /// 1. 兼容用户历史保存的设置字符串（`PlayerBackendType.values.firstWhere` 解析）；
 /// 2. 让既有 UI / 远端控制页面的 switch 分支无需改动即可编译。
-/// 但 [create] 对这三个值一律回落到 [mpv]（见 create 的归一化与 availableBackends）。
+/// 但 [create] 对这两个值一律回落到 [avplayer]（见 create 的归一化与 availableBackends）。
 class PlayerBackendFactory {
   /// 在 HarmonyOS 上注册 avplayer（video_player_ohos），使其接管
   /// `VideoPlayerPlatform.instance`（供 avplayer 后端使用）。
   ///
-  /// mpv / erika 后端不经 video_player 体系，无需切换平台实现。
-  /// 历史上 fvp 也需抢回该实例（无条件覆盖），现已随 fvp 移除而删除该分支。
+  /// mpv 后端不经 video_player 体系，无需切换平台实现。
   ///
   /// 因此本方法绝不能像过去那样在 [create] 开头无条件调用 —— 那样 AVPlayer 后端
   /// 把 `VideoPlayerPlatform.instance` 切到指定后端对应的实现。
   ///
   /// 背景：仅 avplayer 后端依赖 `video_player` 体系（经 video_player_ohos 提供
   /// `OhosVideoPlayer` 平台实现）；mpv 经 @mpv-ohos/mpv-arkts 原生层独立渲染，
-  /// erika 自成一套播放器体系，二者都不碰 `VideoPlayerPlatform.instance`。
+  /// 二者都不碰 `VideoPlayerPlatform.instance`。
   ///
-  /// fvp 已移除，故不再有「两个插件抢 instance」的冲突；选 avplayer 时只需确保
+  /// 因此不再有「两个插件抢 instance」的冲突；选 avplayer 时只需确保
   /// instance 是 `OhosVideoPlayer`（若当前不是，重新注册一次把它设回去）。
   static void _ensurePlatformFor(PlayerBackendType type) {
     if (Platform.operatingSystem != 'ohos') return;
@@ -57,10 +56,9 @@ class PlayerBackendFactory {
       case PlayerBackendType.mpv:
         // mpv 不依赖 video_player 体系，无需切换平台实现。
         break;
-      case PlayerBackendType.fvp:
       case PlayerBackendType.exo:
       case PlayerBackendType.vlc:
-        // 历史设置值（fvp 已移除，exo/vlc 鸿蒙不可用）。create 的归一化会把它们
+        // 历史设置值（exo/vlc 鸿蒙不可用）。create 的归一化会把它们
         // 落到 avplayer（默认后端），故此处必须按 avplayer 准备平台实现。
         if (VideoPlayerPlatform.instance is! OhosVideoPlayer) {
           OhosVideoPlayer.registerWith();
@@ -73,11 +71,11 @@ class PlayerBackendFactory {
     PlayerBackendType type, {
     VideoRenderMode? renderMode,
   }) {
-    // fvp / exo / vlc 均已不可用于鸿蒙（fvp 已移除、exo/vlc 鸿蒙无运行时），
-    // 一律回落到 **avplayer**（默认后端）。归一化须在切换平台实现**之前**完成，
+    // exo / vlc 均不可用于鸿蒙（鸿蒙无运行时），一律回落到 **avplayer**
+    // （默认后端）。归一化须在切换平台实现**之前**完成，
     // 否则会按未回落的type去选错后端。
     final effective = switch (type) {
-      PlayerBackendType.fvp || PlayerBackendType.exo || PlayerBackendType.vlc =>
+      PlayerBackendType.exo || PlayerBackendType.vlc =>
         PlayerBackendType.avplayer,
       _ => type,
     };
@@ -88,7 +86,6 @@ class PlayerBackendFactory {
     _ensurePlatformFor(effective);
     final backend = switch (effective) {
       PlayerBackendType.avplayer ||
-      PlayerBackendType.fvp ||
       PlayerBackendType.exo ||
       PlayerBackendType.vlc =>
         AvPlayerBackend(),

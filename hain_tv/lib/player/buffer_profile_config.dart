@@ -37,7 +37,7 @@ class BufferProfileConfig {
   int get avpBufferMb => ((exoMaxBufferMs / 1000) * avpBufferScale).round();
 
   /// VLC（libvlc）的网络/文件缓存毫秒数，对应 `--network-caching` /
-  /// `--file-caching`。与 exo、fvp 一样由用户的「缓冲模式」设置驱动。
+  /// `--file-caching`。与 exo 一样由用户的「缓冲模式」设置驱动。
   final int vlcCachingMs;
 
   const BufferProfileConfig({

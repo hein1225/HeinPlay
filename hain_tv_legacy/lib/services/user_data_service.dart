@@ -9,13 +9,15 @@ enum DoubanDataSource { direct, cdnTencent, cdnAliyun, corsProxy }
 /// 播放后端枚举。
 ///
 /// 【tvLegacy mpv-only】本工程实际只有 [mpv] 可用（见
-/// `player_backend_factory.dart`，fvp 已摘除）。保留 [exo] / [fvp] / [vlc]
-/// 三个历史值的原因：
-/// 1. 用户历史设置里可能存有 `"fvp"` / `"exo"` / `"vlc"` 字符串，
-///    [UserDataService.getPlayerBackend] 等用 `PlayerBackendType.values.firstWhere`
-///    解析，枚举缺值会直接落到 orElse 分支；保留可让「自动纠正并写回」逻辑可追踪。
-/// 2. 既有 UI / 远端控制页面的 switch 分支无需改动即可继续编译。
-enum PlayerBackendType { exo, fvp, vlc, mpv }
+/// `player_backend_factory.dart`）。枚举只保留 `exo` / `vlc` 两个历史值与 [mpv]：
+/// - `exo` / `vlc` 对应主工程历史后端，tvLegacy 无运行时，仅作占位以免
+///   既有 UI / 远控页面的 switch 分支散落各处；任何取值最终都会被
+///   「读取侧强制纠正为 mpv」收敛。
+/// - 原先的 `fvp`（libmdk/ffmpeg）已随工程整体移除，**枚举成员已删除**；
+///   老用户 prefs 里可能仍存字符串 `"fvp"`，该历史值由
+///   [UserDataService._legacyFvpBackendName] 字面量常量识别，
+///   升级后一律纠正为 mpv（见 [UserDataService.migratePlayerBackendToMpv]）。
+enum PlayerBackendType { exo, vlc, mpv }
 
 enum BufferProfile { standard, enhanced, power, lowLatency }
 
@@ -66,6 +68,12 @@ class UserDataService {
   static const String _m3u8ProxyUrlKey = 'm3u8_proxy_url';
   static const String _hardwareDecodingKey = 'hardware_decoding';
   static const String _bufferProfileKey = 'buffer_profile';
+  // 搜索结果聚合：按「标题 + 年份」把同一部影片的多源结果合并成一条卡片。
+  // 默认开启；关闭后完全回到「每源一条」的旧行为。
+  static const String _aggregateSearchKey = 'aggregate_search';
+  // 详情页首段预取（1.4.2 F1）：从播放记录进入详情页时，提前预取首段分片。
+  // 默认开启；关闭后完全回到 1.4.1 行为。
+  static const String _precacheOnDetailKey = 'precache_on_detail';
 
   // 直播设置
   static const String _lunaTvLiveEnabledKey = 'lunatv_live_enabled';
@@ -173,8 +181,16 @@ class UserDataService {
     final primary = await getServerUrl();
     final backup = await getBackupServerUrl();
     final selected = await getLastSelectedServerUrl();
-    final effective = selected ?? primary ?? '';
-    if (effective.isEmpty) return 'internet';
+    // 🔴 2026-11-07：取值优先级必须与 ConnectivityService._checkConnection() **完全一致**：
+    //   selected（测速/手动选中的地址）→ primary（互联网服务器）→ backup（局域网服务器）。
+    // 【原来的 bug】effective 只取了 selected ?? primary ?? ''，漏了 backup 兜底 ——
+    //   用户只配置了「局域网服务器地址」时（IP 会话迁移到 backup 槽位），
+    //   effective 为空 ⇒ 直接返回 'internet' ⇒ 状态栏一直显示「互联网已连接」，
+    //   而实际连的是局域网服务器。
+    final effective = (selected != null && selected.trim().isNotEmpty)
+        ? selected
+        : (primary != null && primary.trim().isNotEmpty) ? primary : backup;
+    if (effective.trim().isEmpty) return 'internet';
 
     String normalize(String url) {
       return url.trim().toLowerCase().replaceAll(RegExp(r'/+$'), '');
@@ -182,7 +198,18 @@ class UserDataService {
 
     final normalized = normalize(effective);
     final normalizedBackup = normalize(backup);
+    // 与局域网服务器地址一致 ⇒ 局域网。
     if (normalizedBackup.isNotEmpty && normalized == normalizedBackup) {
+      return 'lan';
+    }
+    // 没有配置局域网地址、但生效地址是 IP ⇒ 局域网（局域网地址本质上就是 IP）。
+    if (normalizedBackup.isEmpty && isIpAddress(effective)) {
+      return 'lan';
+    }
+    // 🔴🔴 2026-11-08：生效地址落在**私有网段** ⇒ 局域网（不看槽位）。
+    //   覆盖「用户把局域网 IP 直接填进互联网服务器输入框 / 旧数据留在主槽位」
+    //   的场景，否则状态栏会把局域网连接显示成「互联网服务器已连接」。
+    if (isLanAddress(effective)) {
       return 'lan';
     }
     return 'internet';
@@ -360,11 +387,11 @@ class UserDataService {
       }
     }
 
-    // 播放后端升级迁移（fvp -> mpv）：必须早于任何读取播放后端的逻辑，
+    // 播放后端升级迁移（历史后端 -> mpv）：必须早于任何读取播放后端的逻辑，
     // 因此放在此处（迁移总入口）而非各页面 initState。
     await migratePlayerBackendToMpv();
 
-    // 直播默认后端迁移（ExoPlayer -> fvp），独立于账号迁移。
+    // 直播默认后端迁移（历史默认值），独立于账号迁移。
     await migrateLivePlayerBackendDefault();
   }
 
@@ -388,6 +415,45 @@ class UserDataService {
     }
 
     return (internet: primaryUrl, lan: backupUrl);
+  }
+
+  /// 判断地址是否属于**局域网私有网段**。
+  ///
+  /// 【为什么需要单独判定】局域网服务器地址有两个来源：
+  ///   ① 登记在「局域网服务器」槽位（backup）；
+  ///   ② 用户只配了一个地址，直接填进「互联网服务器」输入框（此时被 IP 归类
+  ///      规则搬到 backup，但**旧数据/迁移前数据**仍可能留在主槽位）。
+  /// 只按槽位判定会漏掉 ② ⇒ 状态栏把局域网连接显示成「互联网服务器已连接」
+  /// （2026-11-08 用户实测反馈）。
+  ///
+  /// 判定范围：10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8、
+  /// 169.254.0.0/16，以及 IPv6 的 ::1 与 fc00::/7（ULA）。
+  static bool isLanAddress(String url) {
+    final raw = url.trim();
+    if (raw.isEmpty) return false;
+    var host = raw;
+    try {
+      final parsed = Uri.parse(raw);
+      if (parsed.host.isNotEmpty) host = parsed.host;
+    } catch (_) {
+      // 非法 URI ⇒ 直接按原串判定。
+    }
+    final ipv4 = RegExp(
+      r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$',
+    ).firstMatch(host);
+    if (ipv4 != null) {
+      final a = int.tryParse(ipv4.group(1)!) ?? -1;
+      final b = int.tryParse(ipv4.group(2)!) ?? -1;
+      if (a == 10 || a == 127) return true;
+      if (a == 172 && b >= 16 && b <= 31) return true;
+      if (a == 192 && b == 168) return true;
+      if (a == 169 && b == 254) return true;
+      return false;
+    }
+    final h = host.toLowerCase();
+    if (h == '::1') return true;
+    if (h.startsWith('fc') || h.startsWith('fd')) return true;
+    return false;
   }
 
   /// 判断服务器地址的主机部分是否为 IPv4/IPv6 地址。
@@ -480,16 +546,26 @@ class UserDataService {
   /// 故在此以常量复述，改动时两处必须同步。
   static const PlayerBackendType _onlyAvailableBackend = PlayerBackendType.mpv;
 
+  /// 历史后端名 "fvp"（libmdk/ffmpeg，已整体移除）。
+  /// 老用户 prefs 可能仍存该值，升级后一律纠正为 mpv。
+  ///
+  /// 该后端已不在 [PlayerBackendType] 枚举里，只能以字面量常量表达；
+  /// 读取与迁移路径都据此识别老值。
+  static const String _legacyFvpBackendName = 'fvp';
+
   /// 解析已保存的后端字符串；**任何历史值（null / fvp / exo / vlc）一律
   /// 纠正为 mpv**。
   ///
   /// 这是「升级强制切 mpv」的读取侧兜底：即使迁移函数 [migratePlayerBackendToMpv]
   /// 因故未执行（例如 prefs 被外部工具写回旧值），读取路径也不会把用户留在
-  /// 「选了 fvp 但工程里没有 fvp」的坏状态。
+  /// 「选了已移除后端」的坏状态。
   ///
   /// [name] 仅用于文档意图，不参与判定 —— 保留形参是为了让调用点
   /// 读起来仍是「解析这个存储值」，避免后续有人误以为可以直接返回它。
   static PlayerBackendType _resolveStoredBackend(String? name) {
+    // 🔴 历史值优先判定：老用户 prefs 里可能仍存 "fvp"（该后端已移除），
+    //   必须先于枚举名匹配处理，否则老值会落到下面的兜底分支。
+    if (name == _legacyFvpBackendName) return _onlyAvailableBackend;
     return _onlyAvailableBackend;
   }
 
@@ -516,8 +592,9 @@ class UserDataService {
   /// 因此几乎人人都是这个值），若不迁移，设置页会显示一个本工程根本没有的后端。
   ///
   /// 与主工程历史上的「尊重用户选择」式迁移不同，这里**必须强制覆盖**：
-  /// 因为 mpv 是本工程唯一存在的后端，保留 `"fvp"` 不是「尊重选择」而是坏数据。
-  /// 覆盖范围：
+  /// 因为 mpv 是本工程唯一存在的后端，保留老值不是「尊重选择」而是坏数据。
+  /// 覆盖范围（对 [PlayerBackendType] 里的任何历史值一视同仁，
+  /// 包括 [_legacyFvpBackendName] 代表的 "fvp"）：
   /// 1. 全局点播后端 `player_backend`；
   /// 2. 全局直播后端 `live_player_backend`；
   /// 3. 所有单视频级后端 `per_video_player_backend_*`（旧版可能逐个记过 fvp）。
@@ -530,6 +607,8 @@ class UserDataService {
     final prefs = await SharedPreferences.getInstance();
     if (prefs.getBool(_mpvMigrationKey) ?? false) return;
 
+    // 无论当前存的是历史 "fvp"（[_legacyFvpBackendName]）还是其它历史值，
+    // 一律覆盖为 mpv。
     await prefs.setString(_playerBackendKey, _onlyAvailableBackend.name);
     await prefs.setString(_livePlayerBackendKey, _onlyAvailableBackend.name);
 
@@ -546,10 +625,12 @@ class UserDataService {
     await prefs.setBool(_mpvMigrationKey, true);
   }
 
-  /// 直播默认后端历史迁移：曾把 Android 默认从 ExoPlayer 迁到 fvp，
-  /// 现又改回 ExoPlayer（见 [_platformDefaultLiveBackend]）。本迁移仅保证只执行一次，
-  /// 不再强制改动用户的已保存选择——无保存项的用户会自然落到新的 ExoPlayer 默认，
-  /// 曾手动选 fvp 的用户保持不变（尊重其选择）。
+  /// 直播默认后端历史迁移：旧版本曾多次调整过 Android 的直播默认后端。
+  /// 本迁移仅保证只执行一次，不再强制改动用户的已保存选择——
+  /// 无保存项的用户会自然落到当前默认，已保存过的用户保持不变（尊重其选择）。
+  ///
+  /// 注意：[_livePlayerBackendMigratedKey] 的字面值是历史 prefs 键名，
+  /// 改名会导致该迁移对已迁移过的用户再执行一次，故**保持原样**。
   static const String _livePlayerBackendMigratedKey =
       'live_player_backend_migrated_to_fvp';
 
@@ -670,6 +751,37 @@ class UserDataService {
     return prefs.getBool(_hardwareDecodingKey) ?? true;
   }
 
+  /// 搜索结果聚合开关（1.4.2 新增，F2）。
+  ///
+  /// 默认开启：同一部影片（标题 + 年份相同）的多个来源合并为一条结果卡片，
+  /// 进入详情页后可切换不同源。关闭后完全回到「每源一条」的旧行为。
+  static Future<bool> getAggregateSearch() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_aggregateSearchKey) ?? true;
+  }
+
+  static Future<void> saveAggregateSearch(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_aggregateSearchKey, enabled);
+  }
+
+  /// 详情页首段预取开关（1.4.2 新增，F1）。
+  ///
+  /// 默认开启：从播放记录进入详情页时，提前预取该源的首段分片，
+  /// 点播放时起播更快。关闭后不做任何预取请求。
+  static Future<bool> getPrecacheOnDetail() async {
+    final prefs = await SharedPreferences.getInstance();
+    // 🔴🔴🔴 2026-11-06：**默认关闭**「详情页首段预取」。
+    //   用户明确要求：详情页预载改为默认关闭（用户可自行在设置里打开）。
+    //   ⚠️ 只改**默认值**（未写过该项的用户生效）；已写过 true/false 的用户保持原值。
+    return prefs.getBool(_precacheOnDetailKey) ?? false;
+  }
+
+  static Future<void> savePrecacheOnDetail(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_precacheOnDetailKey, enabled);
+  }
+
   static Future<void> saveBufferProfile(BufferProfile profile) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_bufferProfileKey, profile.index);
@@ -781,6 +893,25 @@ class UserDataService {
     await prefs.setString(_perVideoBackendKey(source, id), type.name);
   }
 
+  /// 🔴 2026-11-04（1.4.2）读取「按视频保存的后端」的**原始值**（未保存过返回 null）。
+  ///
+  /// 与 [getPlayerBackendForVideo] 的区别：后者在未保存时返回 fallback（平台默认），
+  /// 无法区分「用户明确选了 X」与「从没选过」；
+  /// 而「继续播放」需要这个区分 —— 没选过时应当**沿用播放记录里上次用的后端**。
+  static Future<PlayerBackendType?> getStoredPlayerBackendForVideo(
+    String source,
+    String id,
+  ) async {
+    if (source.isEmpty || id.isEmpty) return null;
+    final prefs = await SharedPreferences.getInstance();
+    final name = prefs.getString(_perVideoBackendKey(source, id));
+    if (name == null || name.isEmpty) return null;
+    for (final e in PlayerBackendType.values) {
+      if (e.name == name) return e;
+    }
+    return null;
+  }
+
   static Future<PlayerBackendType> getPlayerBackendForVideo(
     String source,
     String id, {
@@ -788,7 +919,7 @@ class UserDataService {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final name = prefs.getString(_perVideoBackendKey(source, id));
-    // 单视频级设置同样强制收敛到 mpv（旧版可能存了 fvp）。
+    // 单视频级设置同样强制收敛到 mpv（旧版可能存了已移除的历史后端）。
     return _resolveStoredBackend(name);
   }
 

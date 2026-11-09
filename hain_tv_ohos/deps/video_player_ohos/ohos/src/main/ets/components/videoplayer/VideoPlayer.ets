@@ -86,6 +86,28 @@ export class VideoPlayer {
   private playTime: number = 0;
   private bufferTimeTemp: number = 0;
 
+  /// 🔴🔴🔴 2026-11-06 新增（HeinPlay 本地 fork，**方案 A**）：
+  /// 本地 m3u8 播放列表的**文件描述符**。
+  ///
+  /// 【为什么需要】
+  /// 鸿蒙官方《使用AVPlayer设置播放URL(ArkTS)》"情况四/五"明确支持
+  /// 「通过本地 m3u8 文件播放在线流媒体资源」，但**必须**走：
+  ///   createMediaSourceWithUrl(fdUrl, headers)
+  ///   + mediaSource.setMimeType(media.AVMimeTypes.APPLICATION_M3U8)
+  ///   + avPlayer.setMediaSource(mediaSource, strategy)
+  ///
+  /// ⚠️ 而 `avPlayer.url = "fd://N"` 走的是**本地 demuxer 管线**，
+  /// 不做 m3u8 解析（MIME type 正是 HLS 解析器的开关）⇒ 播不了。
+  ///
+  /// 【为什么需要长期持有 fd】
+  /// `setMediaSource` 是异步的，媒体服务会在之后异步读取该 fd；
+  /// 若在 setMediaSource 返回前就 closeSync，会读到已关闭的 fd。
+  /// ⇒ 保持 fd 打开，直到下一次 setMediaSource 或 release。
+  private localM3u8Fd: number | null = null;
+
+  /// 🔴 2026-11-06：本地 m3u8 的**文件路径**（用于重开时复用 fd）。
+  private localM3u8Path: string | null = null;
+
   /// 🔴 2026-09-28 新增：缓冲条显示区间起点（毫秒）。
   ///
   /// 【为什么需要】AVPlayer 续播定位后，播放列表实际是从记录点开始拉的，
@@ -176,11 +198,11 @@ export class VideoPlayer {
   /// 跳到播放记录处，用户看到「每次起播闪一下开头」。
   ///
   /// 【日志证据】真机 hilog（2026-09-28 17:51:23，后端=avplayer）：
-  ///   [FVP-DIAG] seek target=1209000ms before=0ms after=1209000ms
+  ///   [AVP-DIAG] seek target=1209000ms before=0ms after=1209000ms
   /// `before=0ms` 说明 seek 发起那一刻播放位置仍是 0（片头）。
   ///
-  /// 【为什么 fvp 没有此问题】fvp 走 libmdk 独立路径（prepare 时直接带续播点开流），
-  /// 不经过 AVPlayer 插件，故天然不会闪开头 —— 这正是「fvp 不闪、avp 闪」的根因。
+  /// 【为什么 mpv 没有此问题】mpv 走独立路径（加载时即带续播点开流），
+  /// 不经过 AVPlayer 插件，故天然不会闪开头 —— 这正是「mpv 不闪、avp 闪」的根因。
   private pendingInitialized: boolean = false;
 
   /// 🔴 2026-10-24（HeinPlay 本地 fork）：起播定位 seek 的**目标位置**。
@@ -313,7 +335,36 @@ export class VideoPlayer {
       await this.bindState();
 
       /// 同时使用avPlayer.url和avPlayer.setMediaSource会导致直播视频无法正确播放
-      if (!(this.url && this.url.startsWith('http'))) {
+      if (this.isLocalM3u8()) {
+        // 🔴🔴🔴 2026-11-06（HeinPlay 本地 fork，**方案 A**）：
+        // 本地 m3u8 播放列表 ⇒ 必须走 MediaSource + setMimeType(APPLICATION_M3U8)。
+        //
+        // 【为什么不能走 avPlayer.url = fd://】
+        // 那条路是**本地 demuxer 管线**，不做 m3u8 解析 ⇒ 播不出画面。
+        // 官方本地 m3u8 用法见 buildLocalM3u8MediaSource() 的注释。
+        //
+        // 【失败回退】本地 m3u8 打开失败时，退回 avPlayer.url 路径
+        //（至少不会静默黑屏；宿主侧也会回退到直连原始 URL）。
+        const localMediaSource = this.buildLocalM3u8MediaSource();
+        if (localMediaSource !== null) {
+          let localStrategy: media.PlaybackStrategy | undefined = undefined;
+          if (deviceInfo.sdkApiVersion >= 17) {
+            localStrategy = { showFirstFrameOnPrepare: true } as media.PlaybackStrategy;
+          }
+          if (localStrategy !== undefined && this.bufferDurationMs > 0) {
+            localStrategy.preferredBufferDuration =
+              Math.min(120, Math.max(2, Math.ceil(this.bufferDurationMs / 1000)));
+          }
+          if (localStrategy !== undefined) {
+            localStrategy.preferredBufferDurationForPlaying =
+              Math.max(1, Math.ceil(this.bufferDurationForPlayingMs / 1000));
+          }
+          this.markMediaSourceSet();
+          await this.avPlayer.setMediaSource(localMediaSource, localStrategy);
+        } else {
+          this.avPlayer.url = this.getIUri();
+        }
+      } else if (!(this.url && this.url.startsWith('http'))) {
         if (this.url) {
           this.avPlayer.url = this.getIUri();
         } else {
@@ -340,7 +391,7 @@ export class VideoPlayer {
         /// 这也是「插件 fork」的意义所在：宿主无法在 Dart 侧触达这两个字段。
         ///
         /// 🔴 2026-09-28 第二次修正：**上一版把两个字段的语义搞反了**。
-        /// 上一版把宿主的 fvpMinMs（起播阈值，1500ms）当成「播放中缓冲水位」填进了
+        /// 上一版把宿主的起播阈值（1500ms）当成「播放中缓冲水位」填进了
         /// preferredBufferDurationForPlaying，等于告诉系统「缓冲满 1.5 秒就算够」，
         /// 系统自然**从不预读更多**。真机日志实证（hilog 2026-09-28 15:52:46，
         /// AVPlayer + 增强档 max=20000）：
@@ -464,7 +515,30 @@ export class VideoPlayer {
           } catch (e) {
             Log.w(TAG, 'getRotationCorrection failed: ' + JSON.stringify(e));
           }
-          if (this.url && this.url.startsWith('http')) {
+          if (this.isLocalM3u8()) {
+            // 🔴 2026-11-06（方案 A）：IDLE 重设媒体源时，本地 m3u8
+            // 必须重复走 MediaSource + setMimeType(APPLICATION_M3U8)，
+            // 否则会退回 demuxer 管线播不出画面。
+            const localMediaSource = this.buildLocalM3u8MediaSource();
+            if (localMediaSource !== null) {
+              let localStrategy: media.PlaybackStrategy | undefined = undefined;
+              if (deviceInfo.sdkApiVersion >= 17) {
+                localStrategy = { showFirstFrameOnPrepare: true } as media.PlaybackStrategy;
+              }
+              if (localStrategy !== undefined && this.bufferDurationMs > 0) {
+                localStrategy.preferredBufferDuration =
+                  Math.min(120, Math.max(2, Math.ceil(this.bufferDurationMs / 1000)));
+              }
+              if (localStrategy !== undefined) {
+                localStrategy.preferredBufferDurationForPlaying =
+                  Math.max(1, Math.ceil(this.bufferDurationForPlayingMs / 1000));
+              }
+              this.markMediaSourceSet();
+              await this.avPlayer.setMediaSource(localMediaSource, localStrategy);
+            } else {
+              this.avPlayer.url = this.getIUri();
+            }
+          } else if (this.url && this.url.startsWith('http')) {
             let mediaSource = media.createMediaSourceWithUrl(this.url, this.headers);
             let playbackStrategy: media.PlaybackStrategy | undefined = undefined;
             if (deviceInfo.sdkApiVersion >= 17) {
@@ -534,7 +608,7 @@ export class VideoPlayer {
           //
           // 【日志证据】真机 hilog（2026-09-28 13:28:48）：
           //   initialize 完成，耗时 2572ms，首帧就绪
-          //   [FVP-DIAG] seek target=667000ms before=0ms after=667000ms
+          //   [AVP-DIAG] seek target=667000ms before=0ms after=667000ms
           // `before=0ms` 说明 initialize 返回那一刻播放位置仍是 0（片头），
           // seek 是之后才补上的。
           //
@@ -877,6 +951,8 @@ setAudioFocus(mixWithOthers: boolean): void {
     if (this.fd != null) {
       fs.closeSync(this.fd!);
     }
+    // 🔴 2026-11-06（方案 A）：释放本地 m3u8 的 fd。
+    this.releaseLocalM3u8Fd();
   }
 
 
@@ -970,7 +1046,7 @@ setAudioFocus(mixWithOthers: boolean): void {
     this.isSeeking = true;
     this.seekPosition = position;
     this.armSeekWatchdog();
-    // 缓冲条起点同步到 seek 目标点：此后缓冲从该点重新开始，与 fvp/exo 行为一致。
+    // 缓冲条起点同步到 seek 目标点：此后缓冲从该点重新开始，与 mpv/exo 行为一致。
     //
     // 【为什么必须同步】若起点仍停在续播记录点（比如 944s），而用户快退到 800s，
     // 上报区间会是 [944s, 峰值] —— 播放位置 800s 落在区间**之外**，
@@ -1665,6 +1741,93 @@ setAudioFocus(mixWithOthers: boolean): void {
       iUrl = `fd://${this.fd!.toString()}`;
     }
     return iUrl ?? '';
+  }
+
+  /**
+   * 🔴🔴🔴 2026-11-06 新增（HeinPlay 本地 fork，**方案 A**）：
+   * 本地 m3u8 播放列表 → AVPlayer 的 MediaSource。
+   *
+   * 【官方依据】《使用AVPlayer设置播放URL(ArkTS)》"情况五"：
+   *   fileIo.openSync(filePath, READ_ONLY)
+   *   → "fd://" + fd + "?offset=0&size=0"
+   *   → createMediaSourceWithUrl(fdUrl, headers)
+   *   → setMimeType(APPLICATION_M3U8)
+   *   → setMediaSource(mediaSource, playbackStrategy)
+   *
+   * 【为什么必须 setMimeType】MIME type 是**HLS 解析器的开关**。
+   * 没有它，fd:// 指向的 m3u8 文本会被当普通媒体字节流 demux，
+   * 典型结果是「不支持的媒体格式 / 无音视频轨」。
+   *
+   * 【为什么传 headers】本地 playlist 本身没有网络请求，
+   * header 唯一的用途就是**拉远程分片与密钥** ⇒ 必须传。
+   *
+   * @returns MediaSource；失败（文件打不开）返回 null。
+   */
+  private buildLocalM3u8MediaSource(): media.MediaSource | null {
+    const filePrefix = 'file://';
+    if (this.url == null || !this.url.startsWith(filePrefix)) {
+      return null;
+    }
+    // 取文件路径（去掉 file:// 前缀）。
+    const path = this.url.substring(filePrefix.length);
+
+    try {
+      // 复用已打开的 fd；只有在路径变化或 fd 失效时才重新打开。
+      if (this.localM3u8Fd == null || this.localM3u8Path !== path) {
+        if (this.localM3u8Fd != null) {
+          try {
+            fs.closeSync(this.localM3u8Fd);
+          } catch (e) {
+            Log.w(TAG, 'close old localM3u8Fd failed: ' + e);
+          }
+          this.localM3u8Fd = null;
+        }
+        const opened = fs.openSync(path, fs.OpenMode.READ_ONLY);
+        this.localM3u8Fd = opened.fd;
+        this.localM3u8Path = path;
+        diag("本地 m3u8 已打开: " + path + " fd=" + opened.fd);
+      }
+    } catch (e) {
+      Log.e(TAG, '打开本地 m3u8 失败: ' + path + ' err: ' + e);
+      return null;
+    }
+
+    const fdUrl = `fd://${this.localM3u8Fd}?offset=0&size=0`;
+    const mediaSource = media.createMediaSourceWithUrl(fdUrl, this.headers);
+    // 🔴 关键：声明这是 HLS 播放列表，否则系统不启用 HLS 解析器。
+    mediaSource.setMimeType(media.AVMimeTypes.APPLICATION_M3U8);
+    diag("本地 m3u8 MediaSource 已就绪: " + fdUrl);
+    return mediaSource;
+  }
+
+  /**
+   * 🔴 2026-11-06：释放本地 m3u8 的 fd（release 时调用）。
+   */
+  private releaseLocalM3u8Fd(): void {
+    if (this.localM3u8Fd != null) {
+      try {
+        fs.closeSync(this.localM3u8Fd);
+      } catch (e) {
+        Log.w(TAG, 'close localM3u8Fd failed: ' + e);
+      }
+      this.localM3u8Fd = null;
+      this.localM3u8Path = null;
+    }
+  }
+
+  /**
+   * 🔴 2026-11-06：当前 URL 是否是**本地 m3u8 播放列表**。
+   *
+   * 判定依据：file:// 且路径以 .m3u8 / .m3u 结尾（大小写不敏感）。
+   * 只看扩展名即可 —— 裁剪列表由本应用生成，扩展名固定。
+   */
+  private isLocalM3u8(): boolean {
+    const filePrefix = 'file://';
+    if (this.url == null || !this.url.startsWith(filePrefix)) {
+      return false;
+    }
+    const path = this.url.substring(filePrefix.length).toLowerCase();
+    return path.endsWith('.m3u8') || path.endsWith('.m3u');
   }
 }
 

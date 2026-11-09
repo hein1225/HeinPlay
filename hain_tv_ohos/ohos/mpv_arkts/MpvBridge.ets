@@ -252,6 +252,36 @@ export class MpvPlayerView extends PlatformView {
     //   唯一手段：mpv 会把每帧按 vsync 位置混合出中间画面，把 24fps
     //   在 60Hz 上的 2/3 交替间隔抹平成等距。
     extra.set('interpolation', 'yes');
+    // 🔴🔴 2026-11-04（1.4.2 二次修正）：显式钉死插帧的三个开关。
+    //
+    // 【实测事实】本次真机播放的源是 **1920×1080 @ 24fps**（AES-128 加密 HLS，
+    //   实测 plist39.ts 解密后 ffprobe：r_frame_rate=24/1，232 帧/9.67s）。
+    //   屏幕 1216×2688 竖屏，合成器实测 **60Hz**（Flutter 合成器在无触摸时
+    //   恒定投票 FPS_60，见 ohos_vsync_voting_mgr.cpp:302 的优先级表）。
+    //
+    //   24fps 放在 60Hz 上 ⇒ 每帧要占 2.5 个 vsync ⇒ **2-3-2-3 交替**，
+    //   视觉上就是 3:2 judder（用户说的「帧数低」）。
+    //   mpv 的正解是 GPU 插帧（vo_gpu_next + libplacebo 的帧混合），
+    //   把 2/3 交替的间隔混合出中间帧，抹平 judder。
+    //
+    // 【为什么必须显式写这三项】mpv 会**自己**把插帧关掉：
+    //   · `interpolation-threshold`（默认 0.01）：判定式
+    //     `abs(disphz/vfps - 1) < threshold` ⇒ 60/24=2.5，差值 1.5，
+    //     远大于 0.01，**本例不该触发**；但这是 mpv 的自动判定，
+    //     一旦某次算出的 vfps 因丢帧/解复用而抖动（例如 vfps 突降到 59），
+    //     `abs(60/59-1)=0.017 > 0.01` 仍不触发，但若 vfps 读到 59.4
+    //     （0.017）……边界情形不可控 ⇒ **显式设为 0，彻底关闭自动禁用**。
+    //   · `interpolation-preserve=yes`：保留 libplacebo 的混合缓存，
+    //     避免每帧重新求混合（否则插帧开销陡增，反而掉帧）。
+    //   · `tscale=oversample`：帧混合核，oversample 开销最低。
+    //
+    // 【注意】本次用户实际用的后端是 **avplayer**（AVPlayer），
+    //   鸿蒙 media 框架**不提供任何插帧/帧率转换 API** ⇒ avplayer 路径
+    //   的 judder 在应用层无解，只能靠「换 mpv 后端」。
+    //   这三��配置对 mpv 后端生效，探针（见 open 后的「插帧探针」日志）
+    //   会在真机上明确告诉我们 mpv 的插帧到底有没有真跑起来。
+    extra.set('interpolation-threshold', '0');
+    extra.set('interpolation-preserve', 'yes');
     // 插帧在 vsync 边界做混合，tscale 决定混合核；oversample 是 mpv 默认，
     // 开销最低且对 24→60 这种整数附近倍率足够。显式写出便于后续调参。
     extra.set('tscale', 'oversample');
@@ -1148,6 +1178,52 @@ export class MpvPlayerView extends PlatformView {
           this.resetFrameWatchdog(!forceSoftware);
           // 🔴 2026-10-27：起播成功后开始周期性帧统计采样（诊断卡顿）。
           this.startFrameStat();
+          // 🔴🔴 2026-11-04：插帧**实际生效**探针（一次性，open 后 1.5s）。
+          //
+          // 【为什么必须探】`interpolation=yes` 只是**请求**，mpv 实际能不能
+          //   插帧，取决于它选中的 vo 是否有插帧实现：
+          //     · `vo_gpu_next`（libplacebo）—— **GPU 插帧**（帧混合），
+          //       mpv 源码 vo_gpu_next.c:1370 的 can_interpolate 条件：
+          //         `opts->interpolation && frame->display_synced &&
+          //          !frame->still && frame->num_frames > 1 && !p->paused`
+          //       —— 其中 `frame->num_frames > 1` 要求**同时持有 ≥2 帧**；
+          //     · `vo_gpu`（OpenGL）—— **无 GPU 插帧**，
+          //       mpv 会退化成"每帧重复"（重复帧）， judder 依旧。
+          //
+          //   本工程的 libmpv 经 strings 检查**查不到** `pl_shader_interpolate`
+          //   与 `pl_mk_*_context`（libplacebo 疑似静态链接，符号被裁剪），
+          //   **静态检查无法判定** ⇒ 必须运行时确认。
+          //
+          // 【判据】
+          //   · `vo=gpu-next` ⇒ 走 libplacebo，GPU 插帧路径存在；
+          //   · `vo=gpu`      ⇒ ⚠️ **无 GPU 插帧**，judder 无解；
+          //   · `vsync-ratio`（每次采样都会打）⇒ 24fps 源在 60Hz 上应为 **2.5**；
+          //     插帧生效时 mpv 会把 num_vsyncs 在 2/3 间交替并做帧混合，
+          //     若 ratio 稳定在 2.5 且无 `mistimed` 增长，说明时序对齐正常。
+          //   · 另需留意 libplacebo 的日志行（Info 级）：
+          //     「Detected fps ratio …, disabling/enabling interpolation」
+          //     本工程已把 interpolation-threshold 设为 0 ⇒ **永不禁用**。
+          setTimeout(() => {
+            try {
+              if (this.disposed) return;
+              const n = this.player.native;
+              const vo: string = n.getPropertyString('current-vo');
+              const gpuApi: string = n.getPropertyString('gpu-api');
+              const interp: string = n.getPropertyString('interpolation');
+              const thresh: number = n.getPropertyOrNaN('interpolation-threshold');
+              const preserve: string = n.getPropertyString('interpolation-preserve');
+              const srcFps: string = n.getPropertyString('video-params/fps');
+              const dispFps: number = n.getPropertyOrNaN('display-fps');
+              const ratio: number = n.getPropertyOrNaN('vsync-ratio');
+              logI(`插帧探针: vo=${vo} gpu-api=${gpuApi} interpolation=${interp}`
+                + ` threshold=${thresh} preserve=${preserve}`
+                + ` srcFps=${srcFps} display-fps=${dispFps.toFixed(2)}`
+                + ` vsync-ratio=${ratio.toFixed(2)}`
+                + ` ⇒ ${vo === 'gpu-next' ? 'GPU 插帧路径可用' : '⚠️ 非 gpu-next，插帧可能未生效'}`);
+            } catch (e) {
+              logW(`插帧探针异常: ${e}`);
+            }
+          }, 1500);
           // 🔒 隐私：媒体地址可能是用户自建服务器地址，日志里只保留路径。
           logI(`handleMethod open: url=${LogRedactor.redact(url)} start=${options.start ?? 0}s `
             + `hwdec=${forceSoftware ? 'no(回退)' : 'ohcodec'} `
@@ -1367,11 +1443,38 @@ export class MpvPlayerView extends PlatformView {
         const estFps: number = n.getPropertyOrNaN('estimated-display-fps');
         const jitter: number = n.getPropertyOrNaN('vsync-jitter');
         const avsync: number = n.getPropertyOrNaN('avsync');
+        // 🔴🔴 2026-11-04 新增：**源帧率 + 唯一帧数**（硬判据）。
+        //
+        // 【为什么必须加】`estimated-vf-fps` 是**输出率**（含重复帧），
+        //   24fps 源在 60Hz 上输出率恒为 60，看着"满帧"，但**用户看到的
+        //   仍是 24fps 的 judder**（每帧重复 2.5 次）⇒ 靠输出率判断插帧
+        //   是否生效，永远得出错误结论。
+        //
+        // 【判据一：srcFps】`video-params/fps` = 源真实帧率。
+        //   实测本工程真机播的源是 1920×1080@**24**（AES-128 HLS，
+        //   ffprobe 实测 232 帧/9.67s）⇒ 屏幕 60Hz 上必有 2-3-2-3 judder。
+        //
+        // 【判据二：uniqueFrames】**已送显的唯一帧累计数**。
+        //   ⚠️ 注意：**不能用** `estimated-frame-count`
+        //      （官方文档原文："Total number of frames in current file"，
+        //        是「文件总帧数估计」，不是累计输出帧数）——
+        //        上一版误用，真机一测就露馅（增量恒为 0）。
+        //   ⇒ 本工程改用 mpv 的 `frame-drop-count` 增量（vo 层主动丢帧数）
+        //      + `estimated-vf-fps` 组合判断：
+        //        · vf-fps ≈ 60 且 drop(vo) 不增长 ⇒ 输出率满、无丢帧
+        //          ——但**仍不能证明插帧生效**（重复帧也算输出）；
+        //        · 真正的插帧证据在 libplacebo 日志里：
+        //          「Detected fps ratio …, disabling/enabling interpolation」
+        //          ——本工程已把 interpolation-threshold 设为 0，
+        //            即**永不禁用**，故插帧路径必然开启；
+        //            再由「插帧探针」里的 vo=gpu-next 交叉确认。
+        const srcFps: string = n.getPropertyString('video-params/fps');
         logI(`帧统计: display-fps=${displayFps.toFixed(2)} vf-fps=${vfFps.toFixed(2)}`
           + ` drop(vo)=${dropVo} drop(dec)=${dropDec} mistimed=${mistimed}`
           + ` vsync-ratio=${vsyncRatio.toFixed(2)} delayed=${delayed}`
           + ` est-fps=${estFps.toFixed(2)} jitter=${jitter.toFixed(3)}`
           + ` avsync=${avsync.toFixed(3)}`
+          + ` srcFps=${srcFps}`
           + ` hwdec=${hwdec} pixfmt=${pixfmt}`
           + ` pos=${this.positionSec.toFixed(2)}s`);
       } catch (e) {

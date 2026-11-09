@@ -9,6 +9,8 @@ class MobileHorizontalList extends StatelessWidget {
   final double cardWidth;
   final double listHeight;
   final VoidCallback? onViewMore;
+  /// 🔴 2026-11-07：本栏数据为空时的重试回调（首页单栏重载）。
+  final VoidCallback? onRetry;
 
   const MobileHorizontalList({
     super.key,
@@ -17,6 +19,7 @@ class MobileHorizontalList extends StatelessWidget {
     this.cardWidth = 120,
     this.listHeight = 220,
     this.onViewMore,
+    this.onRetry,
   });
 
   @override
@@ -67,7 +70,31 @@ class MobileHorizontalList extends StatelessWidget {
           ),
         if (title != null && title!.isNotEmpty)
           const SizedBox(height: AppSpacing.md),
-        SizedBox(
+        // 🔴 2026-11-07：本栏无数据时**不再留 listHeight 高的黑洞**，
+        // 改为紧凑提示条（可点击重试），避免首页出现整栏加载不出来的黑块。
+        if (items.isEmpty)
+          GestureDetector(
+            onTap: onRetry,
+            child: Container(
+              height: 64,
+              margin: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: AppColors.bgSurface,
+                borderRadius: BorderRadius.circular(AppRadius.md),
+              ),
+              child: Text(
+                onRetry == null ? '暂无内容' : '加载失败，点击重试',
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 14,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+            ),
+          )
+        else
+          SizedBox(
           height: listHeight,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,

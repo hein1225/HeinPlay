@@ -37,7 +37,7 @@ abstract class VideoPlayerBackend {
     bool isLive = false,
     VideoFormat? formatHint,
     /// 强制使用 textureView 渲染（即使平台默认是 platformView）。
-    /// 仅供 fvp 后端使用：Android 上 fvp/libmdk 的 platformView 路径点播会卡死。
+    /// 历史 fvp 后端曾使用（Android 上其 platformView 路径点播会卡死）。
     bool preferTextureView = false,
   });
 
@@ -56,8 +56,8 @@ abstract class VideoPlayerBackend {
   /// 用于在 position 流未精确到达片尾时仍能可靠切下一集。
   Stream<void> get completedStream;
 
-  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
-  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅 fvp 后端会赋值并触发，
+  /// 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
+  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅部分后端会赋值并触发，
   /// 其余后端以空实现满足接口契约。
   void set onUnrecoverableStall(VoidCallback? cb);
 

@@ -98,6 +98,12 @@ class MpvCore {
     external fun initialize(handle: Long)
     external fun setOptionString(handle: Long, name: String, value: String)
     external fun command(handle: Long, args: Array<String>): Int
+    /**
+     * 🔴 2026-11-08：异步命令（mpv_command_async）——**只入队、立即返回**。
+     *   主线程绝不能再用同步的 [command]：它会等到 mpv 核心处理完命令，
+     *   而处理 `loadfile` 又依赖 Dart 侧代理返回播放列表 ⇒ 主线程被占死 ⇒ ANR。
+     */
+    external fun commandAsync(handle: Long, args: Array<String>): Int
     external fun setPropertyString(handle: Long, name: String, value: String)
     external fun getPropertyString(handle: Long, name: String): String?
     external fun observeProperty(handle: Long, replyId: Int, name: String, format: Int)
@@ -172,6 +178,16 @@ class MpvPlayerView(
     private var hwdecProbeTimer: Runnable? = null
     private val probeHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+    // 🔴🔴🔴 2026-11-08：**mpv 属性读取专用后台线程**。
+    //
+    // 【为什么】`mpv_get_property_string` 是**同步**的：它要等 mpv 核心算出该属性
+    //   的当前值才返回。核心若正忙于处理 loadfile / 打开 demuxer，主线程上的这次
+    //   读取就会把主线程一起卡死（实测心跳的 10 余次属性读取足以拖死 15 秒 ⇒ ANR）。
+    //   mpv 客户端 API 是线程安全的，所以把读取整体搬到后台线程即可，
+    //   主线程只负责定时调度。
+    private val mpvWorkerThread = android.os.HandlerThread("heinplay-mpv-worker").apply { start() }
+    private val mpvWorkerHandler = android.os.Handler(mpvWorkerThread.looper)
+
     // 🔴 诊断埋点（2026-10-15）：画面心跳监测。
     //
     //   问题：「播放一阵子后画面卡死，只有声音」。此时 time-pos 仍在推进
@@ -191,7 +207,7 @@ class MpvPlayerView(
      * 启动画面心跳。每次 open 重启一次，避免连续换源时的计数串台。
      */
     private fun startHeartbeat() {
-        heartbeatTimer?.let { probeHandler.removeCallbacks(it) }
+        heartbeatTimer?.let { mpvWorkerHandler.removeCallbacks(it) }
         lastHeartbeatPos = 0.0
         val hb = object : Runnable {
             override fun run() {
@@ -271,11 +287,11 @@ class MpvPlayerView(
                 } catch (e: Exception) {
                     Log.e(TAG, "心跳异常 viewId=$viewId: ${e.message}")
                 }
-                probeHandler.postDelayed(this, 3000)
+                mpvWorkerHandler.postDelayed(this, 3000)
             }
         }
         heartbeatTimer = hb
-        probeHandler.postDelayed(hb, 3000)
+        mpvWorkerHandler.postDelayed(hb, 3000)
     }
 
     /** 纹理缓冲尺寸（= 屏幕物理分辨率），mpv 的 android-surface-size 同值。 */
@@ -772,7 +788,9 @@ class MpvPlayerView(
                     // 🔴 command 现在返回 mpv 错误码（0=成功）。必须记下来：
                     //   这是区分「seek 没打进去」与「打进去了但 mpv 没执行」的唯一手段。
                     //   真机 19:55:20.395 补 seek 后心跳仍是 105.579，当时无法判断是哪一种。
-                    val seekRc = core?.command(
+                    // 🔴 2026-11-08：改异步命令 —— 同步 seek 同样会等 mpv 核心，
+                    //   核心忙时会把主线程卡死（ANR）。返回值为「是否入队成功」。
+                    val seekRc = core?.commandAsync(
                         handle, arrayOf("seek", "${target / 1000.0}", "absolute")
                     ) ?: -1
                     if (seekRc != 0) {
@@ -843,7 +861,7 @@ class MpvPlayerView(
                     //   即使这一次因未初始化失败（-12），校验的 deadline
                     //   到期也会重试；最坏情况不比原方案差。
                     pendingSeekTargetMs = target
-                    val rc = core?.command(
+                    val rc = core?.commandAsync(
                         handle, arrayOf("seek", "${target / 1000.0}", "absolute")
                     ) ?: -1
                     Log.i(
@@ -955,7 +973,7 @@ class MpvPlayerView(
                     "偏差=${"%.1f".format(timePosSec - targetSec)}s " +
                     "posOk=$posOk cacheOk=$cacheOk cacheSeen=$cacheSeen → 重试 seek"
             )
-            core?.command(handle, arrayOf("seek", targetSec.toString(), "absolute"))
+            core?.commandAsync(handle, arrayOf("seek", targetSec.toString(), "absolute"))
             pendingSeekVerifyDeadlineMs = System.currentTimeMillis() + 2500
         } else {
             Log.e(
@@ -1015,11 +1033,11 @@ class MpvPlayerView(
                     result.success(null)
                 }
                 "play" -> {
-                    core?.setPropertyString(handle, "pause", "no")
+                    setPropAsync("pause", "no")
                     result.success(null)
                 }
                 "pause" -> {
-                    core?.setPropertyString(handle, "pause", "yes")
+                    setPropAsync("pause", "yes")
                     result.success(null)
                 }
                 "seek" -> {
@@ -1037,7 +1055,7 @@ class MpvPlayerView(
                     //
                     //   修法：先发命令、看返回值，成功才置位。命令失败时保持
                     //   userSeeked=false，起播精确定位仍能在 time-pos 有效后补 seek。
-                    val rc = core?.command(handle, arrayOf("seek", "$posSec", "absolute")) ?: -1
+                    val rc = core?.commandAsync(handle, arrayOf("seek", "$posSec", "absolute")) ?: -1
                     if (rc == 0) {
                         // 用户已手动 seek，起播精确定位不再补 seek，
                         // 否则会把用户拖回起播点（见 onMpvEvent 的 "file-loaded"）。
@@ -1052,12 +1070,12 @@ class MpvPlayerView(
                 }
                 "setVolume" -> {
                     val v = call.argument<Double>("volume") ?: 1.0
-                    core?.setPropertyString(handle, "volume", "${v * 100.0}")
+                    setPropAsync("volume", "${v * 100.0}")
                     result.success(null)
                 }
                 "setSpeed" -> {
                     val sp = call.argument<Double>("rate") ?: 1.0
-                    core?.setPropertyString(handle, "speed", "$sp")
+                    setPropAsync("speed", "$sp")
                     result.success(null)
                 }
                 "setFit" -> {
@@ -1080,16 +1098,16 @@ class MpvPlayerView(
                     //    本分支承接前端 _videoFit 的三态切换。
                     when (call.argument<String>("fit")) {
                         "cover" -> {
-                            core?.setPropertyString(handle, "keepaspect", "yes")
-                            core?.setPropertyString(handle, "panscan", "1.0")
+                            setPropAsync("keepaspect", "yes")
+                            setPropAsync("panscan", "1.0")
                         }
                         "fill" -> {
-                            core?.setPropertyString(handle, "keepaspect", "no")
-                            core?.setPropertyString(handle, "panscan", "0")
+                            setPropAsync("keepaspect", "no")
+                            setPropAsync("panscan", "0")
                         }
                         else -> {
-                            core?.setPropertyString(handle, "keepaspect", "yes")
-                            core?.setPropertyString(handle, "panscan", "0")
+                            setPropAsync("keepaspect", "yes")
+                            setPropAsync("panscan", "0")
                         }
                     }
                     result.success(null)
@@ -1106,6 +1124,29 @@ class MpvPlayerView(
     }
 
     /** 状态推送：由 JNI 属性回调触发。 */
+    /**
+     * 🔴🔴 2026-11-08：**所有 mpv_set_property_string 一律经 worker 线程下发**。
+     *
+     * mpv_set_property_string 是**同步阻塞式**调用：它必须等 mpv 核心线程
+     * 亲自处理完这次属性写入才返回。而 MethodChannel 的方法回调运行在
+     * **Android 主线程**上 —— 主线程一旦在这里等 mpv 核心，而 mpv 核心此刻
+     * 正忙（点播时正在处理代理播放列表：AES 解密 / 分片探测 / 首片下载），
+     * 主线程就被**永久占死**：
+     *   · InputDispatcher 报 "Waiting to send key ... unprocessed events" ⇒ 按键无效
+     *   · 随后 "Activity pause timeout" ⇒ 系统判 ANR
+     *   · 应用进程 0 条日志（连 Dart 的 print 都打不出来）
+     *   · 现象 = 整个软件卡死，只能最小化再强退。
+     *
+     * 直播不卡是因为 mpv 核心空闲、属性写入即时返回；
+     * exo 不卡是因为它根本不碰 mpv。
+     */
+    private fun setPropAsync(name: String, value: String) {
+        mpvWorkerHandler.post {
+            if (disposed) return@post
+            core?.setPropertyString(handle, name, value)
+        }
+    }
+
     fun pushState() {
         if (eventSink == null || disposed) return
         val payload = mapOf(
@@ -1275,12 +1316,6 @@ class MpvPlayerView(
         } else {
             "mediacodec-copy"
         }
-        core?.setPropertyString(
-            handle,
-            "hwdec-software-fallback",
-            if (allowSoftwareFallback) "yes" else "no"
-        )
-        core?.setPropertyString(handle, "hwdec", hwdecValue)
         val cmd = mutableListOf("loadfile", url, "replace")
         // 🔴🔴 2026-10-17 **不再设置 `start=` 属性**（用户指定的流程改造）。
         //
@@ -1322,7 +1357,39 @@ class MpvPlayerView(
                 "forceOpenGl=$forceOpenGl 尺寸=${surfaceWidth}x${surfaceHeight} " +
                 "设备=${RendererProbe.summary()} headers=${headers?.size ?: 0}"
         )
-        core?.command(handle, cmd.toTypedArray())
+        // 🔴🔴🔴 2026-11-08：**必须异步**（mpv_command_async）。
+        //   同步 mpv_command 会等到 mpv 核心处理完 loadfile 才返回；核心此时要等
+        //   代理（跑在 Dart UI isolate 上）吐出播放列表。主线程被占死 ⇒
+        //   InputDispatcher 超时 ⇒ ANR，且 MethodChannel 回包递不回 Dart ⇒
+        //   整个 flutter 日志静默。真机证据：open url= 之后「硬解探针」「画面心跳」
+        //   两条日志一次都没出现 ⇒ 那一行 command 根本没返回。
+        // 🔴🔴🔴 2026-11-08：**整个下发序列搬离主线程**（本次卡死的直接修复点）。
+        //   hwdec 的两次 setPropertyString 走的是 mpv_set_property_string —— **同步阻塞式**，
+        //   必须等 mpv 核心线程处理完才返回。点播时 mpv 核心正在处理代理播放列表
+        //   （m3u8 / AES / 首片探测），核心繁忙 ⇒ 主线程被占死 ⇒ InputDispatcher
+        //   不再派发事件 ⇒ 整个应用"卡死"（按键无效、只能最小化再强退）。
+        //   真机时序（XiaoPaiTech BA001 20261108 23:46）：
+        //     23:46:00.289 mpv 已 initialize
+        //     23:46:00.361 收到 textureId，重建视频层出画
+        //     此后应用进程 0 条日志（13 秒）
+        //     23:46:13.387 InputDispatcher: Waiting to send key to Window{...hain_tv}
+        //     23:46:15.593 Activity pause timeout
+        //   为什么直播不卡、exo 不卡：
+        //     · 直播时 mpv 核心空闲，属性下发即时返回；
+        //     · exo 根本不碰 mpv。
+        //   ⇒ hwdec 下发与 loadfile 一起放 worker 线程**串行**执行：
+        //      ① 主线程零阻塞 mpv 调用；② hwdec 仍在 loadfile 之前生效（顺序不变）。
+        mpvWorkerHandler.post {
+            if (disposed) return@post
+            core?.setPropertyString(
+                handle,
+                "hwdec-software-fallback",
+                if (allowSoftwareFallback) "yes" else "no"
+            )
+            core?.setPropertyString(handle, "hwdec", hwdecValue)
+            val openRc = core?.commandAsync(handle, cmd.toTypedArray()) ?: -1
+            Log.i(TAG, "open 已入队（异步命令，worker 线程）viewId=$viewId rc=$openRc")
+        }
 
         // 🔴 诊断埋点（2026-10-15）：硬解真实生效状态回读。
         //
@@ -1335,7 +1402,7 @@ class MpvPlayerView(
         // ⚠️ 属性不是立刻可用的：mpv 要等解码器真正打开后才会填 hwdec-current。
         //    鸿蒙版实测「open 后立刻回读得到空字符串」，故此处延迟 1.5s 再读。
         //    与 MpvBridge.ets 的 hwdecProbeTimer（L155-157, L286-372）同策略。
-        hwdecProbeTimer?.let { probeHandler.removeCallbacks(it) }
+        hwdecProbeTimer?.let { mpvWorkerHandler.removeCallbacks(it) }
         val probe = Runnable {
             if (!disposed && initialized) {
                 val cur = core?.getPropertyString(handle, "hwdec-current") ?: ""
@@ -1370,7 +1437,7 @@ class MpvPlayerView(
         //   直到 **21:24:51.855** 才出现，即解码器在 open 后约 **4 秒**才真正打开。
         //   1.5s 落在「解码器还没开」的窗口里，读到的空串会被误判成「硬解未生效」。
         //   改为 4.5s，并配合 JNI 侧的实时变更日志交叉验证。
-        probeHandler.postDelayed(probe, 4500)
+        mpvWorkerHandler.postDelayed(probe, 4500)
 
         // 画面心跳：open 后开始，用于定位「画面卡死但声音继续」发生在哪一环。
         startHeartbeat()
@@ -1397,12 +1464,22 @@ class MpvPlayerView(
         disposed = true
         // 先断开事件通道，避免 JNI 线程继续往已销毁的 sink 推数据。
         eventSink = null
-        try {
-            if (handle != 0L && core != null) {
-                core!!.destroy(handle)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "destroy 异常 viewId=$viewId: ${e.message}")
+        // 🔴🔴 2026-11-08：**destroy 搬离主线程**。
+        //   mpv_terminate_destroy 会等待 mpv 内部线程（渲染/解码/事件）全部退出才返回，
+        //   是典型的**长阻塞**调用；而 dispose 由 MethodChannel 在**主线程**触发
+        //   （退出播放页、切换后端、Flutter 引擎回收 PlatformView 都会走这里），
+        //   一旦在这里阻塞 ⇒ 主线程被占死 ⇒ 同样表现为"整个软件卡死、按键无效"。
+        //   改为独立一次性线程执行：主线程立即返回，销毁在后台完成。
+        val coreRef = core
+        val handleRef = handle
+        if (handleRef != 0L && coreRef != null) {
+            Thread({
+                try {
+                    coreRef.destroy(handleRef)
+                } catch (e: Exception) {
+                    Log.e(TAG, "destroy 异常 viewId=$viewId: ${e.message}")
+                }
+            }, "heinplay-mpv-destroy").start()
         }
         // 🔴 2026-10-15：销毁后必须把 core 与 handle **一并**归零（对齐
         //    hain_tv_legacy L1013-1026 的 SIGSEGV 修复；主工程移植时漏了 `core = null`）。
@@ -1421,6 +1498,13 @@ class MpvPlayerView(
         hwdecProbeTimer?.let { probeHandler.removeCallbacks(it) }
         heartbeatTimer?.let { probeHandler.removeCallbacks(it) }
         probeHandler.removeCallbacksAndMessages(null)
+        // 🔴 2026-11-08：停掉 mpv 后台读取线程（避免泄漏）
+        try {
+            mpvWorkerHandler.removeCallbacksAndMessages(null)
+            mpvWorkerThread.quitSafely()
+        } catch (e: Exception) {
+            Log.w(TAG, "停止 mpv 后台线程异常 viewId=$viewId: ${e.message}")
+        }
         hwdecProbeTimer = null
         heartbeatTimer = null
         // 🔴 SurfaceProducer 的释放**延后**（2026-10-29 真机复盘新增）：

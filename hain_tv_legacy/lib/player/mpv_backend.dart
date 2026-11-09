@@ -16,7 +16,7 @@ import 'playback_headers.dart'; // 复用 stripInternalRequestHeaders
 /// 源码经本工程 `.mpv-android/` 交叉编译出的 `libmpv.so`（OpenGL 路线，
 /// `vo=gpu` + `gpu-context=android`，`-Dvulkan=disabled` 以覆盖 Android 5.0/API 21）；
 /// 壳为本工程自写的 Kotlin PlatformView + C JNI（`libheinplay_mpv_jni.so`）。
-/// 不依赖 media_kit / fvp。
+/// 不依赖 media_kit。
 ///
 /// **渲染路线：仅纹理（TextureView）**。
 /// - 原生 `TextureRegistry.createSurfaceProducer()` 申请一块 Flutter 外部纹理，
@@ -41,7 +41,7 @@ import 'playback_headers.dart'; // 复用 stripInternalRequestHeaders
 /// 原生节点参与 UI 树 z-order）不受影响，保持原样。
 ///
 /// 续播语义：open 时把 startAt 透传给原生，由 mpv 的 `start` 选项在加载时即定位
-/// （秒），从根本上规避 fvp 的「空 buffer 下 inCache 式丢 seek → 续播死循环」缺陷。
+/// （秒），从根本上规避「空 buffer 下 inCache 式丢 seek → 续播死循环」缺陷。
 ///
 /// ⚠️ 本工程**不含**「HLS 并发分片预取」等吃性能的功能（那是鸿蒙版专有，后续只
 /// 移植到主工程 hain_tv/）；本后端只做基础播放能力。

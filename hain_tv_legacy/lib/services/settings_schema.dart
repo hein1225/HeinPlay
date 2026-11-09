@@ -13,7 +13,7 @@ import 'package:hain_tv/services/user_data_service.dart';
 /// [ThemeSettingsPage] / [OtherSettingsPage] 等页面显示的内容、选项、当前值一致。
 ///
 /// 播放器后端等“随平台变化”的选项直接取自 [PlayerBackendFactory.availableBackends]，
-/// TV（Android）只有 exo / fvp，因此手机页不会出现 TV 上没有的 VLC 等选项。
+/// TV（Android）只有 mpv，因此手机页不会出现 TV 上没有的 VLC 等选项。
 class SettingsSchema {
   static Future<Map<String, dynamic>> build() async {
     final vodBackends = _backendOptions(
@@ -35,6 +35,8 @@ class SettingsSchema {
     final autoSpeedTest = await UserDataService.getAutoSpeedTest();
     final m3u8Proxy = await UserDataService.getM3u8ProxyUrl();
     final adFilter = await AdFilterService.isEnabled();
+    final aggregateSearch = await UserDataService.getAggregateSearch();
+    final precacheOnDetail = await UserDataService.getPrecacheOnDetail();
     final hardware = await UserDataService.getHardwareDecoding();
     final bufferProfile = await UserDataService.getBufferProfile();
 
@@ -179,6 +181,22 @@ class SettingsSchema {
             '播放 M3U8 时使用本地规则过滤片头贴片广告',
             adFilter,
           ),
+          _switch(
+            'vod',
+            'aggregateSearch',
+            '搜索结果聚合',
+            '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
+            aggregateSearch,
+          ),
+          _switch(
+            'vod',
+            'precacheOnDetail',
+            '详情页首段预取',
+            '从播放记录进入详情页时提前预取首段，点播放起播更快',
+            precacheOnDetail,
+          ),
+
+
           _switch(
             'vod',
             'hardwareDecoding',
@@ -388,9 +406,6 @@ class SettingsSchema {
         case PlayerBackendType.exo:
           title = isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
           subtitle = 'Android 原生播放器，硬解能力强';
-        case PlayerBackendType.fvp:
-          title = isDefault ? 'FVP（默认）' : 'FVP';
-          subtitle = '基于 libmdk，兼容性较好';
         case PlayerBackendType.vlc:
           title = isDefault ? 'VLC（默认）' : 'VLC';
           subtitle = '基于 libvlc，格式兼容性最强';

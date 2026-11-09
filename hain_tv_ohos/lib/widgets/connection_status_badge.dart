@@ -23,19 +23,26 @@ class ConnectionStatusBadge extends StatelessWidget {
             return ValueListenableBuilder<String>(
               valueListenable: ConnectivityService.instance.serverType,
               builder: (context, serverType, child) {
+            // 🔴🔴🔴 2026-11-04（1.4.2 五轮修正）：**从未配置服务器时，整个徽标不显示**。
+            //
+            //   用户原话：「未填写服务器时，不显示"无服务器"，什么状态都不用显示。」
+            //
+            //   【为什么】
+            //   服务器对本作是**可选**的（无服务器也能看本地视频、直播、播放记录）。
+            //   顶栏挂一个「无服务器」标签，等于天天提醒用户「你少了点什么」，
+            //   既制造焦虑，又与「游客态是一等公民」的产品定位相冲突。
+            //   ⇒ 没配服务器 = 正常状态，不需要任何标签；
+            //   ⇒ 只有「配了服务器却连不上」才是真正需要用户介入的异常，
+            //     这时保留红色的「未连接」提示。
+            if (configuredUrl.trim().isEmpty) {
+              return const SizedBox.shrink();
+            }
+
             final String label;
             final Color bgColor;
             if (!connected) {
-              // 🔴 2026-10-31：区分「无服务器」与「未连接」。
-              //   · 从未配置服务器 → 「无服务器」（中性灰），属游客态正常形态；
-              //   · 配置了服务器但连不上 → 「未连接」（红），需要用户处理。
-              if (configuredUrl.trim().isEmpty) {
-                label = '无服务器';
-                bgColor = AppColors.neutral;
-              } else {
-                label = '未连接';
-                bgColor = AppColors.error;
-              }
+              label = '未连接';
+              bgColor = AppColors.error;
             } else if (serverType == 'lan') {
               label = '局域网已连接';
               bgColor = AppColors.success;

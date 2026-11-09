@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import 'ad_filter_service.dart';
 import 'local_m3u8_proxy.dart';
+import 'local_trimmed_m3u8.dart';
 import 'm3u8_ad_filter.dart';
 import 'm3u8_utils.dart';
 import 'user_data_service.dart';
@@ -14,8 +14,54 @@ import '../platform/device_utils.dart';
 import '../player/player_backend_factory.dart';
 import '../utils/windows_logger.dart';
 
+/// 短期解析缓存条目（1.4.2 F1）。
+class _CachedPlaylist {
+  final String playlistUrl;
+  final DateTime at;
+  _CachedPlaylist({required this.playlistUrl, required this.at});
+
+  int get ageMs => DateTime.now().difference(at).inMilliseconds;
+
+  /// 是否已被真正的起播流程**消费**（命中缓存并交给播放器）。
+  ///
+  /// 用于「详情页预取后用户没播放就离开」时的代理回收：
+  /// 已被消费 ⇒ 说明用户确实在播，绝不能回收代理。
+  bool consumed = false;
+}
+
 class AdFilterEngine {
   static LocalM3u8Proxy? _proxy;
+
+  // ===== 🔴 2026-11-04（1.4.2 F1）：短期解析缓存 =====
+  //
+  // 【为什么需要】1.4.2 新增「详情页首段预取」后，同一个源的 M3U8 会被解析两次：
+  //   详情页预取一次、真正起播时再一次。若第二次又从头下载 + 过滤 + 重写 +
+  //   setPlaylist：① 白白多一次 M3U8 下载与过滤；② 代理侧会重做展开与分片表，
+  //   详情页预取的成果被削弱，起播反而更慢。
+  //
+  // 【修法】按 (源类型 + 原始 URL + 后端 + 去广告开关) 记一份短期缓存，
+  //   命中时直接返回同一个代理地址，不再重复解析 ⇒ 预热成果得以保留。
+  //
+  // 【安全边界】key 含原始 URL ⇒ 换集/换源不会串；TTL 90s ⇒ 列表变化自动失效；
+  //   还要求代理仍挂着同一份播放列表 ⇒ 换源后自动失效。
+  static final Map<String, _CachedPlaylist> _playlistCache = {};
+  static const Duration _playlistCacheTtl = Duration(seconds: 90);
+
+  /// 释放代理：仅当当前代理播放的仍是 [playlistUrl] 时才释放。
+  ///
+  /// 用于「详情页预取后用户没播放就离开」的场景 —— 避免本地代理端口与内存常驻。
+  static Future<void> disposeIfUnchanged(String playlistUrl) async {
+    final proxy = _proxy;
+    if (proxy == null) return;
+    final current = proxy.playlistUrl;
+    if (current != null && current != playlistUrl) return;
+    // 已被起播流程消费过 ⇒ 用户确实在播，绝不能回收代理。
+    final consumed = _playlistCache.values.any((c) => c.consumed);
+    if (consumed) return;
+    _playlistCache.clear();
+    _proxy = null;
+    await proxy.stop();
+  }
 
   // 🔴🔴🔴 2026-10-26（第二十轮）：**M3U8 下载短时缓存**。
   //
@@ -44,16 +90,37 @@ class AdFilterEngine {
   static DateTime? _m3u8CacheAt;
   static const Duration _kM3u8CacheTtl = Duration(seconds: 60);
 
+  /// 🔴🔴 2026-11-04（1.4.2 F1）：预取阶段预热「起播关键段」。
+  ///
+  /// 【为什么需要】详情页首段预取（PrecacheService）只把**播放列表**解析好了，
+  ///   但**分片字节**还没下载 ⇒ 起播时播放器仍要现拉头部段（4 段串行 ≈ 2.7s）。
+  ///   本方法把「落点段 + 建索引头部段」提前预热，起播时首次请求直接命中缓存。
+  ///
+  /// [position]：续播落点（毫秒）。
+  static void primeStartSegments({Duration? position}) {
+    try {
+      _proxy?.primeStartSegments(position: position);
+    } catch (e) {
+      WindowsLogger.log('AdFilterEngine', ' 起播关键段预热失败（忽略）: $e');
+    }
+  }
+
   static Future<String?> filterM3u8({
     required String sourceType,
     required String originalUrl,
     Map<String, String> headers = const {},
     PlayerBackendType? playerBackend,
+    /// 🔴🔴🔴 2026-11-06（**方案 A**）：**起播落点**（用户轴，毫秒）。
+    ///
+    /// 方案 A 要把列表裁成「第 0 片 = 落点片」，必须知道落点在哪。
+    /// 播放页在调用本方法前已确定 `_pendingInitialPositionMs`（续播点）
+    /// ⇒ 由调用方传入；≤0 表示从片头播（不裁剪）。
+    int startAtMs = 0,
   }) async {
     final enabled = await AdFilterService.isEnabled();
     final isComputer = DeviceUtils.isComputer;
-    // 去广告后残留的孤立 EXT-X-DISCONTINUITY 会让 fvp/libmpv 重置时间轴、从头重播，
-    // 仅 fvp 后端需要清理；ExoPlayer(安卓/TV 默认) 依赖 discontinuity 避免
+    // 去广告后残留的孤立 EXT-X-DISCONTINUITY 会让 libmpv 重置时间轴、从头重播；
+    // ExoPlayer(安卓/TV 默认) 依赖 discontinuity 避免
     // UnexpectedDiscontinuityException，必须保留。按"实际生效的后端"判定，而非仅 Windows。
     //
     // 🔴🔴🔴 2026-10-24 关键修正：**必须用「实际用于本次播放的后端」，不能只读全局设置**。
@@ -88,7 +155,7 @@ class AdFilterEngine {
     //   · avplayer ⇒ **既不做 PTS 归一化、也不做代理解密**（它自带解密器，且 position
     //     由源自身时间轴驱动）⇒ 代理对它是**纯流式透传**，字节零改写 ⇒ 不可能死锁，
     //     且首字节延迟最低；
-    //   · mpv / fvp ⇒ 保持现状（代理解密 + PTS 归一化 + 流式平移）。
+    //   · mpv ⇒ 保持现状（代理解密 + PTS 归一化 + 流式平移）。
     //
     // 【avplayer 的进度条会偏吗？——不会（12:47 那份日志已验证）】
     //   12:47 门控=avplayer 时，avplayer 的 position 落在**源自身时间轴**上，
@@ -102,36 +169,51 @@ class AdFilterEngine {
             PlayerBackendFactory.availableBackends.contains(playerBackend)
         ? playerBackend
         : fallbackBackend;
-    final useFvp = effectiveBackend == PlayerBackendType.fvp;
+    // 🔴🔴 2026-11-04（1.4.2 F1）：短期解析缓存命中 ⇒ 直接复用代理地址，
+    //   不再重复解析，也不再 setPlaylist（保留已展开/已预热的分片缓存）。
+    final cacheKey = '$sourceType|$originalUrl|${effectiveBackend.name}|$enabled';
+    // 🔴🔴🔴 2026-11-06（**方案 A**）：**清掉上一轮的本地裁剪状态**。
+    //
+    // 【为什么必须在这里清】方案 A 的裁剪偏移（activeTrimOffsetMs）与原始源地址
+    // 是**全局静态**的（供播放后端换算轴 / 派生 Referer）。
+    // 若上一轮走的是方案 A（去广告关闭），这一轮改走去广告开启（代理路径），
+    // 残留的偏移会让代理路径的 position **整体偏一个落点** ⇒ 进度条错乱。
+    //
+    // ⇒ 每次进入 filterM3u8 都先清空，由本轮实际走的分支重新设置。
+    LocalTrimmedM3u8Builder.clearActiveTrim();
+    final cached = _playlistCache[cacheKey];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < _playlistCacheTtl) {
+      final proxy = _proxy;
+      if (proxy != null && proxy.playlistUrl == cached.playlistUrl) {
+        // 🔴 标记已被起播流程消费 ⇒ 后续「详情页预取超时回收」不得再释放代理。
+        cached.consumed = true;
+        WindowsLogger.log(
+          'AdFilterEngine',
+          ' 命中短期解析缓存（${cached.ageMs}ms 前解析过），复用代理播放列表：'
+          '${cached.playlistUrl}',
+        );
+        return cached.playlistUrl;
+      }
+      _playlistCache.remove(cacheKey);
+    }
     // 🔴🔴 2026-10-24：mpv 后端同样需要「代理解密 + PTS 归一化」。
     //
     // 【为什么 mpv 也要代理解密】加密源的分片是**密文**，代理不先解密就
     //   **读不出 PTS** ⇒ 算不出 delta ⇒ 无法做 PTS 归一化 ⇒
     //   分片真实 PTS（含广告时间线）与播放列表 EXTINF 累加（去广告时间线）
     //   两条轴不同源 ⇒ **进度条必然偏移**（用户 2026-10-24 实报）。
-    //   原实现把「代理解密」绑死在 fvp 的 `renumberSegments` 上，
-    //   而鸿蒙的 mpv 后端两者都不开 ⇒ 加密源永远走不到归一化。
     //   详见 `LocalM3u8Proxy._decryptAes` 的完整推导。
     final useMpv = effectiveBackend == PlayerBackendType.mpv;
     // 需要**代理侧**做 AES-128 解密的后端：
-    //   · fvp —— 绕开 libmdk 解密卡死
     //   · mpv —— 为了能在**明文**上读出 PTS 并做归一化
     // avplayer 自带解密器，且它的 position 直接由 EXTINF 累加驱动，
     // 不需要（也不该）做 PTS 归一化 ⇒ 不走这条。
-    final useProxyDecrypt = useFvp || useMpv;
+    final useProxyDecrypt = useMpv;
     WindowsLogger.log(
       'AdFilterEngine',
-      '去广告开关=$enabled, 电脑版=$isComputer, 后端=$effectiveBackend, 清理断点=$useFvp',
+      '去广告开关=$enabled, 电脑版=$isComputer, 后端=$effectiveBackend, 清理断点=false',
     );
-
-    // fvp 在 Windows/Linux/鸿蒙 直连 CDN 会因 TLS/DNS 握手失败导致起播慢/失败，
-    // 故即便关闭去广告，也强制走本地代理透传（复用 App 的 Dart HTTP 客户端拉流）；
-    // 其余平台/后端保持历史行为：去广告关闭时直接播放原始 URL。
-    // Android fvp 不强制走代理：去广告开启时仍走代理（去广告过滤），关闭时直连 CDN
-    // （2026-09-24 曾试把 Android 也并入强制代理以掩盖 libmdk reader 死寂期，
-    // 实测对含大量 discontinuity 的 CDN 点播源无效，故回退到直连）。
-    final needProxyPassthrough =
-        useFvp && (isComputer || Platform.operatingSystem == 'ohos');
 
     final lowerUrl = originalUrl.toLowerCase();
     var isM3u8 =
@@ -139,7 +221,7 @@ class AdFilterEngine {
         lowerUrl.contains('/hls/') ||
         lowerUrl.contains('application/vnd.apple.mpegurl') ||
         lowerUrl.contains('audio/x-mpegurl');
-    // 透传平台（fvp/Windows/Linux/鸿蒙）即便 URL 没有 .m3u8 后缀（如 catchup
+    // 透传平台（Windows/Linux/鸿蒙）即便 URL 没有 .m3u8 后缀（如 catchup
     // 回放地址 ?playbackbegin=...）也可能返回 M3U8/TS 流，需要下载后按内容判定，
     // 不能仅凭后缀就跳过；其余平台保持历史行为：不像 M3U8 直接跳过。
     // 🔴🔴 2026-10-23：**HTML 播放器页入口**也不能跳过。
@@ -156,16 +238,69 @@ class AdFilterEngine {
     // 其余（无后缀/未知后缀）先限量嗅探内容，确认是 HTML 就把内嵌的
     // m3u8 取出来继续走代理流程。
     final skipByExtension = M3u8Utils.looksLikeDirectMediaUrl(originalUrl);
-    if (!isM3u8 && !needProxyPassthrough && skipByExtension) {
+    if (!isM3u8 && skipByExtension) {
       WindowsLogger.log('AdFilterEngine', ' 直链媒体地址，跳过');
       return null;
     }
 
     // 去广告关闭时：非透传平台（安卓/TV 等直连正常的后端）直接播放原始 URL，
-    // 恢复历史行为；fvp 在 Windows/Linux/鸿蒙直连 CDN 会 TLS/DNS 握手失败，
+    // 恢复历史行为；某些内核在 Windows/Linux/鸿蒙直连 CDN 会 TLS/DNS 握手失败，
     // 即使关闭去广告也强制走本地代理透传（复用 App 的 Dart HTTP 客户端拉流），
     // 仅不做去广告过滤。
-    if (!enabled && !needProxyPassthrough) {
+    //
+    // 🔴🔴🔴 2026-11-06（**方案 A**）：鸿蒙 avplayer 后端走**本地裁剪文件**。
+    //
+    // 【为什么不能直接 return null】
+    //   直接 return null ⇒ 代理实例从未创建 ⇒ 起播裁剪 / 预热 / 缓存复用全部失效
+    //   ⇒ AVPlayer 从**第 0 片（片头）**起播 ⇒ 用户看到「闪一下片头」；
+    //   而鸿蒙 PREPARED 态 seek ⇒ 5400103 死结（真机 2026-10-24 实锤）。
+    //
+    // 【方案 A 做什么】
+    //   不启本地代理，改为在应用沙盒生成一份**裁剪后的本地 m3u8**，
+    //   列表第 0 片 = 落点片 ⇒ AVPlayer 直接起播、**完全不需要 seek**。
+    //
+    // 【为什么只对 avplayer 生效】
+    //   mpv 有 `--start` 跳读能力（ffmpeg 输入侧），不需要裁剪列表；
+    //   且 mpv 依赖代理做 AES 解密 + PTS 归一化（进度条精度），不能撤代理。
+    //   ⇒ 本分支只对 avplayer 开放，mpv 保持现状。
+    if (!enabled) {
+      if (effectiveBackend == PlayerBackendType.avplayer) {
+        // 🔴 2026-11-06（方案 A）：下载 master 与**后续分片**必须用同一套请求头，
+        //   否则可能出现「列表能下、但分片 403」的割裂。
+        //   故这里先把 Referer/UA/Origin 补齐（与下方去广告分支同口径）。
+        final origin = '${Uri.parse(originalUrl).scheme}://${Uri.parse(originalUrl).host}';
+        final trimHeaders = Map<String, String>.from(headers);
+        trimHeaders.putIfAbsent('Origin', () => origin);
+        trimHeaders.putIfAbsent('Referer', () => '$origin/');
+        trimHeaders.putIfAbsent('Accept', () => '*/*');
+        trimHeaders.putIfAbsent(
+          'User-Agent',
+          () =>
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+              ' (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+        );
+        final trimmed = await LocalTrimmedM3u8Builder.build(
+          playlistUrl: originalUrl,
+          headers: trimHeaders,
+          startAtMs: startAtMs,
+        );
+        if (trimmed != null) {
+          LocalTrimmedM3u8Builder.setActiveTrim(
+            trimmed.trimOffsetMs,
+            sourceUrl: originalUrl,
+          );
+          WindowsLogger.log(
+            'AdFilterEngine',
+            ' 去广告已关闭 + avplayer ⇒ 方案 A：返回本地裁剪列表 '
+            '${trimmed.fileUri}（offset=${trimmed.trimOffsetMs}ms）',
+          );
+          return trimmed.fileUri;
+        }
+        WindowsLogger.log(
+          'AdFilterEngine',
+          ' 方案 A 构建失败，回退直连原始 URL（会闪开头）',
+        );
+      }
       WindowsLogger.log('AdFilterEngine', ' 去广告已关闭，直接播放原始 URL');
       return null;
     }
@@ -337,7 +472,7 @@ class AdFilterEngine {
       // 本批改动曾在此处用 M3u8Utils.pickBestVariantUri 把 effectiveUrl/effectiveContent
       // 整体换成最高码率子 playlist，再交给本地代理播放。实测后果：该路 Media playlist
       // （2814 行 / 1398 分片）经 m3u8_ad_filter 的 _removeMinorityUrl 被误判「少数派 URL」，
-      // 删掉 86 个正片分片 → 时间轴断裂 → fvp/libmdk 卡死无法播放（ExoPlayer 容错更强仍可播）。
+      // 删掉 86 个正片分片 → 时间轴断裂 → 播放器卡死无法播放（ExoPlayer 容错更强仍可播）。
       //
       // 1.3.5（发布版，融合代码）此处保持原始 master URL 交给播放器，由播放器 ABR 自行选流；
       // 「分辨率识别」能力由 M3u8Utils.analyzeM3u8ForSpeedTest / pickBestVariantUri 在
@@ -360,9 +495,9 @@ class AdFilterEngine {
         final filteredContent = filter.purify(
           filterBaseUrl,
           content,
-          // 按「实际生效的后端」判定：孤立 discontinuity 只对 fvp/libmpv 有害，
-          // ExoPlayer 反而依赖它。此前误用 isWindows，会让 Linux 的 fvp 不去清理。
-          cleanDiscontinuities: useFvp,
+          // 按「实际生效的后端」判定：孤立 discontinuity 只对 libmpv 有害，
+          // ExoPlayer 反而依赖它。此前误用 isWindows，会让 Linux 不去清理。
+          cleanDiscontinuities: false,
         );
         if (filteredContent != null && filteredContent != content) {
           content = filteredContent;
@@ -380,9 +515,8 @@ class AdFilterEngine {
       // 子 M3U8 过滤状态与去广告开关保持一致；
       // Windows 非去广告场景直接播放原始 URL，不再经过本地代理。
       _proxy!.setFilterEnabled(enabled);
-      // fvp/libmpv 需清理去广告后残留的孤立 discontinuity，避免重新播放；
-      // ExoPlayer 必须保留 discontinuity，故仅 fvp 后端开启。
-      if (useFvp) _proxy!.setDiscontinuityCleanup(true);
+      // libmpv 需清理去广告后残留的孤立 discontinuity，避免重新播放；
+      // ExoPlayer 必须保留 discontinuity。
       // 🔴🔴 2026-10-24（HeinPlay 本地 fork）：**avplayer 专属**的快起播模式。
       //
       // 【真机对照（hilog 2026-10-24 20:34~20:36，同源同代理）】
@@ -422,10 +556,8 @@ class AdFilterEngine {
       // 【修法】按「本次播放实际用的后端」**总是**下发；
       //   置 false 时由 setAvPlayerFastStart 内部一并作废裁剪状态。
       _proxy!.setAvPlayerFastStart(effectiveBackend == PlayerBackendType.avplayer);
-      // fvp 专属：分段全局重编号 + 结构性 discontinuity 丢弃，规避 libmdk
       // 跨断点复用同名分片（如 plist0.ts）命中段缓存、停止续预取而卡死。
-      _proxy!.setFvpRenumber(useFvp);
-      // 🔴🔴 2026-10-24：代理解密（fvp 绕 libmdk 卡死；mpv 为了在明文上归一化 PTS）。
+      // 🔴🔴 2026-10-24：代理解密（mpv 为了在明文上归一化 PTS）。
       _proxy!.setDecryptAes(useProxyDecrypt);
       // 🔴🔴 2026-10-24：PTS 归一化（进度条偏移根治）——**按后端门控**。
       //
@@ -461,19 +593,17 @@ class AdFilterEngine {
       WindowsLogger.log('AdFilterEngine', ' 本地代理已启动: $baseUrl');
       // 按内容（而非仅 URL 后缀）判定是否为 M3U8：部分回放/catchup 地址无
       // .m3u8 后缀但返回的是 M3U8，必须重写分片走代理；真正非 M3U8 的裸流则
-      // 包成单分片播放列表，经代理流式拉流绕开 fvp 直连 TLS。
+      // 包成单分片播放列表，经代理流式拉流绕开直连 TLS。
       final contentIsM3u8 = content.trim().startsWith('#EXTM3U');
       String finalContent;
       if (contentIsM3u8) {
-        // 先把相对 URL 解析为绝对 URL，避免 libmpv/fvp 读到相对路径后向本地代理根目录请求。
+        // 先把相对 URL 解析为绝对 URL，避免 libmpv 读到相对路径后向本地代理根目录请求。
         final resolved = LocalM3u8Proxy.resolveRelativeUrls(content, effectiveUrl);
-        // fvp 后端开启分段重编号（注入 &hseg=N 唯一序号 + 丢弃 discontinuity），
         // 规避 gsuus 等「跨 #EXT-X-DISCONTINUITY 复用同名分片」源卡死。
         finalContent = LocalM3u8Proxy.rewriteToLocalProxy(
           resolved,
           baseUrl,
-          renumberSegments: useFvp,
-          // 🔴 2026-10-24：代理解密（fvp / mpv）—— 剥离 EXT-X-KEY 并给分片
+          // 🔴 2026-10-24：代理解密（mpv）—— 剥离 EXT-X-KEY 并给分片
           //   代理 URL 注入 &decrypt=aes128&key=&iv=，由代理在**明文**上做
           //   PTS 归一化。详见 LocalM3u8Proxy._decryptAes 注释。
           decryptAes: useProxyDecrypt,
@@ -496,17 +626,27 @@ class AdFilterEngine {
       //
       // 【mpv 后端也满足命门】本工程的 mpv 同样走本地代理
       // （真机日志 `proxySegment request:` 即 mpv 发起），不像早期版本
-      // 只有 avplayer/fvp 走代理 ⇒ mpv/exo 不再需要平台限制。
+      // 只有 avplayer/mpv 走代理 ⇒ mpv/exo 不再需要平台限制。
       //
       // 【仅对 M3U8 生效】非 M3U8 被包成单分片，没有「后续分片」可预取，
       // 开了只是白占 50MB 缓存额度。
       final hlsPrefetch =
           contentIsM3u8 && await UserDataService.getHlsPrefetchEnabled();
-      _proxy!.setPlaylist(finalContent, requestHeaders, prefetch: hlsPrefetch);
+      // 🔴🔴 2026-11-04（1.4.2 F1-A）：**立即**预热「起播关键段」。
+      //   详情页首段预取会在起播前若干秒就走一遍本链路；若不在此刻预热，
+      //   分片表要等**播放器来取播放列表时**才收集 ⇒ 预热与起播同时开始，
+      //   等于没预热（真机 hilog 2026-11-04 16:51:58→16:52:09 实锤）。
+      _proxy!.setPlaylist(finalContent, requestHeaders,
+          prefetch: hlsPrefetch, primeHead: contentIsM3u8);
       WindowsLogger.log('AdFilterEngine',
           ' HLS 并发预取: ${hlsPrefetch ? "开启" : "关闭"}');
 
       final playlistUrl = '$baseUrl/playlist.m3u8';
+      // 🔴 2026-11-04（1.4.2 F1）：记入短期解析缓存，供起播时复用。
+      _playlistCache[cacheKey] = _CachedPlaylist(
+        playlistUrl: playlistUrl,
+        at: DateTime.now(),
+      );
       WindowsLogger.log('AdFilterEngine', ' 代理地址: $playlistUrl');
       return playlistUrl;
     } catch (e, stack) {

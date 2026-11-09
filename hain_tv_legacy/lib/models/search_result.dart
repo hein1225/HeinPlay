@@ -14,6 +14,12 @@ class SearchResult {
   final String? remarks;
   final String? resolution;
 
+  /// 聚合搜索开启时，同一部影片聚合到的全部来源。
+  ///
+  /// 为空表示该条结果没有参与聚合（开关关闭，或该片只有单个来源）。
+  /// 聚合代表条目自身是其中一条来源（通常是首个来源）。
+  final List<SearchResult> aggregatedSources;
+
   SearchResult({
     required this.id,
     required this.title,
@@ -29,6 +35,7 @@ class SearchResult {
     this.doubanId,
     this.remarks,
     this.resolution,
+    this.aggregatedSources = const [],
   });
 
 
@@ -235,6 +242,7 @@ class SearchResult {
     int? doubanId,
     String? remarks,
     String? resolution,
+    List<SearchResult>? aggregatedSources,
   }) {
     return SearchResult(
       id: id ?? this.id,
@@ -251,6 +259,7 @@ class SearchResult {
       doubanId: doubanId ?? this.doubanId,
       remarks: remarks ?? this.remarks,
       resolution: resolution ?? this.resolution,
+      aggregatedSources: aggregatedSources ?? this.aggregatedSources,
     );
   }
 
@@ -259,4 +268,8 @@ class SearchResult {
   String get episodeInfo => episodes.isEmpty ? '' : '共${episodes.length}集';
 
   String get yearInfo => year.isNotEmpty ? year : '未知年份';
+
+  /// 该条结果聚合到的来源总数（未聚合时为 1）。
+  int get sourceCount =>
+      aggregatedSources.isEmpty ? 1 : aggregatedSources.length;
 }

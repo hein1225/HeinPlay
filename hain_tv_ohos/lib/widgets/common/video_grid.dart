@@ -36,6 +36,8 @@ class TvHorizontalPosterList extends StatefulWidget {
   final FocusNode? firstItemFocusNode;
   final VoidCallback? onMoveUp;
   final VoidCallback? onMoveDown;
+  /// 🔴 2026-11-07：本栏数据为空时的重试回调（首页单栏重载）。
+  final VoidCallback? onRetry;
 
   const TvHorizontalPosterList({
     super.key,
@@ -45,6 +47,7 @@ class TvHorizontalPosterList extends StatefulWidget {
     this.firstItemFocusNode,
     this.onMoveUp,
     this.onMoveDown,
+    this.onRetry,
   });
 
   @override
@@ -162,6 +165,31 @@ class _TvHorizontalPosterListState extends State<TvHorizontalPosterList> {
     _focusNodes[target].requestFocus();
   }
 
+  /// 🔴 2026-11-07：本栏空态提示（加载失败/暂无内容 + 点击重试）。
+  Widget _buildEmptyHint() {
+    final retry = widget.onRetry;
+    return GestureDetector(
+      onTap: retry,
+      child: Container(
+        height: 64,
+        margin: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: AppColors.bgSurface,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        child: Text(
+          retry == null ? '暂无内容' : '加载失败，点击重试',
+          style: TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 14,
+            color: AppColors.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHorizontalListView() {
     final listView = ListView.separated(
       controller: _scrollController,
@@ -251,10 +279,15 @@ class _TvHorizontalPosterListState extends State<TvHorizontalPosterList> {
                 ),
               ),
             ),
-          SizedBox(
-            height: 230,
-            child: _buildHorizontalListView(),
-          ),
+          // 🔴 2026-11-07：本栏无数据时**不再留 230px 黑洞**，
+          // 改为紧凑提示条（可点击重试），避免首页出现整栏加载不出来的黑块。
+          if (widget.items.isEmpty)
+            _buildEmptyHint()
+          else
+            SizedBox(
+              height: 230,
+              child: _buildHorizontalListView(),
+            ),
         ],
       ),
     );

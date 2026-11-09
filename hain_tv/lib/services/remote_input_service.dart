@@ -72,6 +72,13 @@ class RemoteInputService {
     response.headers.add('Access-Control-Allow-Headers', 'Content-Type');
   }
 
+  /// 管理页自检结果（null=未检测，'ok'=正常，其它=错误摘要）。
+  /// 二维码弹窗直接显示它，用户不用抓日志就能看出「手机能不能打开」。
+  final ValueNotifier<String?> selfCheckStatus = ValueNotifier<String?>(null);
+
+  /// 手动触发一次管理页自检（二维码弹窗打开时调用）。
+  Future<void> runSelfCheck() => _selfCheckControlPage();
+
   final _messageController = StreamController<String>.broadcast();
   Stream<String> get onMessage => _messageController.stream;
 
@@ -109,6 +116,15 @@ class RemoteInputService {
   void setAccountActionHandler(
     Future<Map<String, dynamic>> Function(Map<String, dynamic>)? h,
   ) => _accountActionHandler = h;
+
+  /// 🔴 2026-11-04（1.4.2 F3）手机 → TV 播放记录分享处理器。
+  ///
+  /// 由 App 层（app_tv.dart）注册，返回处理结果（含用户是否接受）。
+  Future<Map<String, dynamic>> Function(Map<String, dynamic>)?
+  _castHandler;
+  void setCastHandler(
+    Future<Map<String, dynamic>> Function(Map<String, dynamic>)? h,
+  ) => _castHandler = h;
 
   /// 账号数据（子账号/激活态）变化后广播，供账号管理页刷新 UI。
   /// 手机端输入子账号或执行切换/删除/退出等动作后，由 tv_shell 统一处理后触发，
@@ -155,6 +171,31 @@ class RemoteInputService {
 
   /// 控制端口，统一手机控制与设置页的发现入口。
   static const int controlPort = 5025;
+
+  /// 🔴 2026-11-07：控制端口候选列表。
+  ///
+  /// 【为什么需要候选端口】
+  /// 同一台 Android TV 上可能同时装着 hain_tv 与 hain_tv_legacy，
+  /// 两个应用都要监听 5025 ⇒ 后启动的那个必然 `Address already in use`
+  /// （Android 上还会报 `shared flag to bind() needs to be true`）。
+  /// 结果：手机管理页/扫码配网全部不可用，且 TV 端只会打印一行
+  /// 「远程控制服务启动失败」，用户点二维码时只看到「启动失败，请检查网络权限」。
+  ///
+  /// 【做法】
+  /// 5025 被占用时**依次顺延**到 5026/5027/...，用实际绑定成功的端口生成
+  /// 二维码与访问地址（_serverUrl 使用真实端口），手机扫到的地址永远可用。
+  static const List<int> controlPortCandidates = [
+    5025,
+    5026,
+    5027,
+    5028,
+    5029,
+    5030,
+    5031,
+    5032,
+    5033,
+    5034,
+  ];
 
   String _getLiveSourcesPageHTML(String serverUrl) {
     return '''
@@ -790,23 +831,49 @@ class RemoteInputService {
     List<PlayerBackendType> backends,
     PlayerBackendType platformDefault,
   ) {
-    // 🔴 2026-10-16：fvp 条目保留仅为兼容「历史存储值仍可能为 fvp」的情形
-    //   （真实列表来自 availableBackends，其中已无 fvp，故实际不会展示）。
+    // 🔴🔴🔴 2026-11-07 修复：这里此前**漏了 mpv**，而 Android/TV 的
+    //   availableBackends = [exo, mpv] ⇒ `titles[t]!` 对 mpv 抛空断言 ⇒
+    //   整个 try/catch 兜底成「只有 MPV（默认）」一项 ⇒
+    //   **5025 手机管理页显示的「点播/直播播放器」与实际可用后端完全不对应**
+    //   （实际 Android/TV 是 exo+mpv，默认 exo；Windows 是 mpv+vlc）。
+    //   现在补齐 mpv，并改成安全取值（未知后端不再抛异常拖垮整页）。
     const titles = {
       PlayerBackendType.exo: 'ExoPlayer',
-      PlayerBackendType.fvp: 'FVP（已移除）',
       PlayerBackendType.vlc: 'VLC',
+      PlayerBackendType.mpv: 'MPV',
     };
     const subtitles = {
       PlayerBackendType.exo: 'Android 原生播放器，硬解能力强',
-      PlayerBackendType.fvp: '基于 libmdk，已于 1.4.0 起停用',
       PlayerBackendType.vlc: '基于 libvlc，格式兼容性最强',
+      PlayerBackendType.mpv: '官方 mpv 内核，自编译适配，硬解与续播最稳',
     };
     return backends.map((t) {
       final isDefault = t == platformDefault;
-      final title = titles[t]! + (isDefault ? '（默认）' : '');
-      return {'value': t.name, 'title': title, 'subtitle': subtitles[t]!};
+      final title =
+          (titles[t] ?? t.name) + (isDefault ? '（默认）' : '');
+      return {
+        'value': t.name,
+        'title': title,
+        'subtitle': subtitles[t] ?? '该平台可用播放器',
+      };
     }).toList();
+  }
+
+  /// 计算手机管理页「播放器」一栏的当前选中值。
+  ///
+  /// 保存值若不在当前平台的可用后端列表里（历史残留 / 平台不同步），
+  /// 则回退到平台默认并选中它 —— 否则页面会**一个都不选中**，
+  /// 看起来就「和实际播放器对不上」。
+  String _backendValue(
+    List<Map<String, String>> options,
+    String? saved,
+    PlayerBackendType platformDefault,
+  ) {
+    final s = saved ?? '';
+    for (final o in options) {
+      if ((o['value'] ?? '') == s) return s;
+    }
+    return platformDefault.name;
   }
 
   Future<String> _getSettingsPageHTML(String serverUrl) async {
@@ -828,9 +895,38 @@ class RemoteInputService {
         PlayerBackendFactory.platformLiveDefault,
       );
     } catch (e) {
-      vodBackends = const [
-        <String, String>{'value': 'fvp', 'title': 'FVP（默认）'},
-      ];
+      // 🔴 兜底也按平台给全量选项，避免再退化成「只有 MPV」而与实际不对应。
+      final bool isAndroid = Platform.isAndroid;
+      final bool isWin = Platform.isWindows;
+      vodBackends = isAndroid
+          ? const [
+              <String, String>{
+                'value': 'exo',
+                'title': 'ExoPlayer（默认）',
+                'subtitle': 'Android 原生播放器，硬解能力强',
+              },
+              <String, String>{
+                'value': 'mpv',
+                'title': 'MPV',
+                'subtitle': '官方 mpv 内核，自编译适配，硬解与续播最稳',
+              },
+            ]
+          : isWin
+              ? const [
+                  <String, String>{
+                    'value': 'mpv',
+                    'title': 'MPV（默认）',
+                    'subtitle': '官方 mpv 内核，自编译适配',
+                  },
+                  <String, String>{
+                    'value': 'vlc',
+                    'title': 'VLC',
+                    'subtitle': '基于 libvlc，格式兼容性最强',
+                  },
+                ]
+              : const [
+                  <String, String>{'value': 'mpv', 'title': 'MPV（默认）'},
+                ];
       liveBackends = vodBackends;
     }
     final isWindows = DeviceUtils.isComputer;
@@ -1027,7 +1123,11 @@ class RemoteInputService {
           "playerBackend",
           "点播源默认播放器",
           vodBackends,
-          (vod['playerBackend']?.toString() ?? ""),
+          _backendValue(
+            vodBackends,
+            vod['playerBackend']?.toString(),
+            PlayerBackendFactory.platformDefault,
+          ),
         ) +
         sw(
           "vod",
@@ -1088,6 +1188,20 @@ class RemoteInputService {
         ) +
         sw(
           "vod",
+          "aggregateSearch",
+          "搜索结果聚合",
+          "同一部影片的多来源合并为一条结果，进入详情页后可切换播放源",
+          vod['aggregateSearch'] == true,
+        ) +
+        sw(
+          "vod",
+          "precacheOnDetail",
+          "详情页首段预取",
+          "从播放记录进入详情页时提前预取首段，点播放起播更快",
+          vod['precacheOnDetail'] == true,
+        ) +
+        sw(
+          "vod",
           "hardwareDecoding",
           "硬件解码",
           "仅对 MPV 播放器有效；关闭后强制软解，可能解决部分花屏问题",
@@ -1131,7 +1245,11 @@ class RemoteInputService {
             "livePlayerBackend",
             "直播默认播放器",
             liveBackends,
-            (live['livePlayerBackend']?.toString() ?? ""),
+            _backendValue(
+              liveBackends,
+              live['livePlayerBackend']?.toString(),
+              PlayerBackendFactory.platformLiveDefault,
+            ),
           ) +
           sw(
             "live",
@@ -1469,6 +1587,8 @@ class RemoteInputService {
       'm3u8ProxyUrl': await UserDataService.getM3u8ProxyUrl(),
       'adFilter': await AdFilterService.isEnabled(),
       'hlsPrefetch': await UserDataService.getHlsPrefetchEnabled(),
+      'aggregateSearch': await UserDataService.getAggregateSearch(),
+      'precacheOnDetail': await UserDataService.getPrecacheOnDetail(),
       'hardwareDecoding': await UserDataService.getHardwareDecoding(),
       'playerBackend': (await UserDataService.getPlayerBackend()).name,
       'doubanSource': (await UserDataService.getDoubanDataSource()).name,
@@ -1563,6 +1683,10 @@ class RemoteInputService {
               await AdFilterService.setEnabled(_asBool(value));
             case 'hlsPrefetch':
               await UserDataService.saveHlsPrefetchEnabled(_asBool(value));
+            case 'aggregateSearch':
+              await UserDataService.saveAggregateSearch(_asBool(value));
+            case 'precacheOnDetail':
+              await UserDataService.savePrecacheOnDetail(_asBool(value));
             case 'bufferProfile':
               await UserDataService.saveBufferProfile(
                 BufferProfile.values.byName(_asString(value)),
@@ -1704,7 +1828,21 @@ class RemoteInputService {
     if (_server != null) return _serverUrl!;
 
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, controlPort);
+      Object? lastError;
+      for (final port in controlPortCandidates) {
+        try {
+          _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+          break;
+        } catch (e) {
+          lastError = e;
+          _server = null;
+          // 端口被占用 ⇒ 换下一个候选端口继续尝试。
+          debugPrint('控制端口 $port 不可用: $e');
+        }
+      }
+      if (_server == null) {
+        throw Exception('所有候选端口均不可用: $lastError');
+      }
       final port = _server!.port;
       final ip = await _getLocalIp();
       _serverUrl = 'http://$ip:$port';
@@ -1730,7 +1868,7 @@ class RemoteInputService {
                   ..close();
                 return;
               }
-              final html = await _getSettingsPageHTML(_serverUrl!);
+              final html = await _safeSettingsPage(_serverUrl!);
               _setCorsHeaders(request.response);
               request.response
                 ..statusCode = 200
@@ -1740,7 +1878,10 @@ class RemoteInputService {
               return;
             }
             if (mode == 'live_sources') {
-              final html = _getLiveSourcesPageHTML(_serverUrl!);
+              final html = _safeSyncPage(
+                () => _getLiveSourcesPageHTML(_serverUrl!),
+                _serverUrl!,
+              );
               _setCorsHeaders(request.response);
               request.response
                 ..statusCode = 200
@@ -1755,14 +1896,17 @@ class RemoteInputService {
             final alreadyLoggedIn = loginMode
                 ? await UserDataService.isLoggedIn()
                 : false;
-            final html = _getRemotePageHTML(
+            final html = _safeSyncPage(
+              () => _getRemotePageHTML(
+                _serverUrl!,
+                loginMode: loginMode,
+                serverConfigMode: serverConfigMode,
+                subAccountMode: subAccountMode,
+                alreadyLoggedIn: alreadyLoggedIn,
+                currentServerUrl: currentServerUrl,
+                currentBackupServerUrl: currentBackupServerUrl,
+              ),
               _serverUrl!,
-              loginMode: loginMode,
-              serverConfigMode: serverConfigMode,
-              subAccountMode: subAccountMode,
-              alreadyLoggedIn: alreadyLoggedIn,
-              currentServerUrl: currentServerUrl,
-              currentBackupServerUrl: currentBackupServerUrl,
             );
             _setCorsHeaders(request.response);
             request.response
@@ -1880,7 +2024,7 @@ class RemoteInputService {
                 jsonEncode({
                   'status': 'ok',
                   'deviceName': _deviceName,
-                  'port': controlPort,
+                  'port': _server?.port ?? controlPort,
                   'playback': playback,
                 }),
               )
@@ -1952,6 +2096,34 @@ class RemoteInputService {
               ..write(jsonEncode(result ?? {'status': 'ok'}))
               ..close();
           } else if (request.method == 'POST' &&
+              request.uri.path == '/api/command/cast') {
+            // 🔴 2026-11-04（1.4.2 F3）：手机 → TV 播放记录分享。
+            final body = await utf8.decoder.bind(request).join();
+            final data = jsonDecode(body) as Map<String, dynamic>;
+            final handler = _castHandler;
+            Map<String, dynamic> result;
+            if (handler == null) {
+              result = {'status': 'error', 'error': '电视端暂未就绪'};
+            } else {
+              try {
+                result = await handler(data).timeout(
+                  const Duration(seconds: 120),
+                  onTimeout: () => const {
+                    'status': 'error',
+                    'error': '电视端处理超时',
+                  },
+                );
+              } catch (e) {
+                result = {'status': 'error', 'error': e.toString()};
+              }
+            }
+            _setCorsHeaders(request.response);
+            request.response
+              ..statusCode = result['status'] == 'ok' ? 200 : 400
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode(result))
+              ..close();
+          } else if (request.method == 'POST' &&
               request.uri.path == '/api/command/account') {
             final body = await utf8.decoder.bind(request).join();
             final data = jsonDecode(body) as Map<String, dynamic>;
@@ -2014,6 +2186,23 @@ class RemoteInputService {
             await _handleLogDownload(request);
           } else if (request.uri.path.startsWith('/api/live_sources')) {
             await _handleLiveSourcesRequest(request);
+          } else if (request.method == 'GET' &&
+              request.uri.path == '/api/diag') {
+            // 现场诊断端点：手机浏览器直接访问 http://<TV_IP>:<端口>/api/diag
+            // 即可确认「连到的是不是这台设备、用的哪个端口、有哪些网卡地址」。
+            final ips = await _localIpList();
+            _setCorsHeaders(request.response);
+            request.response
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({
+                'ok': true,
+                'serverUrl': _serverUrl,
+                'port': _server?.port ?? controlPort,
+                'localIps': ips,
+                'time': DateTime.now().toIso8601String(),
+              }))
+              ..close();
           } else {
             _setCorsHeaders(request.response);
             request.response
@@ -2021,15 +2210,27 @@ class RemoteInputService {
               ..write('Not Found')
               ..close();
           }
-        } catch (e) {
+        } catch (e, st) {
+          // 🔴 2026-11-08：TV 版手机扫码打开 5025 只看到裸的 "Internal Server Error"，
+          //    现场无从判断根因（既可能是页面生成抛异常，也可能是路由/参数问题）。
+          //    现在把「方法 + 路径 + 异常」写进日志与响应体，手机端可直接看到原因。
+          final msg =
+              '远控请求异常 ${request.method} ${request.uri.path}: $e';
+          debugPrint('$msg');
+          debugPrint('$st');
+          AppLogger.log('RemoteInput', '$msg');
           _setCorsHeaders(request.response);
           request.response
             ..statusCode = 500
-            ..write('Internal Server Error')
+            ..write('Internal Server Error: $e')
             ..close();
         }
       });
 
+      // 🔴 2026-11-08：起服务后**自检一次**管理页。
+      //   手机端看到 500 时现场无从查因，这里在开机就把真实异常打进日志，
+      //   下次抓 logcat 即可直接看到原因，不必再让用户对着手机截图猜。
+      _selfCheckControlPage();
       return _serverUrl!;
     } catch (e) {
       stopServer();
@@ -2283,7 +2484,96 @@ class RemoteInputService {
     }
   }
 
-  Future<String> _getLocalIp() async {
+  /// 启动自检：请求本机管理页，确认手机扫码能正常打开。
+  Future<void> _selfCheckControlPage() async {
+    try {
+      final client = HttpClient();
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${_server!.port}/?mode=settings'),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        debugPrint('远控服务自检通过：GET /?mode=settings -> 200 (${body.length} 字节)');
+        AppLogger.log('RemoteInput', '远控服务自检通过：200 (${body.length} 字节)');
+        selfCheckStatus.value = 'ok';
+      } else {
+        final brief = body.length > 300 ? body.substring(0, 300) : body;
+        final msg =
+            '远控服务自检失败：GET /?mode=settings -> ${resp.statusCode} body=$brief';
+        debugPrint('$msg');
+        AppLogger.log('RemoteInput', '$msg');
+        selfCheckStatus.value = '异常 ${resp.statusCode}：$brief';
+      }
+      client.close();
+    } catch (e) {
+      final msg = '远控服务自检异常: $e';
+      debugPrint('$msg');
+      AppLogger.log('RemoteInput', '$msg');
+      selfCheckStatus.value = '异常：$e';
+    }
+  }
+
+  /// 页面生成异常时的降级 HTML：宁可给手机一个可读的提示页，也不要 500 裸页。
+  String _degradedPage(String serverUrl, Object error) {
+    final err = error.toString().replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    return '''
+<!DOCTYPE html>
+<html>
+<head>
+  <title>海因影视 - 管理页加载异常</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 24px; background: #121212; color: #eee; }
+    h3 { margin: 0 0 12px; }
+    p { color: #999; font-size: 14px; line-height: 1.7; word-break: break-all; }
+    code { color: #00C8E0; }
+    button { margin-top: 16px; padding: 10px 18px; border: 0; border-radius: 6px; background: #00C8E0; color: #06232b; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <h3>⚠️ 管理页加载异常</h3>
+  <p>错误摘要：<code>$err</code></p>
+  <p>电视端地址：<code>$serverUrl</code></p>
+  <p>请点下方按钮重试；若仍失败，请把上面的错误摘要发给开发者。</p>
+  <button onclick="location.reload()">重新加载</button>
+</body>
+</html>
+''';
+  }
+
+  /// 设置页（异步）降级包装。
+  Future<String> _safeSettingsPage(String serverUrl) async {
+    try {
+      return await _getSettingsPageHTML(serverUrl);
+    } catch (e, st) {
+      final msg = '设置页生成异常: $e';
+      debugPrint('$msg');
+      debugPrint('$st');
+      AppLogger.log('RemoteInput', '$msg');
+      return _degradedPage(serverUrl, e);
+    }
+  }
+
+  /// 其它页（同步）降级包装。
+  String _safeSyncPage(String Function() builder, String serverUrl) {
+    try {
+      return builder();
+    } catch (e, st) {
+      final msg = '远控页面生成异常: $e';
+      debugPrint('$msg');
+      debugPrint('$st');
+      AppLogger.log('RemoteInput', '$msg');
+      return _degradedPage(serverUrl, e);
+    }
+  }
+
+  /// 列出本机所有非回环 IPv4 地址（诊断用；也可用于选择二维码地址）。
+  Future<List<String>> _localIpList() async {
+    final result = <String>[];
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
@@ -2292,9 +2582,45 @@ class RemoteInputService {
       for (final interface in interfaces) {
         for (final addr in interface.addresses) {
           if (!addr.isLoopback && addr.type == InternetAddressType.IPv4) {
-            return addr.address;
+            result.add('${interface.name}: ${addr.address}');
           }
         }
+      }
+    } catch (e) {
+      debugPrint('获取本地IP列表失败: $e');
+    }
+    return result;
+  }
+
+  Future<String> _getLocalIp() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLinkLocal: false,
+      );
+      // 🔴 2026-11-08：Android 设备常有多张网卡（wlan / eth / 虚拟网卡），
+      //   取「第一个非回环 IPv4」可能拿到手机根本连不上的那张（VPN、热点、虚拟网卡）。
+      //   现在按 wlan > eth > 其它 的优先级挑，优先保证手机扫到的地址可达。
+      final all = <String, List<String>>{};
+      for (final interface in interfaces) {
+        final list = <String>[];
+        for (final addr in interface.addresses) {
+          if (!addr.isLoopback && addr.type == InternetAddressType.IPv4) {
+            list.add(addr.address);
+          }
+        }
+        if (list.isNotEmpty) all[interface.name] = list;
+      }
+      final ordered = <String>[
+        ...all.keys.where((n) => n.contains('wlan')),
+        ...all.keys.where((n) => n.contains('eth')),
+        ...all.keys.where(
+          (n) => !n.contains('wlan') && !n.contains('eth'),
+        ),
+      ];
+      for (final name in ordered) {
+        final list = all[name]!;
+        if (list.isNotEmpty) return list.first;
       }
     } catch (e) {
       debugPrint('获取本地IP失败: $e');

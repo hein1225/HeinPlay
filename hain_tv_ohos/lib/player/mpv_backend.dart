@@ -11,18 +11,30 @@ import 'video_player_backend_impl.dart'; // 复用 stripInternalRequestHeaders
 import 'video_render_mode.dart';
 import '../utils/log_redactor.dart';
 
+/// mpv 请求分片时使用的默认 UA（与 avplayer 路径同口径）。
+///
+/// 🔴🔴🔴 2026-11-06：此前 mpv 打开时 **headers 为空**（播放页调用 open 未传 headers），
+///   mpv 于是用 libmpv/ffmpeg 的默认 UA 拉 m3u8 与分片。
+///   真机故障（hilog 2026-11-06 15:02:14~15:02:26）：mpv 拉分片时
+///   `tls: IO error: End of file` + `Segment 395 of playlist 0 failed too many times`
+///   ⇒ 画面黑屏。带 UA/Referer 是 CDN 兼容性最省事的补救手段
+///   （部分 CDN 对无 UA / 异常 UA 的请求直接断连而不是返回 403）。
+const String _mpvDefaultUserAgent =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+    ' (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
+
 /// mpv 后端（HarmonyOS，基于 @mpv-ohos/mpv-arkts）。
 ///
-/// 与 avplayer / fvp 后端**不同**：mpv 不走 `video_player` 的
+/// 与 avplayer 后端**不同**：mpv 不走 `video_player` 的
 /// `VideoPlayerController`，而是经自己的 ArkTS 层（MpvBridge.ets）渲染与控
 /// 制 —— 原生侧用鸿蒙 XComponent 承载 libmpv 的画面，Dart 侧只通过
 /// MethodChannel（控制）+ EventChannel（状态）桥接。
 ///
-/// 渲染路径是 **PlatformView（XComponent 层）**，不是 fvp 的 texture 推帧 —
+/// 渲染路径是 **PlatformView（XComponent 层）**，不是 texture 推帧 —
 /// 即 mpv-arkts 自带的 PlayerSurface 模式，故 buildVideoWidget 返回 OhosView。
 ///
 /// 续播语义：open 时把 startAt 透传给原生，由 mpv-arkts 的 MediaOptions.start
-/// 在加载时即定位（映射 mpv 的 start 选项，秒），从根本上规避 fvp 的
+/// 在加载时即定位（映射 mpv 的 start 选项，秒），从根本上规避「起播后才 seek」的
 /// 「空 buffer 下 inCache 式丢 seek → 续播死循环」缺陷。
 class MpvBackend implements VideoPlayerBackend {
   static const String _viewType = 'heinplay_mpv';
@@ -479,13 +491,44 @@ class MpvBackend implements VideoPlayerBackend {
     await _invoke('open', {
       'url': url,
       'startAtMs': startAt?.inMilliseconds ?? 0,
-      'headers': stripInternalRequestHeaders(headers, force: true),
+      // 🔴🔴🔴 2026-11-06：**不再传空 headers**。
+      //   播放页调用 open 时不传 headers ⇒ 原生收到空表 ⇒ mpv 用默认 UA 拉流，
+      //   真机上分片请求被 CDN 断连（tls: IO error: End of file）⇒ 黑屏。
+      //   这里补齐 UA/Accept/Referer（与 avplayer 路径同口径），
+      //   调用方显式传入的 headers 仍然优先。
+      'headers': _effectiveHeaders(url, headers),
       'isLive': isLive,
       'forceSoftware': forceSoftware,
       // 🔒 隐私：把需遮蔽的 LunaTV 服务器地址下发给原生层，
       //    使 mpv 原生日志（hilog）里的同一地址也被遮蔽。
       'sensitiveHosts': LogRedactor.sensitiveHosts,
     });
+  }
+
+  /// 组装 mpv 实际使用的请求头。
+  ///
+  /// 优先级：调用方传入的 headers > 默认 UA/Accept > 按 URL 派生的 Referer。
+  Map<String, String> _effectiveHeaders(
+    String url,
+    Map<String, String>? headers,
+  ) {
+    final result = <String, String>{
+      'User-Agent': _mpvDefaultUserAgent,
+      'Accept': '*/*',
+      ...?stripInternalRequestHeaders(headers),
+    };
+    if (!result.containsKey('Referer')) {
+      try {
+        final uri = Uri.parse(url);
+        if (uri.scheme.startsWith('http')) {
+          result['Referer'] = '${uri.scheme}://${uri.host}/';
+          result['Origin'] = '${uri.scheme}://${uri.host}';
+        }
+      } catch (_) {
+        // 忽略非法 URL
+      }
+    }
+    return result;
   }
 
   /// 🔴 2026-10-07：[forceSoftware] 由硬解黑屏看门狗在重建会话时置 true，

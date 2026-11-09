@@ -30,7 +30,7 @@ abstract class VideoPlayerBackend {
     bool isLive = false,
     VideoFormat? formatHint,
     /// 强制使用 textureView 渲染（即使平台默认是 platformView）。
-    /// 仅供 fvp 后端使用：Android 上 fvp/libmdk 的 platformView 路径点播会卡死。
+    /// 仅供特定后端使用：Android 上该内核的 platformView 路径点播会卡死。
     bool preferTextureView = false,
   });
 
@@ -59,8 +59,8 @@ abstract class VideoPlayerBackend {
   /// 各后端以空实现满足契约时，订阅方须自行设置超时兜底，避免永不切换。
   Stream<void> get firstFrameStream;
 
-  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
-  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅 fvp 后端会赋值并触发，
+  /// 播放器卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
+  /// 上抛到播放页以自动重建后端。仅对应后端会赋值并触发，
   /// 其余后端以空实现满足接口契约。
   void set onUnrecoverableStall(VoidCallback? cb);
 
@@ -83,7 +83,7 @@ abstract class VideoPlayerBackend {
   ///     open() 等 view 创建 → view 要 buildVideoWidget 被调用
   ///       → 被闸门拦住 → 闸门要等位置事件 → 位置事件要 view 创建。
   ///
-  ///   走 texture 的后端（fvp/avplayer/video_player）不受影响：它们的
+  ///   走 texture 的后端（avplayer/video_player）不受影响：它们的
   ///   `open()` 不依赖 Flutter 侧挂载，引擎自行出帧并上报位置，
   ///   闸门因此能正常开闸，之后再挂载也不迟。
   ///

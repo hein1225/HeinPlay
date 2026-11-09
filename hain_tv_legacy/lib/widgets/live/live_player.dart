@@ -277,7 +277,7 @@ class _LivePlayerState extends State<LivePlayer> {
 
   /// 后台关闭后由用户手动继续播放：恢复入口在 live_player_screen 通过卸载并
   /// 重挂 LivePlayer（全新实例）实现。卸载走 Flutter 正常的平台视图拆除流程，
-  /// 由系统先释放 fvp 视频纹理与 SurfaceView，再延迟释放后端，规避“组件仍挂载时
+  /// 由系统先释放视频纹理与 SurfaceView，再延迟释放后端，规避“组件仍挂载时
   /// 手动 dispose 后端 → 原生 surface 回调打在已释放后端上 → SIGSEGV 闪退”的问题。
 
   @override
@@ -295,7 +295,7 @@ class _LivePlayerState extends State<LivePlayer> {
     }
     // 销毁播放器后端。
     //
-    // 立即销毁时 VideoPlayer 纹理仍挂载于正在卸载的子树，Windows FVP 释放
+    // 立即销毁时 VideoPlayer 纹理仍挂载于正在卸载的子树，原生播放器释放
     // 纹理时易与渲染线程竞态导致退出卡死/闪退。因此先立即暂停（停止渲染
     // 与声音），再延迟到 widget 树卸载完成后销毁，且不阻塞页面退出。
     final backend = _backend;

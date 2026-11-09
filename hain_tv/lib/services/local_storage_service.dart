@@ -16,6 +16,10 @@ class PlayRecord {
   final String? doubanId;
   final String? year;
 
+  /// 🔴 2026-11-04（1.4.2）本条记录当时使用的**播放器后端**名（本地专用字段，
+  ///   不上传 LunaTV）。详情页首段预取按它解析，保证预取与起播同一后端。
+  final String? playerBackend;
+
   const PlayRecord({
     required this.source,
     required this.id,
@@ -28,6 +32,7 @@ class PlayRecord {
     required this.updatedAt,
     this.doubanId,
     this.year,
+    this.playerBackend,
   });
 
   factory PlayRecord.fromJson(Map<String, dynamic> json) {
@@ -43,6 +48,7 @@ class PlayRecord {
       updatedAt: DateTime.tryParse(json['updatedAt'] ?? '') ?? DateTime.now(),
       doubanId: json['doubanId']?.toString(),
       year: json['year']?.toString(),
+      playerBackend: json['playerBackend']?.toString(),
     );
   }
 
@@ -59,6 +65,7 @@ class PlayRecord {
       'updatedAt': updatedAt.toIso8601String(),
       if (doubanId != null) 'doubanId': doubanId,
       if (year != null) 'year': year,
+      if (playerBackend != null) 'playerBackend': playerBackend,
     };
   }
 }

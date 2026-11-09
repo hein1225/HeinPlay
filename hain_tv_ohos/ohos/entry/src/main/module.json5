@@ -126,6 +126,18 @@
           ],
           "when": "inuse"
         }
+      },
+      {
+        // 🔴🔴 2026-11-04 新增：通知策略访问权限（写系统媒体音量所需）。
+        //
+        // 鸿蒙上写**系统媒体音量**用 `AudioManager.setVolume(AudioVolumeType.MEDIA, step)`
+        // （SDK 中虽标注 @deprecated since 9，但仍属公开 API，三方可调用），
+        // 该接口要求 `ohos.permission.ACCESS_NOTIFICATION_POLICY`。
+        // PermissionDefinitions.json 中该权限为 system_grant + availableLevel: normal
+        // ⇒ **普通三方应用可申请**（安装时由系统授予）。
+        //
+        // 不申请的后果：`setVolume` 抛 201（权限不足）⇒ 手势调系统音量无效。
+        "name": "ohos.permission.ACCESS_NOTIFICATION_POLICY"
       }
     ]
   }

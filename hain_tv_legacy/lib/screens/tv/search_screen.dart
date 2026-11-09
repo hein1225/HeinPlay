@@ -168,26 +168,31 @@ class SearchScreenState extends State<SearchScreen> {
     _loadSearchHistory();
 
     try {
-      final response = await SearchService.search(
+      final response = await SearchService.searchForPage(
         keyword: trimmed,
         cancelClient: client,
         fuzzy: true,
+        // 🔴 2026-11-04（1.4.2 F2 修正）：结果**已经是聚合后的**，
+        //   且「先聚合再补海报」⇒ 第一个源的卡片很快就能出海报。
         onProgress: (results, progressText) {
-          if (mounted && _searchClient == client) {
-            _syncResultFocusNodes();
-            setState(() {
-              _results = results;
-              _progressText = progressText;
-            });
-          }
+          if (!mounted || _searchClient != client) return;
+          _syncResultFocusNodes();
+          setState(() {
+            _results = results;
+            _progressText = progressText;
+          });
         },
       );
       if (mounted && _searchClient == client) {
+        final data = response.success
+            ? (response.data ?? <SearchResult>[])
+            : <SearchResult>[];
+        if (!mounted || _searchClient != client) return;
         setState(() {
           _loading = false;
           _progressText = null;
           if (response.success) {
-            _results = response.data ?? [];
+            _results = data;
           } else {
             _error = response.message;
           }
@@ -223,8 +228,14 @@ class SearchScreenState extends State<SearchScreen> {
     await LocalStorageService.addSearchHistory(result.title);
     _loadSearchHistory();
     if (!mounted) return;
+    // 聚合结果：进入详情页时带上该片的全部来源，可在详情页内切换源。
+    final aggregated = result.aggregatedSources;
     Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => DetailScreen.fromSearchResult(result)),
+      MaterialPageRoute(
+        builder: (_) => aggregated.length > 1
+            ? DetailScreen.fromSearchResults(aggregated, searchOnLoad: true)
+            : DetailScreen.fromSearchResult(result),
+      ),
     );
   }
 
@@ -880,6 +891,9 @@ class SearchScreenState extends State<SearchScreen> {
         title: result.title,
         posterUrl: result.poster,
         year: result.year,
+        subtitle: result.sourceCount > 1
+            ? '共 ${result.sourceCount} 个源'
+            : result.sourceName,
         onTap: () => _openDetail(result),
       );
     }).toList();

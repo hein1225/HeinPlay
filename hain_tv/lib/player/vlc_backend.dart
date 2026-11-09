@@ -65,7 +65,7 @@ class VlcBackend implements VideoPlayerBackend {
 
   @override
   void set onUnrecoverableStall(VoidCallback? cb) {
-    // VLC 后端不触发续播卡死回退（其无 fvp 续播竞态），空实现满足接口契约。
+    // VLC 后端不触发续播卡死回退（其无该竞态），空实现满足接口契约。
   }
 
   @override
@@ -137,7 +137,7 @@ class VlcBackend implements VideoPlayerBackend {
       WindowsLogger.log('VlcBackend', '全局代理: $finalUrl');
     }
 
-    // vlc_player 通过 httpHeaders 传递请求头，补齐与 FVP 一致的默认值。
+    // vlc_player 通过 httpHeaders 传递请求头，补齐与其他后端一致的默认值。
     final httpHeaders = <String, String>{
       'User-Agent': _defaultUserAgent,
       'Accept': '*/*',
@@ -146,7 +146,7 @@ class VlcBackend implements VideoPlayerBackend {
       ...?stripInternalRequestHeaders(headers),
     };
 
-    // 点播/回放才跟随「点播设置 → 缓冲模式」（与 fvp / ExoPlayer 同一套档位）：
+    // 点播/回放才跟随「点播设置 → 缓冲模式」（与 mpv / ExoPlayer 同一套档位）：
     // 标准 3s / 增强 8s / 强力 15s。
     // 直播不应用任何缓冲档位（全平台一致），固定用 libvlc 的最小合理值，
     // 保证起播/换台速度不受用户把点播缓冲调大影响。

@@ -14,6 +14,7 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
     show VideoPlayerPlatform;
 import '../services/ad_filter_service.dart';
 import '../services/local_m3u8_proxy.dart';
+import '../services/local_trimmed_m3u8.dart';
 import '../services/user_data_service.dart';
 import '../utils/windows_logger.dart';
 import 'buffer_profile_config.dart';
@@ -25,8 +26,8 @@ const _defaultUserAgent =
     ' (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
 
 /// 缓冲窗口的适用判据（详见 open() 中 setBufferRange 处的注释）：
-/// 不能按操作系统判断 —— Android 上用户可在「ExoPlayer」与「fvp」两个后端之间切换
-/// （见 player_backend_factory.dart 的 `availableBackends`），只有选中 fvp 时缓冲窗口
+/// 不能按操作系统判断 —— 各平台用户可在不同后端之间切换
+/// （见 player_backend_factory.dart 的 `availableBackends`），只有选中特定后端时缓冲窗口
 /// 才该由 setBufferRange 控制，选中 ExoPlayer 时由 ExoPlayerBufferConfig 经
 /// MethodChannel 下发。本文件因此以「谁传了 bufferConfig」为判据。
 
@@ -43,8 +44,21 @@ Map<String, String> _refererFor(String url) {
   return {};
 }
 
-bool _isLocalProxyUrl(String url) {
-  try {
+/// 🔴🔴🔴 2026-11-06（**方案 A**）：求「用于派生 Referer 的源地址」。
+///
+/// 方案 A 下 `url` 是**本地裁剪列表**（file://），但分片实际来自远程 CDN
+/// ⇒ Referer/Origin 必须按**原始源地址**给，否则 CDN 校验失败（403）。
+///
+/// 返回原始源地址（若方案 A 生效）；否则原样返回 [url]。
+String _sourceUrlForReferer(String url) {
+  final source = LocalTrimmedM3u8Builder.sourceUrl;
+  if (source != null && source.isNotEmpty && url.startsWith('file://')) {
+    return source;
+  }
+  return url;
+}
+
+bool _isLocalProxyUrl(String url) {  try {
     final uri = Uri.parse(url);
     return uri.scheme.startsWith('http') &&
         (uri.host == '127.0.0.1' || uri.host == 'localhost');
@@ -57,7 +71,7 @@ bool _isLocalProxyUrl(String url) {
 ///
 /// 仅 ExoPlayer 后端（Android 的 video_player_android）会由原生插件剥离
 /// x-heinplay-proxy-url 并解析为 OkHttp 代理，因此该平台需保留；
-/// 其余平台或后端（fvp/libmdk、vlc）不解析该键，丢弃避免泄漏到上游请求。
+/// 其余平台或后端（mpv、vlc）不解析该键，丢弃避免泄漏到上游请求。
 Map<String, String>? stripInternalRequestHeaders(
   Map<String, String>? headers, {
   bool force = false,
@@ -114,56 +128,23 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   ///   用它判断状态是否切换（见 `_startPositionTimer` 内注释）。
   String _lastProgressState = '';
 
-  // —— 续播 seek 自愈（仅 fvp 需要；ExoPlayer seek 可靠，不走此路径）——
-  // _fvpMode：后端是否为 fvp（由调用方显式传入 isFvpBackend 决定）。
-  // 不再用「fvpVideoDecoders 是否为 null」判定 —— 真机默认硬解时 FvpBackend 传
-  // fvpVideoDecoders=null（解码交 fvp 内置），但后端仍是 fvp；旧判定会把真机 fvp
-  // 误算成 _fvpMode=false，导致续播重试/stall 自愈整段失效（2026-09-24 证伪）。
-  //   故可用它可靠区分后端，避免给 ExoPlayer 加无谓的延迟重试。
-  // _resumeTarget：本次 open 的续播目标位置。fvp 在部分源上 seekTo 仅设置时钟、
-  //   读取线程未跳到目标段，且 value.position/value.buffered 会谎报为时钟值，导致
-  //   「基于 bufferedEnd 的判定」失效 → 永久冻结（时钟在续播点、读取停在分段 0）。
-  //   故在播放中检测到「playing 但 position 持续不推进且非网络缓冲等待」时，主动
-  //   重试 seek；重试耗尽则回退从片头播放（远比永久冻结可接受）。
-  // _stallRecoveries / _lastStallRecoverAt：限制自愈重试频率，避免正常网络缓冲抖动误触发。
-  bool _fvpMode = false;
+  // —— 续播定位作用域（起播定位期间有效）——
+  // _resumeTarget：本次 open 的续播目标位置。
+  //   系统级硬解播放器（AVPlayer / ExoPlayer）seek 语义可靠，起始定位一次即落地；
+  //   但保留该作用域是为了在「用户手动 seek」时立即关闭「起播定位自愈」，
+  //   避免把用户的新意图误判成「定位失败」而拉回起播点。
   Duration? _resumeTarget;
 
-  // _resumeSeekDeadline：「续播定位自愈」的**有效期截止时间**。
-  //
-  // 🔴 2026-09-28 修复「鸿蒙版 fvp 偶发播放记录定位失败」（用户报障）。
+  // 🔴 2026-09-28 修复「鸿蒙版偶发播放记录定位失败」（用户报障）。
   //
   // 原实现里 _resumeTarget 只在 open() 赋值、仅在「回退片头」时清空，
-  // 于是整个播放期间它都非 null，stall 自愈判定（见 _startPositionTimer）会一直
-  // 拿着**起播点**做校验。用户一旦手动 seek 到别处，自愈就可能把正常播放误判成
-  // 「续播定位失败」，然后 seek 回起播点 —— 观感就是「画面突然跳回很久以前的位置」，
-  // 用户报告为「播放记录定位失败」。
-  // 实测日志（设备 9CN0223912004329）：
-  //     12:18:31 seek target=695859ms          （用户快退）
-  //     12:18:34 seek target=649320ms          （用户再快退）
-  //              进度 position=649320ms buffered=651199ms   ← 正常播放中
-  //     ⚠️ FVP_DECODE_STALL: position 卡在 649320ms 已≥2s 无推进
-  //     [STALL-RECOVER] 续播定位疑似失败，重试 seek(743000ms) 第 1/3 次
-  //                                    ↑ 跳回起播点 743s，用户看到「定位失败」
-  //     随后 12:18:39 第 2/3 次、12:18:54 第 3/3 次，重试耗尽后上抛
-  //     onUnrecoverableStall → 播放页重建播放器（等于从头再来）。
+  // 于是整个播放期间它都非 null，stall 判定会一直拿着**起播点**做校验。
+  // 用户一旦手动 seek 到别处，就可能把正常播放误判成「续播定位失败」，
+  // 然后 seek 回起播点 —— 观感就是「画面突然跳回很久以前的位置」。
   //
-  // 处置：给自愈加一个明确的有效期。真需要自愈的场景是「起播定位后读取线程没跳段」，
-  // 它必然在起播后很短时间内暴露；窗口内仍救不回来就说明不是该机制能处理的问题，
-  // 应当放手让播放继续进行，而不是无限期地拿旧目标反复 seek。
-  DateTime? _resumeSeekDeadline;
-  static const Duration _resumeSeekWindow = Duration(seconds: 20);
-
-  int _stallRecoveries = 0;
-  static const int _maxStallRecoveries = 3;
-
-  // _fvpStallSince：position 开始「不推进」的时刻；一旦 position 有推进即清零。
-  //
-  // 用于把「正常缓冲」与「读取线程真死」分开 —— 两者的观测特征完全相同
-  // （position 不推进 + 前方无缓冲），唯一区别是**持续时间**：
-  // 正常缓冲会在几秒内恢复，真死锁则无限期停滞。
-  // 故不改用更复杂的判据，只把时限拉长到 [_fvpDeadlockMs]。
-  DateTime? _fvpStallSince;
+  // 处置：系统级硬解播放器的起始定位一次即落地，定位完成后立即把
+  // _resumeTarget 置 null（见 open() 末尾），此后不再参与任何判定；
+  // 用户手动 seek 时也会立即关闭该作用域。
 
   // ══════════════════════════════════════════════════════════════════════
   // 🔴🔴🔴 2026-10-24（HeinPlay 本地 fork，第十五轮）：**avp 冻结自愈**。
@@ -195,7 +176,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
   /// 是否为 avp 后端（冻结自愈仅对 avp 生效）。
   ///
-  /// ⚠️ mpv/fvp 也有自己的位置上报语义（mpv 走真实 PTS、fvp 会谎报 position），
+  /// ⚠️ mpv 也有自己的位置上报语义（mpv 走真实 PTS），
   ///   「position 与 buffered 同时冻结」在它们身上不成立 ⇒ 不能复用本判据。
   bool _avpMode = false;
 
@@ -221,17 +202,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   ///   而真死是无限期的（实测冻了 17s 仍无任何进展）。
   static const Duration _avpFreezeRecoverMs = Duration(seconds: 6);
 
-  /// fvp 判定「读取线程真死」所需的连续停滞时长。
-  ///
-  /// 🔴 2026-09-28 定标依据：起播缓冲期（含续播定位）实测最长约 2~4 秒，
-  /// 网络抖动导致的重缓冲通常也在 5 秒内恢复。取 8 秒既能让正常场面全部平安
-  /// 通过，又能在真死锁时及时兜底。**不要再调回 2 秒** —— 那正是
-  /// 「每次打开播放记录都往前跳一些」误伤的根因。
-  static const Duration _fvpDeadlockMs = Duration(seconds: 8);
-
   // _avPlayerMode：后端是否为鸿蒙原生 AVPlayer（video_player_ohos）。
   //
-  // ⚠️ 它的唯一用途是**选择起始定位的校验判据**，不是给 AVPlayer 套 fvp 式补偿逻辑。
+  // ⚠️ 它的唯一用途是**选择起始定位的校验判据**，不是给 AVPlayer 套额外补偿逻辑。
   // AVPlayer 与 ExoPlayer 同属系统级硬解播放器，起始定位共用同一套
   // 「seek 一次 → 校验 → 重试 → 失败回退」逻辑（见 open() 内该分支注释），
   // 只是二者 `VideoPlayerValue` 的语义不同，故校验字段不同：
@@ -261,7 +234,16 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   /// 二者相差一个固定偏移 [_trimOffsetMs] ⇒ 统一在此换算。
   ///
   /// 实时读代理（而非缓存）：换源时代理会把裁剪状态清零，自动恢复为 0。
-  int get _trimOffsetMs => LocalM3u8Proxy.currentInstance?.trimOffsetMs ?? 0;
+  ///
+  /// 🔴🔴🔴 2026-11-06（**方案 A**）：代理模式之外还有一条**本地裁剪文件**
+  /// 路径（去广告关闭时启用），此时**没有代理实例**，裁剪偏移由
+  /// `LocalTrimmedM3u8Builder.activeTrimOffsetMs` 提供。
+  /// 两个来源语义一致（都是「落点片在原始名义轴上的起点」）⇒ 取非零者。
+  int get _trimOffsetMs {
+    final proxyOffset = LocalM3u8Proxy.currentInstance?.trimOffsetMs ?? 0;
+    if (proxyOffset > 0) return proxyOffset;
+    return LocalTrimmedM3u8Builder.activeTrimOffsetMs;
+  }
 
   // —— seek 合并（coalescing）状态，见 seek() 的注释 ——
   // _seekInFlight：当前是否有一次 seek 正在下发（await 未返回）。
@@ -272,7 +254,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
   // （已删除 _bufferConfig 字段与 seek 收紧窗口补丁）
   //
-  // 🔴 2026-09-28 复盘：曾加过「seek 时把 fvp 预读窗口 max 压到 2000ms」
+  // 🔴 2026-09-28 复盘：曾加过「seek 时把预读窗口 max 压到 2000ms」
   // 想修「快进快退后往前跳」，**方向完全错误，已全部删除**。
   //
   // 真因是 seek flags（见 player_backend_factory.dart 中 fastSeek 的说明）：
@@ -284,11 +266,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   // 缓存越小 → 越易落到范围外 → 越频繁退回 backward 回溯路径，
   // 等于**放大**了跳变。教训：改缓冲窗口前先确认 seek flags 是否正确。
 
-  // onUnrecoverableStall：fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op
-  // （reader 真死）时上抛，由播放页重建为 ExoPlayer（保留续播点）。
-  // 仅 _fvpMode=true 且回调已注册时触发。
+  // onUnrecoverableStall：播放器已死（seek 后进入不可恢复的 error 态等）时上抛，
+  // 由播放页原地重建后端（保留续播点）。
   VoidCallback? onUnrecoverableStall;
-  bool _unrecoverableSignaled = false;
 
   /// 🔴🔴🔴 2026-10-24（第十六轮）：**seek 目标落在「裁剪落点之前」时，请求重建**。
   ///
@@ -316,6 +296,17 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   ///   而不是「当前播放位置」（播放器已死时 position 冻结 ⇒ 落点会错）。
   /// 详见 [onUnrecoverableStall] 的调用点。
   int _lastSeekTargetUserMs = 0;
+
+  /// 🔴🔴🔴 2026-11-06：**本次 open 的起播落点**（用户轴，毫秒）。
+  ///
+  /// 【为什么需要】裁剪模式（方案 A / 代理裁剪）下 AVPlayer **从落点片直接起播**，
+  ///   **不发 seek** ⇒ [_lastSeekTargetUserMs]（仅在 seek() 里更新）恒为 0。
+  ///   一旦播放器因任何致命错误需要重建，落点就会退化成 0 ⇒
+  ///   「读取播放记录失败，直接从头开始播放」。
+  ///
+  /// 【真机故障】hilog 2026-11-06 15:01:37（续播落点 1450000ms）：
+  ///   分片 IO 失败触发 AVP-FATAL-RECOVER ⇒ 重建到 0ms ⇒ 从头播放。
+  int _startTargetUserMs = 0;
 
   /// 🔴 2026-10-24（第十七轮）：**seek 快速失败判据**。
   ///
@@ -382,7 +373,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   //   ⇒ 用户报的「快进快退偶尔能用偶尔不能用」在此闭环。
   //
   // 【额度】② ③ 走 [onSeekRebuildRequested]（**独立额度** [_seekRebuildRetries]），
-  //   不消耗「播放器已死」的 [_fvpStallRetries] ⇒ 连续多次快进也不会被限流。
+  //   不消耗「播放器已死」的重建额度 ⇒ 连续多次快进也不会被限流。
   // ══════════════════════════════════════════════════════════════════
 
   /// 【第二十一轮】本次 seek 的目标（**代理相对轴**，毫秒）缓存。
@@ -513,8 +504,6 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     bool isLive = false,
     VideoFormat? formatHint,
     bool preferTextureView = false,
-    bool isFvpBackend = false,
-    List<String>? fvpVideoDecoders,
     bool isAvPlayerBackend = false,
   }) async {
     await dispose();
@@ -527,28 +516,23 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     _lastStallCheck = DateTime.now();
     _lastProgressLog = DateTime.now();
     _lastProgressState = '';
-    // 续播 seek 自愈状态重置（仅 fvp 后端启用；_fvpMode 由调用方显式传入的
-    // isFvpBackend 决定，与解码器配置无关，确保真机硬解 fvp 也能触发续播自愈）
-    _fvpMode = isFvpBackend;
     // AVPlayer 后端标记：决定起始定位用「位置校验」还是「bufferedEnd 校验」。
-    // 二者互斥（同一次 open 不可能既是 fvp 又是 avplayer），但仍显式赋值以免
-    // 复用同一 impl 实例时残留上一次的后端标记。
+    // 仍显式赋值以免复用同一 impl 实例时残留上一次的后端标记。
     _avPlayerMode = isAvPlayerBackend;
     _resumeTarget = null;
-    _resumeSeekDeadline = null;
-    _stallRecoveries = 0;
-    _fvpStallSince = null;
-    _unrecoverableSignaled = false;
     // 🔴 2026-10-24（第十五轮）：avp 冻结自愈状态重置（换源/重建后端时）。
     _avpFrozenSince = null;
     _avpRecoveryFired = false;
     _avpLastPosition = Duration.zero;
     _avpLastBufferedEnd = Duration.zero;
-    // ⚠️ 冻结自愈仅对 avp 后端生效（mpv/fvp 的冻结语义不同）。
+    // ⚠️ 冻结自愈仅对 avp 后端生效（mpv 的冻结语义不同）。
     _avpMode = isAvPlayerBackend;
     // 🔴 2026-10-24（第十六轮）：新会话 ⇒ 清掉 seek 宽限与上次目标。
     _avpSeekGraceUntil = null;
     _lastSeekTargetUserMs = 0;
+    // 🔴 2026-11-06：记录本次会话的起播落点（用户轴）。
+    // 裁剪模式起播不 seek ⇒ 只能靠它保住「续播落点」不被重建清零。
+    _startTargetUserMs = startAt?.inMilliseconds ?? 0;
     // 🔴 2026-10-24（第十七轮）：新会话 ⇒ 清掉 seek 快速失败判据，
     //   否则上一会话残留的 _seekIssuedAt 会让新会话刚起播就被误判为 seek 失败。
     _seekIssuedAt = null;
@@ -602,7 +586,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           '=> needsProxy=$needsProxy finalUrl=${finalUrl.length > 160 ? "${finalUrl.substring(0, 160)}..." : finalUrl}',
     );
 
-    // 直播流优先使用低延迟缓冲配置；实际缓冲配置由后端包装类（ExoPlayerBackend / FvpBackend）在调用 open 前设置。
+    // 直播流优先使用低延迟缓冲配置；实际缓冲配置由后端包装类在调用 open 前设置。
 
     final lowerFinalUrl = finalUrl.toLowerCase();
     final isNetwork =
@@ -616,7 +600,11 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           ? 'application/vnd.apple.mpegurl,application/x-mpegurl,video/*,*/*;q=0.9'
           : '*/*',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      if (!isLive) ..._refererFor(url),
+      // 🔴🔴🔴 2026-11-06（**方案 A**）：本地裁剪列表（file://）下，
+      //   `url` 是**本地文件**，Referer 必须按**原始 CDN 地址**给，
+      //   否则 AVPlayer 拉远程分片时带的是空/错误的 Referer ⇒ CDN 403。
+      //   方案 A 把原始地址记在 `LocalTrimmedM3u8Builder.sourceUrl`。
+      if (!isLive) ..._refererFor(_sourceUrlForReferer(url)),
       // 仅 Android 直播路径：请求头透传一个内部标记，video_player_android 原生
       // 在构建 ExoPlayer 时据此启用 ffmpeg 音频软解（解 MediaCodec 硬解不了的
       // mp2 等）。点播/其它平台不带该头 → 原生维持纯硬解，不受影响。
@@ -676,9 +664,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
     Future<void> doOpen() async {
       // viewType 选择规则（真机实测结论，勿再改动）：
-      // - Windows / Linux：fvp/libmdk **必须** textureView —— platformView 会导致
+      // - Windows / Linux：**必须** textureView —— platformView 会导致
       //   初始化失败或无法发起网络请求。
-      // - Android：一律 platformView。曾传 preferTextureView=true 试让 Android 的 fvp
+      // - Android：一律 platformView。曾传 preferTextureView=true 试让 Android
       //   也走 textureView，实测**每次都卡死**：initialize 假成功（报「完成」）后只建
       //   2 个 EGL context + AAudio 通路，随后无任何 MediaCodec/CCodec 解码器活动、
       //   无分片请求，画面永久黑屏。同一条 HLS 下 ExoPlayer（platformView）能正常
@@ -701,7 +689,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
       // 预置到 pendingSeekPosition，从而在 prepare 阶段就完成定位。
       // 详见 deps/video_player_ohos 与 pubspec.yaml 的 fork 说明。
       //
-      // ⚠️ 仅 avplayer 后端生效：fvp 与 ExoPlayer 无此入口（前者 libmdk 收到
+      // ⚠️ 仅 avplayer 后端生效：ExoPlayer 无此入口（后者收到
       // prepare(位置) 会从第 0 片顺序下载、反而更糟，历史实测已记录；后者靠
       // seekTo 的内建「丢弃目标点前缓冲」即已满足）。
       if (_avPlayerMode && isNetwork && Platform.isOhos) {
@@ -777,21 +765,18 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
       _controller!.addListener(_onControllerValueChanged);
 
-      // 🔴 2026-10-06：fvp 已从本工程移除（鸿蒙仅 mpv + avplayer）。
-      // 原 fvp 专有扩展 setVideoDecoders(fvpVideoDecoders 参数) 不再调用——
-      // 鸿蒙无 fvp 后端，该分支恒不进入。fvpVideoDecoders 形参保留仅为兼容
       // 既有 open() 调用签名，已无任何引用。
 
       // 分段耗时日志：直播首次进入偶发长时间无画面，需要区分卡在「创建 controller」
       // 「initialize（原生 prepare / DNS / TLS 握手）」还是后续步骤。仅 debugPrint
       // 会被节流丢弃，这里用落盘日志。
 
-      // ⚠️ 2026-09-24 23:2x 回退：曾在此处对 fvp 用 prepare(position:) 把续播点下发给
-      // libmdk（避免 post-init seek 的读取器死寂）。实测**反而更糟**：libmdk 收到
+      // ⚠️ 2026-09-24 23:2x 回退：曾在此处用 prepare(position:) 把续播点下发给
+      // 原内核（避免 post-init seek 的读取器死寂）。实测**反而更糟**：内核收到
       // prepare(续播点) 后并不跳段，而是从第 0 片**顺序下载**到续播点（日志实证 init 期间
       // 依次请求播放列表第 1/2/3…片），导致 initialize 耗时 14-32s（安卓侧虽 init 快但
       // 定位无效），超过 openTimeout(15s) → 误报「播放失败，即将进行自动换源」、起播显著
-      // 变慢、Windows 全线播不了。fvp 仍改回「prepare(0) + initialize 后 seek 续播点」。
+      // 变慢、Windows 全线播不了。仍改回「prepare(0) + initialize 后 seek 续播点」。
       WindowsLogger.log(
         'VideoPlayerBackendImpl',
         'controller 就绪，开始 initialize：format=$effectiveFormatHint '
@@ -818,191 +803,162 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
             '，首帧就绪 size=${_controller!.value.size}',
       );
 
-      // 🔴 2026-10-06：fvp 已从本工程移除。原 fvp 专有扩展 setBufferRange
-      // （缓冲窗口下发）不再调用——鸿蒙无 fvp 后端；Windows/Linux 桌面端的缓冲
+      // 原专有扩展 setBufferRange（缓冲窗口下发）在本工程不再调用；
+      // Windows/Linux 桌面端的缓冲
       // 窗口后续将改为由 mpv 原生属性接管（见独立 mpv 桌面改造任务）。
 
-      // 🔴 2026-10-06：fvp 已从本工程移除。原 Windows fvp 直连的 http-header 双保险
-      // （_controller!.setProperty，fvp 专有扩展）删除——鸿蒙无此路径；桌面端 mpv
+      // 原 Windows 直连的 http-header 双保险（_controller!.setProperty，专有扩展）
+      // 删除——本工程无此路径；桌面端 mpv
       // 改造时由 mpv 原生 http-header 属性接管。
 
       // 若指定了起始位置（播放记录续播 / 拖进度条），在 initialize() 完成后**立即**
       // seek，再开始播放 —— 即「播放记录第一时间读取」。
       //
-      // 🔴 2026-09-22 修正：fvp 后端此前传 deferStartSeek: true，把定位推迟到
+      // 🔴 2026-09-22 修正：某些后端此前传 deferStartSeek: true，把定位推迟到
       // 「起播稳定后再 seek」，用户会先看到片头几十秒才跳走，观感上就是
-      // 「fvp 定位不到播放记录、一播放直接播片头」。
+      // 「定位不到播放记录、一播放直接播片头」。
       //
-      // 当初认定「fvp 在 play() 之前 seek 会卡死」是**误判**：真因是 setBufferRange
+      // 当初认定「在 play() 之前 seek 会卡死」是**误判**：真因是 setBufferRange
       // 被写在 initialize() 之前而静默失效（见上方缓冲窗口处注释），seek 后需要重新
       // 缓冲却只有约 4 秒的预读窗口，于是表现为 position 冻结在 seek 目标、
-      // `FVP_DECODE_STALL` 刷屏。缓冲窗口修好后，initialize() 之后直接 seek 安全，
+      // `AVP_DECODE_STALL` 刷屏。缓冲窗口修好后，initialize() 之后直接 seek 安全，
       // 无需任何延迟。
       //
       // 此处之所以在 play() 之前 seek：让首帧就从目标位置产出，避免从 0 起播后
       // 再跳一下（ExoPlayer 同理）。
       if (startAt != null && startAt > Duration.zero) {
         _resumeTarget = startAt;
-        // 🔴 2026-09-28：「续播定位自愈」的**有效期**只到起始定位结束为止。
-        // 详见下方 _resumeSeekDeadline 的字段注释与 stall 判定处的修复说明。
-        // 这里先登记窗口起点；各分支定位完成后会置 null 关闭自愈。
-        _resumeSeekDeadline = DateTime.now().add(_resumeSeekWindow);
-        if (isFvpBackend) {
-          // fvp：initialize 之后一次性定位到续播点。
+        // 登记起播点；定位完成后会置 null 关闭该作用域。
+        // —— ExoPlayer（安卓/TV/Linux）与 AVPlayer（鸿蒙）共用同一套「系统播放器」
+        //    起始定位逻辑：seek 一次 → 校验是否真正定位 → 未生效则重试 → 仍失败
+        //    才回退片头。二者都是系统级硬解播放器，seek 语义可靠，不需要那套
+        //    「延迟抖动重试」补偿（那是为读取线程缺陷专门打的补丁）。
+        //
+        // 🔴 2026-09-28 修复「鸿蒙版点播起播必闪回片头」（用户报障）：
+        // 此前 AVPlayer 被错误地并入了 ExoPlayer 分支，套用了
+        // `bufferedEnd >= startAt` 判据 —— 但两个播放器的 buffered 语义**不同**：
+        //   · ExoPlayer：`exoPlayer.getBufferedPosition()` = 已下载到的最远位置（绝对量）
+        //   · AVPlayer ：VideoPlayer.ets:828 上报 `playTime + bufferingPosition`
+        //                = 当前播放位置 + 缓冲窗口（相对量，并非「已下载到最远点」）
+        // 于是 AVPlayer 上该判据必然误判：seek 发出后 200ms 内 playTime 还没更新，
+        // bufferedEnd 恒为一个小值（实测恒 2880ms），5 次尝试全判失败 → 执行
+        // `seek(Duration.zero)` → 用户看到「每次起播都闪一下从头播放才到播放记录」。
+        // 实测日志（设备 9CN0223912004329，续播目标 752640ms）：
+        //     seek target=752640ms before=0ms after=752640ms elapsed=5ms
+        //     起始定位未生效(尝试 0..4): bufferedEnd=2880ms target=752640ms
+        //     起始定位彻底失败，回退从 0 播放: target=752640ms
+        //     seek target=0ms   ← 这就是用户看到的「闪一下从头播放」
+        //     seek target=105579ms
+        // 关键：此时 `position` 其实已经正确到 752640ms —— 是判据把正确结果否掉了。
+        //
+        // 因此改为按后端选用对应判据：ExoPlayer 用 bufferedEnd；
+        // AVPlayer 则**不看 position**（理由见下），改为直接等待定位落地。
+        //
+        // 🔴 2026-09-28 修正 AVPlayer 判据（原判据恒为真，等于没有校验）：
+        // 原实现用 `(position - startAt).abs() <= 5s` 判断是否定位成功，
+        // 但 video_player_ohos 的 getPosition() 在 isSeeking=true 期间
+        // **直接返回 seekPosition（即刚下发的目标值）** —— 于是 seek 一发出，
+        // position 立刻「等于」目标，第一次 200ms 轮询就 break，判据永远为真。
+        // 实测（avp 续播 1521s）：Dart 侧 200ms 就判「已定位」，
+        // 而真实 SEEK_DONE 要 3.1 秒后才到，首帧更是 13.9 秒后才送显。
+        // 这个假判据本身没造成误回退（它总是判成功），但也没提供任何保护，
+        // 且掩盖了真实耗时，使问题长期不可见。
+        //
+        // 正确做法：AVPlayer 的起始定位由 ArkTS 侧保证 ——
+        // VideoPlayer.ets 在 PREPARED 时挂起 sendInitialized，直到 SEEK_DONE 才发出，
+        // 故**收到 initialized 事件即代表定位已完成**。Dart 侧此处只需发一次 seek，
+        // 然后交给事件流；不再轮询、不再重复 seek（重复 seek 反而会打断
+        // AVPlayer 正在进行的定位，把 SEEK_DONE 推得更晚）。
+        //
+        // ⚠️ 起始定位是**内部动作**，必须走 _seekImpl 而非公共 seek()：
+        // 公共 seek() 会打印「用户手动 seek」并关闭续播自愈 —— 而这里是播放器
+        // 自己的起播定位，不是用户操作。走公共 seek() 会误报日志、误关自愈。
+        if (_avPlayerMode) {
+          // 🔴🔴 2026-10-08 修复「读播放记录起播后画面卡死」（用户报障）。
           //
-          // ⚠️ 不要改用 prepare(position:)：libmdk 会从第 0 片顺序下载到续播点，
-          // init 拖到 16-32s 并超过 openTimeout（2026-09-24 已撞坑）。
+          // 真机日志实证（设备 9CN0223912004329，续播点 105279ms）：
+          //   17:11:07.694 续播起播定位已预置: 105279ms
+          //   17:11:07.694 createAVPlayer (textureId=1)
+          //   17:11:10.090 avplayerStatus=prepared
+          //   17:11:10.090 PREPARED 起播定位: 105279ms（挂起 sendInitialized，待 SEEK_DONE）
+          //   17:11:10.090 起播定位完成(SEEK_DONE) time=105279ms → sendInitialized
+          //   17:11:10.090 ← 旧实现的第二次 seek 正是在这里执行
+          //   17:11:10.982 avplayerStatus=error
+          //   17:11:10.983 AvPlayer Avoid Error Reporting: {"code":5400103}
+          //   17:11:11.000+ reportBufferedPositionFromPlaybackInfo error: 5400102（连环）
+          //   此后 position 恒为 105279ms、buffering 恒为 true → 画面永久卡死。
           //
-          // 🔴 2026-09-28 删除「3 次带抖动重试」（用户指出）：
-          // 旧实现连发 3 次 seek（startAt / +500ms / +1000ms），理由是「libmdk 在
-          // 部分源上只设时钟、读取线程不跳段」。但用户明确：**当初「播不了」的真因
-          // 是没有从播放记录处缓冲、卡住了**，而那是 setBufferRange 被写在
-          // initialize() 之前静默失效导致的（见上方缓冲窗口处注释，已修）。
-          // 预读窗口修好后，seek 到续播点本身就能正常缓冲，不需要抖动补偿 ——
-          // 而这个抖动是有害的：即使第 1 次已跳段成功，后两次仍会把位置推到
-          // target+1000ms，表现为用户报障的「读播放记录后先往前快进一点才开始播」，
-          // 且污染 _resumeTarget 引发后续的「快退变快进」。
-          // 故此处只发一次精确 seek，落点即为续播点本身。
-          await Future.delayed(const Duration(milliseconds: 250));
-          await _seekImpl(startAt);
-          // ⚠️ 注意：fvp 分支这里**不**清空 _resumeTarget —— libmdk 的 seek 是
-          // 「只设时钟、读取线程未必跳段」的异步行为，上面几次 seek 返回时无法确认
-          // 读取线程是否真的跳了。故保留 _resumeTarget，交给运行期 stall 自愈在
-          // _resumeSeekDeadline 窗口内做最终确认（这正是该自愈机制存在的意义）。
-          // 窗口到期后它会被自动关闭（见 stall 判定处），不再干预后续播放。
-        } else {
-          // —— ExoPlayer（安卓/TV/Linux）与 AVPlayer（鸿蒙）共用同一套「系统播放器」
-          //    起始定位逻辑：seek 一次 → 校验是否真正定位 → 未生效则重试 → 仍失败
-          //    才回退片头。二者都是系统级硬解播放器，seek 语义可靠，不需要 fvp 那套
-          //    「延迟抖动重试」补偿（那是为 libmdk 读取线程缺陷专门打的补丁）。
+          // 症结：`setNextStartPosition` 预置路径（见本文件 create 阶段说明）
+          // **已经把定位做完了** —— ArkTS 侧在 PREPARED 时挂起 sendInitialized，
+          // 直到 SEEK_DONE 才发出。因此 Dart 侧收到 initialized 这一个事实本身
+          // 就等价于「定位已完成」。此时再 `_seekImpl(startAt)` 是对刚完成 seek 的
+          // 播放器**重复 seek**，AVPlayer 状态机立刻进入非法态 → 5400103
+          //（媒体服务内部错误）→ error → playbackInfo 查询连环 5400102。
           //
-          // 🔴 2026-09-28 修复「鸿蒙版点播起播必闪回片头」（用户报障）：
-          // 此前 AVPlayer 被错误地并入了 ExoPlayer 分支，套用了
-          // `bufferedEnd >= startAt` 判据 —— 但两个播放器的 buffered 语义**不同**：
-          //   · ExoPlayer：`exoPlayer.getBufferedPosition()` = 已下载到的最远位置（绝对量）
-          //   · AVPlayer ：VideoPlayer.ets:828 上报 `playTime + bufferingPosition`
-          //                = 当前播放位置 + 缓冲窗口（相对量，并非「已下载到最远点」）
-          // 于是 AVPlayer 上该判据必然误判：seek 发出后 200ms 内 playTime 还没更新，
-          // bufferedEnd 恒为一个小值（实测恒 2880ms），5 次尝试全判失败 → 执行
-          // `seek(Duration.zero)` → 用户看到「每次起播都闪一下从头播放才到播放记录」。
-          // 实测日志（设备 9CN0223912004329，续播目标 752640ms）：
-          //     seek target=752640ms before=0ms after=752640ms elapsed=5ms
-          //     起始定位未生效(尝试 0..4): bufferedEnd=2880ms target=752640ms
-          //     起始定位彻底失败，回退从 0 播放: target=752640ms
-          //     seek target=0ms   ← 这就是用户看到的「闪一下从头播放」
-          //     seek target=105579ms
-          // 关键：此时 `position` 其实已经正确到 752640ms —— 是判据把正确结果否掉了。
+          // 关键证据：「SEEK_DONE → sendInitialized」与旧代码那一行**同为
+          // 17:11:10.090**，零延迟；而 error 出现在 892ms 后。若定位真的还需要
+          // Dart 再推一把，不可能在同一毫秒内就宣布完成。
           //
-          // 因此改为按后端选用对应判据：ExoPlayer 用 bufferedEnd；
-          // AVPlayer 则**不看 position**（理由见下），改为直接等待定位落地。
+          // 这与上方注释写的设计意图一致（「AVPlayer 的起始定位由 ArkTS 侧保证」）,
+          // 但原注释漏掉了「预置路径与 Dart 路径功能重复」这一点，故留下此缺陷。
           //
-          // 🔴 2026-09-28 修正 AVPlayer 判据（原判据恒为真，等于没有校验）：
-          // 原实现用 `(position - startAt).abs() <= 5s` 判断是否定位成功，
-          // 但 video_player_ohos 的 getPosition() 在 isSeeking=true 期间
-          // **直接返回 seekPosition（即刚下发的目标值）** —— 于是 seek 一发出，
-          // position 立刻「等于」目标，第一次 200ms 轮询就 break，判据永远为真。
-          // 实测（avp 续播 1521s）：Dart 侧 200ms 就判「已定位」，
-          // 而真实 SEEK_DONE 要 3.1 秒后才到，首帧更是 13.9 秒后才送显。
-          // 这个假判据本身没造成误回退（它总是判成功），但也没提供任何保护，
-          // 且掩盖了真实耗时，使问题长期不可见。
-          //
-          // 正确做法：AVPlayer 的起始定位由 ArkTS 侧保证 ——
-          // VideoPlayer.ets 在 PREPARED 时挂起 sendInitialized，直到 SEEK_DONE 才发出，
-          // 故**收到 initialized 事件即代表定位已完成**。Dart 侧此处只需发一次 seek，
-          // 然后交给事件流；不再轮询、不再重复 seek（重复 seek 反而会打断
-          // AVPlayer 正在进行的定位，把 SEEK_DONE 推得更晚）。
-          //
-          // ⚠️ 起始定位是**内部动作**，必须走 _seekImpl 而非公共 seek()：
-          // 公共 seek() 会打印「用户手动 seek」并关闭续播自愈 —— 而这里是播放器
-          // 自己的起播定位，不是用户操作。走公共 seek() 会误报日志、误关自愈。
-          if (_avPlayerMode) {
-            // 🔴🔴 2026-10-08 修复「读播放记录起播后画面卡死」（用户报障）。
-            //
-            // 真机日志实证（设备 9CN0223912004329，续播点 105279ms）：
-            //   17:11:07.694 续播起播定位已预置: 105279ms
-            //   17:11:07.694 createAVPlayer (textureId=1)
-            //   17:11:10.090 avplayerStatus=prepared
-            //   17:11:10.090 PREPARED 起播定位: 105279ms（挂起 sendInitialized，待 SEEK_DONE）
-            //   17:11:10.090 起播定位完成(SEEK_DONE) time=105279ms → sendInitialized
-            //   17:11:10.090 ← 旧实现的第二次 seek 正是在这里执行
-            //   17:11:10.982 avplayerStatus=error
-            //   17:11:10.983 AvPlayer Avoid Error Reporting: {"code":5400103}
-            //   17:11:11.000+ reportBufferedPositionFromPlaybackInfo error: 5400102（连环）
-            //   此后 position 恒为 105279ms、buffering 恒为 true → 画面永久卡死。
-            //
-            // 症结：`setNextStartPosition` 预置路径（见本文件 create 阶段说明）
-            // **已经把定位做完了** —— ArkTS 侧在 PREPARED 时挂起 sendInitialized，
-            // 直到 SEEK_DONE 才发出。因此 Dart 侧收到 initialized 这一个事实本身
-            // 就等价于「定位已完成」。此时再 `_seekImpl(startAt)` 是对刚完成 seek 的
-            // 播放器**重复 seek**，AVPlayer 状态机立刻进入非法态 → 5400103
-            //（媒体服务内部错误）→ error → playbackInfo 查询连环 5400102。
-            //
-            // 关键证据：「SEEK_DONE → sendInitialized」与旧代码那一行**同为
-            // 17:11:10.090**，零延迟；而 error 出现在 892ms 后。若定位真的还需要
-            // Dart 再推一把，不可能在同一毫秒内就宣布完成。
-            //
-            // 这与上方注释写的设计意图一致（「AVPlayer 的起始定位由 ArkTS 侧保证」）,
-            // 但原注释漏掉了「预置路径与 Dart 路径功能重复」这一点，故留下此缺陷。
-            //
-            // 判据：以「预置是否成功」为准（`_startAtPresetApplied` 在 create 阶段
-            // setNextStartPosition 成功后置 true）。预置成功 → 不再 seek；
-            // 预置失败（平台实现非 OhosVideoPlayer 或抛异常）→ 保留原行为发一次
-            // seek，使无预置能力的平台仍能定位。
-            if (!_startAtPresetApplied) {
-              // 无落点定位需求（startAt 为空/0）⇒ 什么都不做。
-              debugPrint('VideoPlayerBackendImpl AVPlayer 起始定位：无落点需求，跳过');
-            } else if (_trimOffsetMs > 0) {
-              // 🔴 2026-10-24（第十三轮）：**代理已把列表裁到落点片**
-              //   ⇒ AVPlayer 从第 0 片（落点片）起播，**不需要任何 seek**。
-              //   这是唯一不踩「PREPARED 态 seek ⇒ 5400103」且不触发
-              //   「等 initialized ⇒ 等 PLAYING ⇒ 等 texture」死锁的路径。
-              debugPrint(
-                'VideoPlayerBackendImpl AVPlayer 起始定位：代理已裁剪列表，'
-                'offset=${_trimOffsetMs}ms，AVPlayer 直接从落点片起播，无需 seek',
-              );
-            } else {
-              // 🔴 2026-10-24 降级：裁剪未生效（分片表未就绪 / 落点越界等）
-              //   ⇒ 回退为下发一次 seek。此时播放器已 prepared/playing，
-              //   seek 是合法操作（旧实现是在 PREPARED 态 seek 才踩 5400103）。
-              debugPrint(
-                'VideoPlayerBackendImpl AVPlayer 起始定位：代理裁剪未生效，回退为'
-                '下发一次 seek(${startAt.inMilliseconds}ms)',
-              );
-              await _seekImpl(startAt);
-            }
+          // 判据：以「预置是否成功」为准（`_startAtPresetApplied` 在 create 阶段
+          // setNextStartPosition 成功后置 true）。预置成功 → 不再 seek；
+          // 预置失败（平台实现非 OhosVideoPlayer 或抛异常）→ 保留原行为发一次
+          // seek，使无预置能力的平台仍能定位。
+          if (!_startAtPresetApplied) {
+            // 无落点定位需求（startAt 为空/0）⇒ 什么都不做。
+            debugPrint('VideoPlayerBackendImpl AVPlayer 起始定位：无落点需求，跳过');
+          } else if (_trimOffsetMs > 0) {
+            // 🔴 2026-10-24（第十三轮）：**代理已把列表裁到落点片**
+            //   ⇒ AVPlayer 从第 0 片（落点片）起播，**不需要任何 seek**。
+            //   这是唯一不踩「PREPARED 态 seek ⇒ 5400103」且不触发
+            //   「等 initialized ⇒ 等 PLAYING ⇒ 等 texture」死锁的路径。
+            debugPrint(
+              'VideoPlayerBackendImpl AVPlayer 起始定位：代理已裁剪列表，'
+              'offset=${_trimOffsetMs}ms，AVPlayer 直接从落点片起播，无需 seek',
+            );
           } else {
+            // 🔴 2026-10-24 降级：裁剪未生效（分片表未就绪 / 落点越界等）
+            //   ⇒ 回退为下发一次 seek。此时播放器已 prepared/playing，
+            //   seek 是合法操作（旧实现是在 PREPARED 态 seek 才踩 5400103）。
+            debugPrint(
+              'VideoPlayerBackendImpl AVPlayer 起始定位：代理裁剪未生效，回退为'
+              '下发一次 seek(${startAt.inMilliseconds}ms)',
+            );
             await _seekImpl(startAt);
-            var seekResolved = false;
-            for (var attempt = 0; attempt < 5; attempt++) {
-              await Future.delayed(const Duration(milliseconds: 200));
-              final buffered = _controller?.value.buffered ?? const [];
-              final bufferedEnd =
-                  buffered.isNotEmpty ? buffered.last.end : Duration.zero;
-              if (bufferedEnd >= startAt) {
-                seekResolved = true;
-                break;
-              }
-              debugPrint(
-                'VideoPlayerBackendImpl 起始定位未生效(尝试 $attempt): '
-                'bufferedEnd=${bufferedEnd.inMilliseconds}ms '
-                'target=${startAt.inMilliseconds}ms，再次 seek',
-              );
-              await _seekImpl(startAt);
-            }
-            if (!seekResolved) {
-              debugPrint(
-                'VideoPlayerBackendImpl 起始定位彻底失败，回退从 0 播放: '
-                'target=${startAt.inMilliseconds}ms',
-              );
-              await _seekImpl(Duration.zero);
-            }
           }
-          // ExoPlayer / AVPlayer 的定位已在上面同步确认完毕（判据成立即 break），
-          // 无需运行期再自愈，故立即关闭「续播自愈」作用域，避免它在此后整个播放期
-          // 持续拿起播点做 stall 校验、把用户的手动 seek 误判为「定位失败」而拉回。
-          _resumeTarget = null;
-          _resumeSeekDeadline = null;
+        } else {
+          await _seekImpl(startAt);
+          var seekResolved = false;
+          for (var attempt = 0; attempt < 5; attempt++) {
+            await Future.delayed(const Duration(milliseconds: 200));
+            final buffered = _controller?.value.buffered ?? const [];
+            final bufferedEnd =
+                buffered.isNotEmpty ? buffered.last.end : Duration.zero;
+            if (bufferedEnd >= startAt) {
+              seekResolved = true;
+              break;
+            }
+            debugPrint(
+              'VideoPlayerBackendImpl 起始定位未生效(尝试 $attempt): '
+              'bufferedEnd=${bufferedEnd.inMilliseconds}ms '
+              'target=${startAt.inMilliseconds}ms，再次 seek',
+            );
+            await _seekImpl(startAt);
+          }
+          if (!seekResolved) {
+            debugPrint(
+              'VideoPlayerBackendImpl 起始定位彻底失败，回退从 0 播放: '
+              'target=${startAt.inMilliseconds}ms',
+            );
+            await _seekImpl(Duration.zero);
+          }
         }
+        // ExoPlayer / AVPlayer 的定位已在上面同步确认完毕（判据成立即 break），
+        // 无需运行期再自愈，故立即关闭「续播自愈」作用域，避免它在此后整个播放期
+        // 持续拿起播点做 stall 校验、把用户的手动 seek 误判为「定位失败」而拉回。
+        _resumeTarget = null;
       }
       await _controller!.play();
 
@@ -1064,12 +1020,35 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
       //   （open() 会复位它 ⇒ 重建后的新会话可以再次自愈）。
       if (_avpMode && !_avpRecoveryFired) {
         _avpRecoveryFired = true;
+        // 🔴🔴🔴 2026-11-06：**错误分类** + **重建落点不丢**。
+        //
+        // 【分类】原先无条件把任何原生错误都当成「seek 期间 5400103」。
+        //   真机故障（hilog 2026-11-06 15:01:37）：实际错误是
+        //   `code=5411003 BusinessError: IO Network Abnormal … 0000474.ts`
+        //   —— 那是**分片下载失败**（网络/源站侧），不是 seek 致命错误。
+        //   两者混为一谈会让日志误导排查（看起来像 seek 问题，其实是拉流失败）。
+        //
+        // 【落点】重建目标原先只取 [_lastSeekTargetUserMs]（**仅 seek 时更新**）。
+        //   裁剪模式起播**不 seek**（AVPlayer 从落点片直接起播）⇒ 该字段恒为 0
+        //   ⇒ 重建落到 0ms ⇒ 用户看到「读取播放记录失败，直接从头开始播放」。
+        //   现在改为：用户最近 seek 目标 → **本次 open 的起播落点**
+        //   → 0（无任何意图信息时的兜底）。
+        final desc = value.errorDescription ?? '';
+        final codeMatch = RegExp(r'code[=:]\s*(\d{7})').firstMatch(desc);
+        final errorCode = codeMatch?.group(1) ?? '未知';
+        final isSeekFatal = errorCode == '5400103';
+        final isNetworkIo = errorCode == '5411003' || desc.contains('IO Network Abnormal');
+        final recoverTargetMs = _lastSeekTargetUserMs > 0
+            ? _lastSeekTargetUserMs
+            : (_startTargetUserMs > 0 ? _startTargetUserMs : 0);
         WindowsLogger.log(
           'VideoPlayerBackendImpl',
-          '[AVP-FATAL-RECOVER] 收到原生致命错误（seek 期间 5400103）⇒ '
-          '判定 AVPlayer 已死，立即重建播放器到用户目标 '
-          '${_lastSeekTargetUserMs}ms',
+          '[AVP-FATAL-RECOVER] 收到原生致命错误 code=$errorCode '
+          '${isSeekFatal ? "（seek 致命，5400103）" : (isNetworkIo ? "（分片/网络 IO 失败）" : "（其它）")} ⇒ '
+          '判定 AVPlayer 已死，重建到用户目标 ${recoverTargetMs}ms '
+          '（seek目标=$_lastSeekTargetUserMs 起播落点=$_startTargetUserMs）',
         );
+        // 把重建目标告诉上层（上层用它决定续播落点）。
         final cb = onUnrecoverableStall;
         if (cb != null) {
           cb();
@@ -1107,7 +1086,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
       //   末端最多超出播放点 [_kMaxBufferAhead]（= avp 档位上限 120MB ≈ 120s）。
       //
       // ⚠️ 只影响**显示**的缓冲末端，不改任何播放行为；
-      //   本文件仅被 avplayer_backend.dart 使用（exo/mpv/fvp 走各自后端）。
+      //   本文件仅被 avplayer_backend.dart 使用（mpv 走各自后端）。
       final rawBufferedEnd =
           value.buffered.isNotEmpty ? value.buffered.last.end : value.position;
       final capEnd = value.position + _kMaxBufferAhead;
@@ -1136,8 +1115,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
         //   卡顿计时从首帧开始算，而不是从会话创建开始算。
         _lastStallPosition = value.position;
         _lastStallCheck = now;
-        _fvpStallSince = null;
-        WindowsLogger.log(
+          WindowsLogger.log(
           'VideoPlayerBackendImpl',
           '首帧尺寸就绪 size=${value.size} position=${value.position.inMilliseconds}ms',
         );
@@ -1177,9 +1155,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
         _lastProgressState = _progressState;
         final buf = value.buffered;
         final buffered = buf.isNotEmpty ? buf.last.end : Duration.zero;
-        // [FVP-DIAG] bufN = value.buffered 的条目数，是区分两种「buffered 恒等于
-        // position」的关键：bufN>0 表示 fvp 确实上报了缓冲事件、但队列时长为 0
-        // （读取线程未预取）；bufN==0 表示从未上报过缓冲事件（则缓冲条在 fvp 上
+        // [AVP-DIAG] bufN = value.buffered 的条目数，是区分两种「buffered 恒等于
+        // position」的关键：bufN>0 表示确实上报了缓冲事件、但队列时长为 0
+        // （读取线程未预取）；bufN==0 表示从未上报过缓冲事件（则缓冲条在
         // 天然画不出来，与读取无关）。isBuffering 反映 mdk 自己是否在等数据。
         WindowsLogger.log(
           'VideoPlayerBackendImpl',
@@ -1348,12 +1326,6 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
         if (value.position > _lastStallPosition) {
           _lastStallPosition = value.position;
           _lastStallCheck = now;
-          // 位置有推进 → 读取线程活着，死锁计时清零。
-          _fvpStallSince = null;
-        } else {
-          // 位置未推进：开始（或继续）累计死锁时长。仅用于真死锁判定，
-          // 不影响任何 UI —— 正常缓冲也走这里，但达不到 _fvpDeadlockMs。
-          _fvpStallSince ??= now;
         }
         if (now.difference(_lastStallCheck).inMilliseconds >= 2000) {
           final buffered = value.buffered.isNotEmpty
@@ -1413,7 +1385,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           _avpLastPosition = value.position;
           _avpLastBufferedEnd = _avpBufEnd;
           final _avpFrozenAt = _avpFrozenSince;
-          if (_avpMode && // ⚠️ 仅 avp 后端：mpv/fvp 的冻结语义不同，不在此自愈
+          if (_avpMode && // ⚠️ 仅 avp 后端：mpv 的冻结语义不同，不在此自愈
               _avpFrozenAt != null &&
               !_avpRecoveryFired &&
               value.position.inMilliseconds >= 0 && // 🔴 2026-10-31：直播无进度语义
@@ -1439,81 +1411,6 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
             }
           }
 
-          // —— fvp 续播定位失败自愈（2026-09-24）：时钟在续播点但读取线程未跳段 →
-          // 永久冻结。fvp 会谎报 position/buffered 为时钟值，无法靠 bufferedEnd 判定，
-          // 故在此「playing 但 position 持续不推进且非网络缓冲等待」时主动回退：
-          // 先重试 seek 目标段（抖动以绕过 libmdk seek no-op）；重试耗尽后回退从片头
-          // 播放（远比永久冻结可接受）。4s 冷却 + 次数上限避免正常网络缓冲抖动误触发。
-          // fvp 续播卡死时往往 isBuffering==true（假缓冲：读取线程卡在某段，
-          // libmdk 自认为在等数据），用 !isBuffering 会把这类卡死永久排除，
-          // 导致自愈从不触发。改用「buffered 是否领先 position」区分：
-          // 真网络缓冲时 buffered 会明显领先 position；卡死时 buffered≈position（不领先）。
-          final _bufferedEnd = value.buffered.isNotEmpty
-              ? value.buffered.last.end
-              : Duration.zero;
-          final _noForwardBuffer =
-              _bufferedEnd <= value.position + const Duration(milliseconds: 1000);
-
-          // 🔴 2026-09-28 二次修复（用户报障「每次打开播放记录都往前跳一些，
-          //    自己快退到记录点附近还会被弹回去」）：
-          //
-          // 上一版给自愈加了「有效期 + 位置闸」（见下方注释残段），但**判据本身
-          // 仍然无法区分「正在正常缓冲」与「libmdk 读取线程真死」** ——
-          // 两者在观测上完全一致：position 不推进、前方无缓冲。
-          // 结果起播缓冲期必然被判成「定位失败」，于是盲试 seek 把位置推来推去
-          // （抖动目标 +500ms 就是用户看到的「往前跳」），用户手动快退靠近记录点
-          // 时又被拉回记录点（「快退变快进」）。误伤率高到这个自愈有害无益。
-          //
-          // 【处置】删掉「盲试 seek」这一步，只保留**最终兜底：上抛重建后端**。
-          //  · 盲试 seek 删掉的理由：它既无法可靠判定故障，代价又是可见的位置跳变；
-          //    而「真正读取线程死」的场景，重建后端（重新 open + 重新定位）才有效，
-          //    重试同一个 seek 本就不可能救活一个已死的读取线程。
-          //  · 上抛重建保留的理由：这是唯一能在「真死」时恢复的手段，
-          //    且它由 isStalledSince 的**长时限**判定守护（见下），不会误触发。
-          //
-          // 触发门槛从「position 2s 不推进」提高到「position 连续 8s 不推进**且**
-          // 前方始终无缓冲」：正常起播/网络缓冲不会连续 8 秒毫无进展，
-          // 而真死锁是无限期的。宁可晚 6 秒兜底，也不要每次起播都误伤一次。
-          final _resumeDeadline = _resumeSeekDeadline;
-          final _withinResumeWindow =
-              _resumeDeadline != null && now.isBefore(_resumeDeadline);
-          if (!_withinResumeWindow && _resumeTarget != null) {
-            // 窗口已过：关闭自愈作用域，之后不再参与判定。
-            _resumeTarget = null;
-            _resumeSeekDeadline = null;
-          }
-          // 真死锁判定：position 连续 _fvpDeadlockMs 毫无推进，且前方始终无缓冲。
-          // 正常起播/网络缓冲不会这么久毫无进展；真死锁则是无限期停滞。
-          final _deadlock = _resumeTarget != null &&
-              _fvpMode &&
-              _withinResumeWindow &&
-              _noForwardBuffer &&
-              now.difference(_fvpStallSince ?? now).inMilliseconds >=
-                  _fvpDeadlockMs.inMilliseconds;
-          if (_deadlock) {
-            _stallRecoveries++;
-            // 不再盲试 seek —— 见上方「二次修复」说明：重试同一个 seek 救不活
-            // 已死的读取线程，只会制造可见的位置跳变。直接上抛重建后端。
-            if (!_unrecoverableSignaled && onUnrecoverableStall != null) {
-              _unrecoverableSignaled = true;
-              WindowsLogger.log(
-                'VideoPlayerBackendImpl',
-                '[STALL-RECOVER] 读取线程疑似真死（position 停滞 '
-                '${_fvpDeadlockMs.inSeconds}s），上抛重建 avp 后端 '
-                '(target=${_resumeTarget!.inMilliseconds}ms)',
-              );
-              onUnrecoverableStall!();
-            } else if (_stallRecoveries <= _maxStallRecoveries) {
-              // 无重建回调：退而求其次回退片头，避免永久冻结。
-              WindowsLogger.log(
-                'VideoPlayerBackendImpl',
-                '[STALL-RECOVER] 无重建回调，回退从 0 播放 '
-                '(target=${_resumeTarget!.inMilliseconds}ms)',
-              );
-              _seekImpl(Duration.zero);
-              _resumeTarget = null; // 已回退，避免反复回退到片头
-            }
-          }
           _lastStallCheck = now; // 避免每个 tick 重复刷
         }
       }
@@ -1540,7 +1437,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     //   快进一些才开始播放」。
     //
     // 【根因】自愈逻辑（见 _resumeTarget 字段说明）在起播后 20 秒窗口内，只要
-    //   「位置仍停留在续播点附近（±10s）且前方无缓冲」就判定为「libmdk 只设时钟
+    //   「位置仍停留在续播点附近（±10s）且前方无缓冲」就判定为「读取线程只设时钟
     //   未跳段」，于是 seek 回续播点强制重跳。用户手动快退到续播点附近时恰好
     //   落进这个判定：自愈把位置**拉回续播点** = 观感「快退变快进」。
     //   起播时那 3 次 +500ms/+1000ms 抖动 seek 是同一机制的另一面，
@@ -1556,7 +1453,6 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
         '(原 target=${_resumeTarget!.inMilliseconds}ms)',
       );
       _resumeTarget = null;
-      _resumeSeekDeadline = null;
     }
     await _seekImpl(position);
   }
@@ -1590,9 +1486,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     // 这样长按期间的 seek 次数从「每 200ms 一次」降到「受播放器处理速度约束」，
     // 既不去打播放器，也不会丢失最终目标。
     //
-    // ⚠️ 为什么不做成全局（也影响 ExoPlayer/fvp）：
+    // ⚠️ 为什么不做成全局（也影响 ExoPlayer）：
     //  · ExoPlayer 本就队列化，无需合并，加了反而改变已验证的行为；
-    //  · fvp 的起始定位依赖「串行 await 的抖动重试」（3 次不同 target），
+    //  · 某些后端的起始定位依赖「串行 await 的抖动重试」（3 次不同 target），
     //    全局合并会干扰其间隔，属于无谓风险。
     // 故只在 `_avPlayerMode` 下走合并路径，其余后端保持原有直通语义不变。
     if (!_avPlayerMode) {
@@ -1664,7 +1560,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
                 (position.inMilliseconds - trimOffsetMs).clamp(0, 1 << 30),
           )
         : position;
-    // —— 诊断埋点（[FVP-DIAG]，用于定位「seek 后读取线程不预取」）——
+    // —— 诊断埋点（[AVP-DIAG]，用于定位「seek 后读取线程不预取」）——
     final before = _controller?.value.position ?? Duration.zero;
     final t0 = DateTime.now();
     // 🔴 2026-10-24（第十七轮）：记录本次 seek 的发出时刻与起点，
@@ -1752,7 +1648,6 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     //   否则「position 是否推进」判据恒为假 ⇒ 连续误报 AVP_DECODE_STALL。
     _lastStallPosition = playerPosition;
     _lastStallCheck = DateTime.now();
-    _fvpStallSince = null;
 
     await _controller?.seekTo(playerPosition);
 
@@ -1804,13 +1699,12 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     _timer?.cancel();
     _timer = null;
     _completedReported = false;
-    _unrecoverableSignaled = false;
     final controller = _controller;
     _controller = null;
     if (controller == null) return;
     controller.removeListener(_onControllerValueChanged);
     try {
-      // Windows FVP/libmdk 在纹理仍处于高频渲染状态时销毁原生播放器，
+      // 在纹理仍处于高频渲染状态时销毁原生播放器，
       // 释放纹理/停止渲染线程会等待渲染协同一方，直播流（持续推帧）或
       // 点播刚退出全屏（窗口 surface 刚重建）时极易死锁导致退出卡死。
       // 先暂停停止渲染，让渲染线程空闲后再销毁，规避该竞态。
@@ -1827,8 +1721,8 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     }
     try {
       WindowsLogger.log('VideoPlayerBackendImpl', 'dispose: dispose 前');
-      // ⚠️ controller.dispose() 必须加超时兜底（fvp 全平台退出卡死的通病点，
-      // 2026-09-22 定案）：libmdk 原生 stop 会等待读取/解码/渲染线程退出，
+      // ⚠️ controller.dispose() 必须加超时兜底（原生内核退出卡死的通病点，
+      // 2026-09-22 定案）：原生 stop 会等待读取/解码/渲染线程退出，
       // 当读取线程卡在饿死状态（缓冲失效期的高发态，如 seek 后 reader 不预取、
       // 网络阻塞读）时，原生销毁永不返回，上面的 try/catch 拦不住「不返回」，
       // 退出流程就永远停在这里 → 退出卡死。超时后放弃等待，保证 UI 退出不被

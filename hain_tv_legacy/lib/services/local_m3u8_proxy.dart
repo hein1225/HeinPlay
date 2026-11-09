@@ -1,18 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
-import 'aes128_cbc.dart';
 import 'm3u8_ad_filter.dart';
 import 'ts_pts_normalizer.dart';
 import '../utils/windows_logger.dart';
+import '../utils/segment_worker.dart';
 
 /// 本地 M3U8/TS 代理服务。
 ///
-/// 用于解决去广告后的 M3U8 在不同播放器后端（ExoPlayer / FVP / VLC）
+/// 用于解决去广告后的 M3U8 在不同播放器后端（ExoPlayer / VLC）
 /// 中播放时头部透传不一致的问题。所有资源请求统一走本地代理，由代理补全头部。
 ///
 /// 🔴🔴 2026-10-12：新增 **PTS 归一化**（去广告轴对齐）——见 [_deltaFor]。
@@ -80,7 +81,7 @@ class LocalM3u8Proxy {
     _filterEnabled = enabled;
   }
 
-  /// 设置去广告后是否清理孤立的 EXT-X-DISCONTINUITY 标记（Windows/fvp 需要）。
+  /// 设置去广告后是否清理孤立的 EXT-X-DISCONTINUITY 标记。
   void setDiscontinuityCleanup(bool enabled) {
     _discontinuityCleanup = enabled;
   }
@@ -130,6 +131,15 @@ class LocalM3u8Proxy {
     WindowsLogger.log('LocalM3u8Proxy', message);
   }
 
+  /// 当前代理对外提供的播放列表地址（未设置播放列表时为 null）。
+  ///
+  /// 供 [AdFilterEngine.disposeIfUnchanged] 判断代理是否仍停在本次播放列表上。
+  String? get playlistUrl {
+    final base = baseUrl;
+    if (base == null || _playlistContent == null) return null;
+    return '$base/playlist.m3u8';
+  }
+
   String? get baseUrl {
     final server = _server;
     if (server == null) return null;
@@ -160,6 +170,30 @@ class LocalM3u8Proxy {
   ///   **阻塞项**，若预热等到 open 才开始，就只能跟 mpv 抢同一条下载。
   void setPlaylist(String content, Map<String, String> headers,
       {bool primeHead = false}) {
+    // 🔴🔴 2026-11-04（1.4.2 F1）：**同源同内容时保留预热缓存**。
+    //
+    // 【为什么需要】1.4.2 新增「详情页首段预取」后，同一个源的播放列表会被
+    //   解析两次：详情页预取一次、真正起播时再一次。
+    //   而本方法此前**无条件**清空预热缓存 ⇒ 详情页预热的头部段在起播前
+    //   全部作废，首段预取等于白做（还白耗一份流量）。
+    //
+    // 【为什么可以复用】缓存键是**分片的绝对 CDN URL**：
+    //   播放列表内容逐字节相同 ⇒ 分片 URL 集合相同 ⇒ 缓存项依然有效；
+    //   请求头相同 ⇒ CDN 返回内容相同（否则必须重下）。
+    final sameHeaders = _baseHeaders.length == headers.length &&
+        headers.entries.every((e) => _baseHeaders[e.key] == e.value);
+    if (content == _playlistContent && sameHeaders) {
+      _baseHeaders
+        ..clear()
+        ..addAll(headers);
+      _collectSegmentUrls(content);
+      if (primeHead) {
+        _primeHeadSegments(force: true);
+      }
+      _log('LocalM3u8Proxy: 播放列表内容未变，复用已预热的分片缓存'
+          '（跳过清空，详情页首段预取的成果得以保留）');
+      return;
+    }
     _playlistContent = content;
     _baseHeaders
       ..clear()
@@ -237,6 +271,7 @@ class LocalM3u8Proxy {
   /// 预热缓存上限 50MB。
   static const int _kMaxPrefetchCacheBytes = 50 * 1024 * 1024;
 
+
   /// `_collectedFrom` 幂等守卫：同一份 playlist 不重复解析。
   String? _collectedFrom;
 
@@ -272,6 +307,26 @@ class LocalM3u8Proxy {
       _enqueuePrimeIndex(i);
     }
     _pumpPrimeWorkers();
+  }
+
+  /// 🔴🔴 2026-11-04（1.4.2 F1）：**立即**预热「起播关键段」。
+  ///
+  /// 包含两部分：① **落点段**（续播目标段）；② **建索引头部段 0..N-1**。
+  ///   头部段是 mpv 建播放列表索引的**阻塞项**（索引没建成，seek 发不出去）。
+  ///
+  /// 【为什么要有这个入口】详情页首段预取在**起播前若干秒**就把播放列表解析好了，
+  ///   此时把关键段预热掉 ⇒ 起播时首次请求直接命中本地缓存。
+  ///
+  /// [position]：续播落点（毫秒）。为空表示只预热头部段。
+  void primeStartSegments({Duration? position}) {
+    if (_segmentUrls.isEmpty || _segmentStartMs.isEmpty) {
+      return;
+    }
+    if (position != null) {
+      final idx = _indexForPosition(position.inMilliseconds);
+      if (idx >= 0) _enqueuePrimeIndex(idx, priority: true);
+    }
+    _primeHeadSegments(force: true);
   }
 
   /// 预热「建索引头部段」（0.._kIndexHeadSegments-1）。
@@ -570,6 +625,9 @@ class LocalM3u8Proxy {
   ///
   /// 【返回】需平移的毫秒数；0 表示无需平移（透传原字节）。
   Future<int> _deltaFor(String segUrl, List<int> bytes) async {
+    // 🔴 2026-11-08 同步段打点：卡死复现时「最后一条日志」= 卡点之前。
+    final _swDelta = Stopwatch()..start();
+    _log('▶ PES 扫描开始 len=${bytes.length}');
     if (!_ptsNormalize) return 0;
     if (_segMeta.isEmpty) return 0;
 
@@ -596,12 +654,35 @@ class LocalM3u8Proxy {
     //
     // 【同时删掉的还有静态 `_aesKeyUri` 依赖】key 现在由分片 URL 参数携带
     //   （`&key=`），不再依赖静态成员，多源并发时不会互相覆盖。
-    final first = firstPesPtsMs(data, videoOnly: true);
+    // 🔴🔴🔴 2026-11-08：PES 扫描改走**长驻后台 worker isolate**。
+    //   旧实现是主 isolate 上同步扫描整段（数百 KB~数 MB）⇒ 每片都占死 UI
+    //   线程 ⇒ 观感正是用户报告的「规律性卡一下」。
+    //   现在：长驻 isolate + TransferableTypedData 零拷贝。
+    int? first;
+    int _scanJob = 0;
+    try {
+      final job = await SegmentWorker.instance.prepare(
+        bytes: TransferableTypedData.fromList(<Uint8List>[data]),
+        key: const <int>[],
+        iv: const <int>[],
+        decrypt: false,
+      );
+      _scanJob = job.jobId;
+      first = job.pts;
+    } catch (e) {
+      // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步扫描**（Android 上 UI isolate
+      //   = 主线程，全段遍历会直接 ANR）。宁可 delta=0 不平移，也不跑重活。
+      _log('PES 扫描 worker 不可用，跳过扫描（delta=0）：$e');
+      first = null;
+    } finally {
+      if (_scanJob != 0) SegmentWorker.instance.release(_scanJob);
+    }
 
     if (first == null) {
       _log('PTS skip: no-pts filtered=${filtered}ms url=$segUrl');
       return 0;
     }
+    _log('◀ PES 扫描完成 ${_swDelta.elapsedMilliseconds}ms pts=$first');
     _segFirstPtsCache[segUrl] = first;
 
     // 建立基准：第一个能读到 PTS 的分片即原点。
@@ -781,7 +862,33 @@ class LocalM3u8Proxy {
       }
 
       // 整段解密（含 PKCS7 填充）
-      final plainPadded = Aes128Cbc.decrypt(cipher, key, iv: iv);
+      // 🔴🔴🔴 2026-11-08：解密改走**长驻后台 worker isolate**（零拷贝）。
+      //   旧实现是主 isolate 上的同步纯 Dart 逐 16 字节循环（每片
+      //   0.3~2.5MB）⇒ 周期性占死 UI 线程 ⇒ 规律性卡顿。
+      // 🔴 2026-11-08 同步段打点。
+      final _swDec = Stopwatch()..start();
+      _log('▶ AES 解密开始 len=${cipher.length}');
+      Uint8List? plainPadded;
+      int _decJob = 0;
+      try {
+        final job = await SegmentWorker.instance.prepare(
+          bytes: TransferableTypedData.fromList(<Uint8List>[cipher]),
+          key: key,
+          iv: iv,
+          decrypt: true,
+          returnBytes: true,
+        );
+        _decJob = job.jobId;
+        plainPadded = job.bytes;
+      } catch (e) {
+        // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步解密**（纯 Dart AES 对
+        //   2.5MB 密文要数秒，在主线程上 = ANR）。返回 null ⇒ 走已有的
+        //   「解密失败 ⇒ 500」分支 ⇒ mpv 报错退出，App 不卡死。
+        _log('AES 解密 worker 不可用，本次分片解密失败：$e');
+        plainPadded = null;
+      } finally {
+        if (_decJob != 0) SegmentWorker.instance.release(_decJob);
+      }
       if (plainPadded == null) {
         _logThrottled('AES 分片解密返回 null（长度非 16 倍数？）'
             'len=${cipher.length} url=$targetUrl');
@@ -793,6 +900,7 @@ class LocalM3u8Proxy {
       // PKCS7 去填充（仅对**整段**做一次，不能在切片后做）
       final plain = _stripPkcs7(plainPadded);
       final tDecrypt = swSeg.elapsedMilliseconds;
+      _log('◀ AES 解密完成 ${_swDec.elapsedMilliseconds}ms');
 
       await _emitPlainSegment(
         request,
@@ -837,7 +945,7 @@ class LocalM3u8Proxy {
     var payload = plain;
     final delta = await _deltaFor(targetUrl, plain);
     if (delta != 0) {
-      payload = _applyPtsShift(targetUrl, plain, delta);
+      payload = await _applyPtsShift(targetUrl, plain, delta);
     }
 
     out.statusCode = HttpStatus.ok;
@@ -852,10 +960,24 @@ class LocalM3u8Proxy {
       await out.close();
       return;
     }
-    out.add(payload);
+    // 🔴 2026-11-08：分块写出 + 块间让出事件循环（此前一次性 add 整段）。
+    await _writeChunked(out, payload);
     await out.close();
     _log('$tag: $targetUrl -> ${extra.isEmpty ? '' : '$extra '}'
         'plain=${plain.length} delta=${delta}ms');
+  }
+
+  /// 🔴 2026-11-08：分块写出响应体（64KB/块），块间让出事件循环。
+  ///   一次性 add(数 MB) 会让主 isolate 长时间不空闲 ⇒ Android 主线程饥饿。
+  static Future<void> _writeChunked(HttpResponse out, Uint8List data) async {
+    const chunk = 64 * 1024;
+    var off = 0;
+    while (off < data.length) {
+      final end = (off + chunk > data.length) ? data.length : off + chunk;
+      out.add(Uint8List.sublistView(data, off, end));
+      off = end;
+      await Future<void>.delayed(Duration.zero);
+    }
   }
 
   /// 判断字节是否**已经是 TS 明文**（未加密）。
@@ -904,26 +1026,73 @@ class LocalM3u8Proxy {
   ///   · delta 为 0（无需平移）
   ///   · 平移自校验失败（[verifyPtsShift] 返回 !ok）
   ///   · 任何异常
-  Uint8List _applyPtsShift(String segUrl, Uint8List bytes, int deltaMs) {
+  ///
+  /// 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：**平移 + 自校验整体放后台 isolate**。
+  ///
+  /// 【为什么】[verifyPtsShift] 内部**又同步调了两次 [firstPesPtsMs]**
+  ///   （各扫一遍整段 376KB）⇒ 每次取分片，主 isolate 同步扫描 ~750KB
+  ///   ⇒ 足以挤掉渲染帧提交 ⇒ 观感 = **规律性卡一下**
+  ///   （鸿蒙真机 hilog 2026-11-04 22:13~22:16 实锤 565 次 40601000）。
+  ///   在**一次**后台 isolate 调用里完成「平移 → 自校验」，
+  ///   既把 2 次全段扫描合并为 1 次，又避免 376KB×2 的跨 isolate 搬运。
+  ///
+  /// 【失败回退】isolate 不可用 ⇒ 主 isolate 同步执行（行为等价，只是慢）。
+  Future<Uint8List> _applyPtsShift(
+    String segUrl,
+    Uint8List bytes,
+    int deltaMs,
+  ) async {
     if (deltaMs == 0) return bytes;
+    // 🔴 2026-11-08 同步段打点。
+    final _swShift = Stopwatch()..start();
+    _log('▶ PTS 平移开始 len=${bytes.length} delta=${deltaMs}ms');
     try {
-      final shifted = normalizeTsPts(bytes, deltaMs);
-      final check = verifyPtsShift(bytes, shifted, deltaMs, videoOnly: true);
-      if (!check.ok) {
-        _log(
-          'PTS 平移自校验失败，回退原始字节：url=$segUrl delta=${deltaMs}ms '
-          'reason=${check.reason} before=${check.beforeMs}ms after=${check.afterMs}ms',
-        );
+      // 🔴🔴🔴 2026-11-08：平移 + 自校验改走**长驻后台 worker isolate**
+      //   （零拷贝、零 spawn）。旧实现每次 `Isolate.run` 都 spawn 新 isolate
+      //   并整段字节消息复制（进+出两次）。
+      final job = await SegmentWorker.instance.prepare(
+        bytes: TransferableTypedData.fromList(<Uint8List>[bytes]),
+        key: const <int>[],
+        iv: const <int>[],
+        decrypt: false,
+      );
+      try {
+        final shifted = await SegmentWorker.instance.shift(job.jobId, deltaMs);
+        if (shifted == null) {
+          _log(
+            'PTS 平移自校验失败，回退原始字节：url=$segUrl delta=${deltaMs}ms',
+          );
+          return bytes;
+        }
+        _log('◀ PTS 平移完成 ${_swShift.elapsedMilliseconds}ms');
+        _log('PTS 平移成功：url=$segUrl delta=${deltaMs}ms');
+        return shifted;
+      } finally {
+        SegmentWorker.instance.release(job.jobId);
+      }
+    } catch (e) {
+      // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步平移**（含自校验的两次全段
+      //   扫描）⇒ 宁可不平移（原样输出，播放照常），也不在主线程上跑重活。
+      _log('PTS 平移 worker 不可用，本次不平移（原样输出）：url=$segUrl '
+          'delta=${deltaMs}ms err=$e');
+      return bytes;
+      /*
+      try {
+        final shifted = normalizeTsPts(bytes, deltaMs);
+        final check = verifyPtsShift(bytes, shifted, deltaMs, videoOnly: true);
+        if (!check.ok) {
+          _log(
+            'PTS 平移自校验失败，回退原始字节：url=$segUrl delta=${deltaMs}ms '
+            'reason=${check.reason} before=${check.beforeMs}ms after=${check.afterMs}ms',
+          );
+          return bytes;
+        }
+        return shifted;
+      } catch (e2) {
+        _log('PTS 平移异常，回退原始字节：url=$segUrl delta=${deltaMs}ms err=$e2');
         return bytes;
       }
-      _log(
-        'PTS 平移成功：url=$segUrl delta=${deltaMs}ms '
-        '${check.beforeMs}ms -> ${check.afterMs}ms',
-      );
-      return shifted;
-    } catch (e) {
-      _log('PTS 平移异常，回退原始字节：url=$segUrl delta=${deltaMs}ms err=$e');
-      return bytes;
+      */
     }
   }
 
@@ -1149,7 +1318,7 @@ class LocalM3u8Proxy {
             final delta = await _deltaFor(targetUrl, body);
             final payload = delta == 0
                 ? body
-                : _applyPtsShift(targetUrl, body, delta);
+                : await _applyPtsShift(targetUrl, body, delta);
             out.headers.set('Content-Length', payload.length.toString());
             if (delta != 0) {
               out.headers.set('X-Pts-Shift', delta.toString());

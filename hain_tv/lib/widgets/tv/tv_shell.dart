@@ -12,6 +12,9 @@ import 'package:hain_tv/services/app_info_service.dart';
 import 'package:hain_tv/services/connectivity_service.dart';
 import 'package:hain_tv/services/update_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
+import 'package:hain_tv/models/play_record.dart';
+import 'package:hain_tv/services/play_record_service.dart';
+import 'package:hain_tv/screens/tv/detail_screen.dart';
 import 'package:hain_tv/services/remote_input_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/services/theme_mode_service.dart';
@@ -699,6 +702,99 @@ Future<Map<String, dynamic>> handleRemoteAccountAction(
   }
   RemoteInputService().notifyAccountsChanged();
   return {'status': 'ok'};
+}
+
+
+/// 🔴 2026-11-04（1.4.2 · F3）处理来自手机的「播放记录分享」。
+///
+/// 流程：收到分享 ⇒ 弹出确认弹窗 ⇒ 用户点「接收」后
+///   ① 写入本地播放记录（设备级 play_history，无视账号）；
+///   ② 跳转详情页并按记录续播。
+///
+/// 返回 `{'status':'ok'}` 表示已接收；`{'status':'error', ...}` 表示拒绝/失败。
+Future<Map<String, dynamic>> handleRemoteCast(
+  Map<String, dynamic> data,
+  GlobalKey<NavigatorState>? navigatorKey,
+) async {
+  final title = (data['title'] as String? ?? '').trim();
+  if (title.isEmpty) {
+    return {'status': 'error', 'error': '分享内容缺少影片标题'};
+  }
+  final deviceName = (data['deviceName'] as String? ?? '手机').trim();
+
+  final nav = navigatorKey?.currentState;
+  if (nav == null || !nav.mounted) {
+    return {'status': 'error', 'error': '电视界面未就绪'};
+  }
+
+  // 确认弹窗（模态）：接收 / 忽略。
+  final accepted = await showDialog<bool>(
+    context: nav.context,
+    barrierDismissible: false,
+    builder: (dialogContext) {
+      return AlertDialog(
+        backgroundColor: AppColors.bgSurface,
+        title: const Text('接收播放记录'),
+        content: Text(
+          '是否接收来自《$title》的播放记录并立即播放？\n来源：$deviceName',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('忽略'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('接收'),
+          ),
+        ],
+      );
+    },
+  );
+  if (accepted != true) {
+    return {'status': 'error', 'error': '用户已忽略'};
+  }
+
+  // 构造并保存播放记录（本地设备级 + 异步同步当前账号）。
+  final record = PlayRecord(
+    id: (data['vodId'] as String? ?? '').trim(),
+    source: (data['source'] as String? ?? '').trim(),
+    title: title,
+    sourceName: (data['sourceName'] as String? ?? '').trim(),
+    cover: (data['cover'] as String? ?? '').trim(),
+    year: (data['year'] as String? ?? '').trim(),
+    index: _asInt(data['episodeIndex'], 1),
+    totalEpisodes: _asInt(data['totalEpisodes'], 1),
+    playTime: _asInt(data['playTime'], 0),
+    totalTime: _asInt(data['totalTime'], 0),
+    saveTime: DateTime.now().millisecondsSinceEpoch,
+    searchTitle: (data['searchTitle'] as String? ?? title).trim(),
+    doubanId: (data['doubanId'] as String? ?? '').trim().isEmpty
+        ? null
+        : (data['doubanId'] as String).trim(),
+  );
+  try {
+    await PlayRecordService.save(record);
+  } catch (e) {
+    return {'status': 'error', 'error': '播放记录保存失败: $e'};
+  }
+
+  // 跳转详情页并按记录续播。
+  if (!nav.mounted) {
+    return {'status': 'error', 'error': '电视界面未就绪'};
+  }
+  nav.push(
+    MaterialPageRoute(
+      builder: (_) => DetailScreen.fromPlayRecord(record, autoPlay: true),
+    ),
+  );
+  return {'status': 'ok', 'received': true};
+}
+
+int _asInt(dynamic v, int fallback) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  return int.tryParse(v?.toString() ?? '') ?? fallback;
 }
 
 /// 切换到指定账号槽位（登录 + 激活）。返回 null 表示成功；返回 Map 表示失败。

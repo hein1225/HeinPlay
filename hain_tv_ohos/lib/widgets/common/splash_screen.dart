@@ -14,7 +14,6 @@ import '../../services/server_latency_service.dart';
 import '../../services/user_data_service.dart';
 import '../../services/version_migration_service.dart';
 import '../../theme.dart';
-import 'privacy_consent_dialog.dart';
 
 /// 应用启动目标平台。
 enum SplashTarget {
@@ -240,10 +239,16 @@ class _SplashScreenState extends State<SplashScreen>
 
       const route = '/home';
 
-      // 8.5 首启动隐私政策与用户协议同意（AppGallery 上架合规要求）。
-      // 未同意则不进入应用（弹窗内可查看完整条款后返回继续）。
-      await ensurePrivacyConsent(context);
-      if (!mounted) return;
+      // 🔴🔴🔴 2026-11-04：移除启动时的隐私声明弹窗。
+      //
+      // 【为什么】华为应用商店审核意见（2026-11-04）：
+      //   「删除启动软件弹出的隐私声明弹窗」。
+      //   AppGallery 要求隐私政策**可在应用内访问**即可，不强制首启弹窗同意。
+      //   完整《隐私政策》与《用户协议》仍保留在「我的 → 隐私政策与用户协议」
+      //   （见 profile_screen.dart），合规入口不受影响。
+      //
+      // 【为什么保留 privacy_consent_dialog.dart 文件】该文件本身已无调用点，
+      //   但保留源码以便日后需要时恢复；这里只是**不再调用**。
 
       // 标记引导完成并记录跳转目标：运行期切主题重建 Navigator 时，初始路由据此
       // 直接落到 /home 或 /login，而不会重新显示载入页、也不会重复初始化。

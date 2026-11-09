@@ -621,7 +621,9 @@ class _LoginScreenState extends State<LoginScreen> {
       await _remoteInputService.startServer();
       url = _remoteInputService.settingsLoginUrl;
     } catch (e) {
-      error = '启动失败，请检查网络权限';
+      // 🔴 2026-11-07：不再用「请检查网络权限」误导文案，真实原因通常是
+      // 控制端口被占用（同机同时装了 TV 版与 legacy 版），与网络权限无关。
+      error = '启动失败：$e';
     }
 
     if (!mounted) return;

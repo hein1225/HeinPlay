@@ -169,7 +169,7 @@ class M3u8AdFilter {
 
   /// 主入口：净化 M3U8 内容。
   /// [baseUrl] 是 M3U8 的基地址，用于相对 URL 绝对化。
-  /// [cleanDiscontinuities] 为 true 时（Windows/fvp），去广告后清理孤立的
+  /// [cleanDiscontinuities] 为 true 时，去广告后清理孤立的
   /// `#EXT-X-DISCONTINUITY` 标记，避免播放器因孤立断点重置时间轴造成重新播放。
   String? purify(
     String baseUrl,
@@ -269,7 +269,7 @@ class M3u8AdFilter {
       insertDiscontinuity: !cleanDiscontinuities,
     );
     if (cleanDiscontinuities) {
-      // Windows(fvp/VLC) 对孤立的 EXT-X-DISCONTINUITY 会重置时间轴导致重新播放，
+      // Windows(mpv/VLC) 对孤立的 EXT-X-DISCONTINUITY 会重置时间轴导致重新播放，
       // 去广告后这些标记往往变成孤立标记，需清理。
       result = _removeOrphanDiscontinuities(baseUrl, result);
     }
@@ -1101,7 +1101,7 @@ class M3u8AdFilter {
         //
         // 【为什么回退】本判据会在此源上删除 92 段，曾被我判定为「误删」并
         //   停用。但用户实测：**21:29 版本（本判据生效、删 92 段）点播可正常
-        //   播放**，仅存在「mpv 进度时间显示不对」与「avp 日志残留 fvp 字样」
+        //   播放**，仅存在「mpv 进度时间显示不对」与「avp 日志残留旧字样」
         //   两个小问题；而停用本判据后的版本反而**两个播放器都无法播放**。
         //
         //   故「删 92 段」并不导致不可播放 —— 我此前的因果推断是错的。
@@ -1465,7 +1465,7 @@ class M3u8AdFilter {
 
   /// 清理去广告后残留的孤立 `#EXT-X-DISCONTINUITY` 标记。
   ///
-  /// 某些播放器后端（如 fvp/mpv）遇到孤立断点会重置时间轴，表现为从头重新播放。
+  /// 某些播放器后端（如 mpv）遇到孤立断点会重置时间轴，表现为从头重新播放。
   /// 判定为孤立的条件：标记前/后没有媒体片段（位于开头或结尾），或前后媒体片段
   /// 属于同一域名（说明该断点原本只是用来包裹被删掉的广告）。
   /// 跨域名（不同内容）的断点予以保留，避免误合并不同编码的内容。
@@ -1652,7 +1652,7 @@ class M3u8AdFilter {
     if (result == null) return null;
     // 去广告过滤后的播放列表经由本地代理以“冻结快照”形式一次性供给播放器，
     // 无论原始是 VOD 还是事件/直播式（无 #EXT-X-ENDLIST）列表，都必须补上
-    // ENDLIST，让播放器把它当作有限 VOD 播放一次。否则 mpv/fvp 会把无
+    // ENDLIST，让播放器把它当作有限 VOD 播放一次。否则 mpv 会把无
     // ENDLIST 的列表当作直播流周期性重新拉取，而代理快照的 MEDIA-SEQUENCE
     // 永不前进，播放器便会从头重载，表现为“去广告后变为重新播放”。
     // 见问题核查：部分播放源（事件/直播式 M3U8）去广告时错误重播。

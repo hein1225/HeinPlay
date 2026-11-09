@@ -16,7 +16,7 @@ class LiveSettingsPage extends StatefulWidget {
 }
 
 class _LiveSettingsPageState extends State<LiveSettingsPage> {
-  // ⚠️ 初值不能写死 exo：鸿蒙没有 ExoPlayer 运行时。用平台默认（鸿蒙=fvp），
+  // ⚠️ 初值不能写死 exo：鸿蒙没有 ExoPlayer 运行时。用平台默认（鸿蒙=avplayer），
   // 保证首帧渲染到 _load() 完成之间不会闪现错误的「ExoPlayer」。
   PlayerBackendType _livePlayerBackend = PlayerBackendFactory.platformLiveDefault;
   bool _lunaTvLiveEnabled = true;
@@ -35,7 +35,7 @@ class _LiveSettingsPageState extends State<LiveSettingsPage> {
 
   Future<void> _load() async {
     final liveBackend = await UserDataService.getLivePlayerBackend();
-    // ⚠️ 可用性校验：鸿蒙只有 fvp，历史设置里的 `exo` 必须纠正，
+    // ⚠️ 可用性校验：历史设置里的 `exo` 必须纠正，
     // 否则本页单选组会错误显示「ExoPlayer（默认）」且点选不生效。
     final effectiveLiveBackend =
         PlayerBackendFactory.availableBackends.contains(liveBackend)
@@ -178,8 +178,6 @@ class _LiveSettingsPageState extends State<LiveSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
-      case PlayerBackendType.fvp:
-        return isDefault ? 'FVP（默认）' : 'FVP';
       case PlayerBackendType.vlc:
         return isDefault ? 'VLC（默认）' : 'VLC';
       case PlayerBackendType.avplayer:
@@ -194,8 +192,6 @@ class _LiveSettingsPageState extends State<LiveSettingsPage> {
       case PlayerBackendType.exo:
         // 鸿蒙工程无 Android 运行时，此值仅为兼容历史设置而保留，不会出现在选项里。
         return 'Android 原生播放器，硬解能力强';
-      case PlayerBackendType.fvp:
-        return '基于 libmdk，兼容性较好';
       case PlayerBackendType.vlc:
         return '基于 libvlc，格式兼容性最强';
       case PlayerBackendType.avplayer:

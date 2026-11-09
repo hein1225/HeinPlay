@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:hain_tv/models/play_record.dart';
 import 'package:hain_tv/screens/mobile/detail_screen.dart';
+import 'package:hain_tv/screens/mobile/local_video_player_screen.dart';
 import 'package:hain_tv/services/play_record_refresh_notifier.dart';
 import 'package:hain_tv/services/play_record_service.dart';
 import 'package:hain_tv/theme.dart';
@@ -72,6 +73,17 @@ class _MobileHistoryScreenState extends State<MobileHistoryScreen> {
   }
 
   Future<void> _openRecord(PlayRecord record) async {
+    // 🔴 2026-11-04：**本地视频记录**直接打开本地视频播放页（续播到记录位置）。
+    //   本地视频没有服务器详情页，走 MobileDetailScreen 会查不到内容。
+    if (PlayRecordService.isLocalVideoRecord(record)) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => LocalVideoPlayerScreen.fromPlayRecord(record),
+        ),
+      );
+      if (mounted) await _loadData();
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MobileDetailScreen.fromPlayRecord(record),
@@ -81,13 +93,15 @@ class _MobileHistoryScreenState extends State<MobileHistoryScreen> {
   }
 
   PosterItem _toPosterItem(PlayRecord record) {
+    final isLocalVideo = PlayRecordService.isLocalVideoRecord(record);
     return PosterItem(
       id: record.id,
       title: record.title,
       posterUrl: record.cover.isNotEmpty ? record.cover : null,
-      subtitle: record.sourceName.isNotEmpty
-          ? record.sourceName
-          : record.source,
+      subtitle: isLocalVideo
+          // 🔴 本地视频：用「本地视频 · 已看 xx%」而不是显示 source 标记。
+          ? '本地视频${record.totalTime > 0 ? ' · 已看 ${((record.playTime / record.totalTime) * 100).clamp(0, 100).round()}%' : ''}'
+          : (record.sourceName.isNotEmpty ? record.sourceName : record.source),
       onTap: () => _openRecord(record),
     );
   }
@@ -133,7 +147,11 @@ class _MobileHistoryScreenState extends State<MobileHistoryScreen> {
                   title: '',
                   items: _history,
                   emptyMessage: '暂无播放记录',
-                  toKey: (r) => r.title,
+                  // 🔴 2026-11-04：本地视频记录按**路径**作 key，
+                  //   否则两个同名本地文件会被当成同一条（删除/合并都会出错）。
+                  toKey: (r) => PlayRecordService.isLocalVideoRecord(r)
+                      ? '${PlayRecordService.kLocalVideoSource}|${r.id}'
+                      : r.title,
                   toPosterItem: _toPosterItem,
                   onDeleteKeys: _deleteByKeys,
                   onClear: _clear,

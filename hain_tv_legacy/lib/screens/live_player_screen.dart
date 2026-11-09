@@ -108,14 +108,14 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   DateTime? _replayHoldStartAt;
   /// 回放快进/快退“真实重建流”节流时间戳：两次重建之间至少间隔
   /// [_replaySeekRebuildInterval]，避免长按/遥控器连发每 250ms 全量重建播放器
-  /// 导致 fvp/libmdk 反复 open() 卡死。
+  /// 导致播放器反复 open() 卡死。
   DateTime? _replayLastRebuildAt;
   /// 直播播放器控制器（用于回放流内实时定位画面）。
   final LivePlayerController _livePlayerController = LivePlayerController();
 
   /// 用于强制重挂 LivePlayer 的计数：后台关闭播放后，用户点击/确认键恢复时自增，
   /// 触发一个全新的 LivePlayer 实例（等同于首开），可靠地避开“在同一 State 内重建
-  /// 后端”在 Android/Linux fvp 上引起的直播“一直加载/黑屏”脆弱性问题。
+  /// 后端”引起的直播“一直加载/黑屏”脆弱性问题。
   int _livePlayerNonce = 0;
 
   /// 是否因进入后台（最小化/待机）而处于“已停止”状态。此时 LivePlayer 已被卸载，
@@ -1371,7 +1371,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   /// 回放快进/快退重建节流间隔：长按/连发时两次真实重建流的最小间隔。
   ///
   /// 低于该间隔的连续 seek 只更新逻辑位置（进度条），不重建播放器，
-  /// 从而消除 fvp/libmdk 反复 open() 引发的卡死。
+  /// 从而消除反复 open() 引发的卡死。
   static const Duration _replaySeekRebuildInterval = Duration(milliseconds: 800);
 
   /// 根据按住时长返回本次快进/快退步长（秒）：按住越久步长越大。
@@ -1747,7 +1747,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
         // 直播流无法暂停。进入后台时卸载 LivePlayer 组件（而非在组件仍挂载时手动
-        // dispose 后端），由 Flutter 走正常的平台视图拆除流程：先释放 fvp 视频纹理
+        // dispose 后端），由 Flutter 走正常的平台视图拆除流程：先释放视频纹理
         // 与 SurfaceView，再延迟释放后端，规避“原生 surface 回调打在已释放后端上
         // 导致的 nativeSetSurface SIGSEGV 闪退”。回到前台后停留在“已停止”浮层，
         // 由用户手动点击屏幕/确认键重挂全新实例继续播放。
@@ -2147,7 +2147,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
           onTap: () {
           // 后台关闭播放后，任意点击屏幕即继续播放。
           if (_liveStopped) {
-            // 重挂 LivePlayer（全新实例）重新开播。fvp 原生 surface 闪退问题已通过
+            // 重挂 LivePlayer（全新实例）重新开播。原生 surface 闪退问题已通过
             // “进入后台即卸载 LivePlayer 组件（由 Flutter 走正常平台视图拆除流程释放
             // 视频纹理），而非在组件仍挂载时手动 dispose 后端”解决。
             setState(() {

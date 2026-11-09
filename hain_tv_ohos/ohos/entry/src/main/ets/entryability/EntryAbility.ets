@@ -1,6 +1,13 @@
 import { FlutterAbility, FlutterEngine, MethodChannel, MethodCall, MethodResult } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { MpvPlugin } from '@mpv-ohos/mpv-arkts/MpvBridge';
+import {
+  VolumePanelPlugin,
+  SYSTEM_VOLUME_KEY,
+  readSystemVolumeNormalized,
+  readSystemVolumeSteps,
+  writeSystemVolumeByAudioManager
+} from '../plugins/VolumePanelPlugin';
 import common from '@ohos.app.ability.common';
 import window from '@ohos.window';
 import audio from '@ohos.multimedia.audio';
@@ -42,6 +49,15 @@ const SCREEN_WAKE_CHANNEL = 'hain_tv/screen_wake';
 /// 【语义】Dart 侧传 0..1 归一化音量；原生侧换算为 0..100 百分比。
 const VOLUME_CHANNEL = 'hain_tv/volume';
 
+/// 🔴 2026-11-03 新增：**系统媒体音量**通道（与应用音量通道分开）。
+///
+/// 【为什么分开】`hain_tv/volume` 的 setVolume 走 `setAppVolumePercentage`
+///   （应用级音量，本工程 mpv 走 native OHAudio 输出 ⇒ 静默失效）；
+///   而系统媒体音量只能通过 `AVVolumePanel.volumeLevel` 写入，
+///   需要独立的 AppStorage 桥 ⇒ 独立 channel，避免同名 channel 的
+///   handler 互相覆盖（flutter_ohos 的 MethodChannel 按名字存 handler）。
+const SYSTEM_VOLUME_CHANNEL = 'hain_tv/system_volume';
+
 /// 🔴 2026-10-31 新增：本地视频选择通道。
 ///
 /// 【用途】让用户在**无服务器**（游客态）下也能添加本机视频文件并播放。
@@ -77,6 +93,20 @@ export default class EntryAbility extends FlutterAbility {
     //   2) 建立控制通道 hain_tv/mpv（Dart 侧 MpvBackend 按 viewId 路由调用）
     //   3) 每个视图建立独立事件通道 hain_tv/mpv_events_<viewId>
     flutterEngine.getPlugins()?.add(new MpvPlugin());
+
+    // ── 系统音量面板注册（2026-11-03 新增）─────────────────────────
+    //
+    // 【为什么需要】鸿蒙 NEXT 三方应用**无法程序化写系统媒体音量**
+    //   （AudioVolumeManager 只有读接口 + setAppVolumePercentage 应用音量；
+    //    AudioVolumeGroupManager 无 setVolume；AudioManager.setVolume 已废弃
+    //    且需系统级权限）。官方唯一能让用户改**系统**音量的通路是
+    //    `AVVolumePanel` —— 用户拖动它，系统才真正写入音量。
+    //   故把该组件挂成 PlatformView（viewType = 'heinplay_volume_panel'），
+    //   由 Dart 侧播放页嵌入，用户在应用内即可拖动系统音量条。
+    //
+    // ⚠️ 与 mpv 插件同理：不能写进 GeneratedPluginRegistrant.ets
+    //    （该文件由 flutter build hap 自动生成，手工注册会被覆盖）。
+    flutterEngine.getPlugins()?.add(new VolumePanelPlugin());
 
     // ── 启动封面交接通道（2026-09-28 新增，修复「打开先闪全屏大图标」）──────
     //
@@ -269,5 +299,132 @@ export default class EntryAbility extends FlutterAbility {
         }
       }
     });
+
+    // ── 系统音量通道（2026-11-03 新增）─────────────────────────────────
+    //
+    // 【为什么单独开一个通道】上面的 setVolume 走的是 `setAppVolumePercentage`，
+    //   那是**应用级音量**：本工程 mpv 走 native OHAudio 自带输出
+    //   （volumeMode 非 APP_INDIVIDUAL）⇒ 调用成功但**音量纹丝不动**（静默失效）。
+    //
+    // 【这里的通路】鸿蒙三方应用能改**系统媒体音量**的公开通路只有
+    //   `AVVolumePanel.volumeLevel`（SDK 原文："Sets the device volume through
+    //   the volume panel."，@Prop，@since 12）。
+    //   本工程把 AVVolumePanel 挂成常驻 PlatformView（见 VolumePanelPlugin.ets），
+    //   用 AppStorage 做「Dart → ArkUI 组件」的数据桥：
+    //     Dart setSystemVolume → AppStorage.setAndProp → @StorageLink →
+    //     AVVolumePanel.volumeLevel 变化 ⇒ 系统音量被真正改写。
+    //
+    // 【方法】
+    //   · setSystemVolume → 入参 0..1，写入 AppStorage（立即返回 true）
+    //   · getSystemVolume → 读系统媒体流当前档位，归一化 0..1 返回
+    //     （读不到返回 -1，Dart 侧据此判定「本机读不到系统音量」⇒ 降级）
+    //
+    // ⚠️ 与本文件其它通道同一教训：必须回执，绝不能漏 success/error。
+    const systemVolumeChannel = new MethodChannel(flutterEngine.dartExecutor, SYSTEM_VOLUME_CHANNEL);
+
+    systemVolumeChannel.setMethodCallHandler({
+      onMethodCall: (call: MethodCall, result: MethodResult) => {
+        if (call.method === 'setSystemVolume') {
+          const v: number = (call.argument('volume') as number) ?? 0;
+          const clamped = v < 0 ? 0 : (v > 1 ? 1 : v);
+          // 🔴🔴 2026-11-04 改为主通路：`AudioManager.setVolume(MEDIA, step)`。
+          //   上一轮只走 AppStorage → AVVolumePanel.volumeLevel，真机实测系统音量
+          //   **完全没变**（系统侧无任何 onVolumeChange 记录）⇒ 官方所说
+          //   「改变 volumeLevel 触发音量面板才生效」在三方应用内不成立。
+          //   本次同时保留 AVVolumePanel 路径作为**备选**（面板可见时可能生效）。
+          const steps = readSystemVolumeSteps();
+          const max = steps[1] > 0 ? steps[1] : 15;
+          let step = Math.round(clamped * max);
+          if (step < 0) {
+            step = 0;
+          }
+          if (step > max) {
+            step = max;
+          }
+          writeSystemVolumeByAudioManager(step).then((r: string) => {
+            const ok = r === 'ok';
+            let method = 'audioManager';
+            // 🔴🔴 2026-11-04：无论主路成不成功，都同步一次 AppStorage，
+            //   让常驻的 AVVolumePanel 的 volumeLevel 跟随（面板可见时，
+            //   系统会真正加载音量面板 ⇒ 这是原生 B 站手势能改系统音量的机制）。
+            try {
+              AppStorage.setAndProp(SYSTEM_VOLUME_KEY, clamped);
+            } catch (e) {
+              console.warn(`[HeinPlay] 同步 AppStorage 音量失败: ${(e as Error)?.message ?? e}`);
+            }
+            if (!ok) {
+              method = 'panel(fallback)';
+            }
+            console.info(`[HeinPlay] setSystemVolume(${clamped}) step=${step}/${max} 主路=${r} 实际=${method}`);
+            result.success({
+              ok: ok,
+              method: method,
+              error: ok ? '' : r,
+              step: step,
+              max: max
+            });
+          }).catch((err: Error) => {
+            const e = err;
+            console.error(`[HeinPlay] setSystemVolume(${v}) 异常: ${e?.message ?? e}`);
+            result.error('SET_SYSTEM_VOLUME_FAILED', e?.message ?? 'unknown', null);
+          });
+        } else if (call.method === 'getSystemVolume') {
+          try {
+            const level = readSystemVolumeNormalized();
+            console.info(`[HeinPlay] getSystemVolume => ${level}`);
+            result.success(level);
+          } catch (err) {
+            const e = err as Error;
+            console.error(`[HeinPlay] getSystemVolume 失败: ${e?.message ?? e}`);
+            result.error('GET_SYSTEM_VOLUME_FAILED', e?.message ?? 'unknown', null);
+          }
+        } else {
+          result.notImplemented();
+        }
+      }
+    });
+
+    // ── 系统音量变化监听（2026-11-04 新增）──────────────────────────
+    //
+    // 【为什么需要】手势起点必须等于**当前真实系统音量**，否则会出现
+    //   「系统音量为 0，轻滑一下直接跳到 100%」这类错位（真机反馈）。
+    //   仅靠「页面加载时读一次」不够：用户随时可能用音量键 / 系统音量条
+    //   改音量，本应用的缓存会失真。
+    //
+    // 【做法】`AudioVolumeManager.on('volumeChange')`（@since 9，公开 API）监听
+    //   音量变化；**不直接信任事件里的数值**（该事件的 volume 字段在部分
+    //   版本是百分比、部分是档位，口径不一致），而是收到事件后**重新读一次
+    //   真实档位**再归一化，回推给 Dart（method: onSystemVolumeChanged）。
+    //
+    // ⚠️ 回推失败（通道未就绪）不应抛异常打断播放，只记日志。
+    try {
+      const am: audio.AudioManager = audio.getAudioManager();
+      // ⚠️ `volumeChange` 事件挂在 **AudioVolumeManager**（am.getVolumeManager()）上，
+      //   不是 AudioManager（后者只有 audioSceneChange / deviceChange）。
+      am.getVolumeManager().on('volumeChange', (ev: audio.VolumeEvent) => {
+        try {
+          if (!ev || ev.volumeType !== audio.AudioVolumeType.MEDIA) {
+            return;
+          }
+          const steps = readSystemVolumeSteps();
+          if (steps[0] < 0) {
+            return;
+          }
+          const max = steps[1] > 0 ? steps[1] : 15;
+          const normalized = Math.min(1.0, Math.max(0.0, steps[0] / max));
+          console.info(`[HeinPlay] 系统音量变化 → level=${steps[0]}/${max} (${normalized})`);
+          systemVolumeChannel.invokeMethod('onSystemVolumeChanged', {
+            volume: normalized,
+            max: max,
+            step: steps[0]
+          });
+        } catch (e) {
+          console.warn(`[HeinPlay] 处理音量变化事件失败: ${(e as Error)?.message ?? e}`);
+        }
+      });
+      console.info('[HeinPlay] 已注册系统音量变化监听 volumeChange');
+    } catch (err) {
+      console.warn(`[HeinPlay] 注册音量变化监听失败（不影响主功能）: ${(err as Error)?.message ?? err}`);
+    }
   }
 }

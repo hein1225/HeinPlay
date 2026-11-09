@@ -112,6 +112,11 @@ class MpvCore {
     external fun initialize(handle: Long)
     external fun setOptionString(handle: Long, name: String, value: String)
     external fun command(handle: Long, args: Array<String>)
+    /**
+     * 🔴 2026-11-08：异步命令（mpv_command_async）—— 只入队、立即返回。
+     *   同步 [command] 会等 mpv 核心处理完命令，在主线程上调用会直接 ANR。
+     */
+    external fun commandAsync(handle: Long, args: Array<String>): Int
     external fun setPropertyString(handle: Long, name: String, value: String)
     external fun getPropertyString(handle: Long, name: String): String?
     external fun observeProperty(handle: Long, replyId: Int, name: String, format: Int)
@@ -878,7 +883,11 @@ class MpvPlayerView(
                 "fallback=${if (allowSoftwareFallback) "yes" else "no"} isLive=$isLive " +
                 "headers=${headers?.size ?: 0} viewId=$viewId"
         )
-        core?.command(handle, cmd.toTypedArray())
+        // 🔴🔴🔴 2026-11-08：**必须异步**（mpv_command_async）。
+        //   同步 mpv_command 要等 mpv 核心处理完 loadfile（期间主线程被占死 ⇒ ANR，
+        //   且 MethodChannel 回包递不回 Dart ⇒ flutter 侧零日志）。
+        val openRc = core?.commandAsync(handle, cmd.toTypedArray()) ?: -1
+        Log.i(TAG, "open 已入队（异步命令）viewId=$viewId rc=$openRc")
     }
 
     private fun flushPendingOpen() {
@@ -956,7 +965,7 @@ class MpvPlayerView(
                 }
                 "seek" -> {
                     val posSec = call.argument<Double>("positionSec") ?: 0.0
-                    core?.command(handle, arrayOf("seek", "$posSec", "absolute"))
+                    core?.commandAsync(handle, arrayOf("seek", "$posSec", "absolute"))
                     result.success(null)
                 }
                 "setVolume" -> {

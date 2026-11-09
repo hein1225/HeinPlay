@@ -12,7 +12,7 @@
 #   在 API 21~23 上 dlopen 即失败。主工程 hain_tv 用的是新版 SDK，
 #   因此主工程不再承担 tvLegacy 构建（其 build_all.ps1 / CI / scripts 已移除本项）。
 #
-# 播放器：本工程为 **fvp-only**（已移除 ExoPlayer/media3 与 VLC 后端）。
+# 播放器：本工程为 **mpv-only**（已移除 ExoPlayer/media3 与 VLC 后端）。
 #
 # 旧版工具集（Flutter 3.32.8）：统一放在 D:\heinplay-legacy\ 下，与本机新版工具
 # （D:\flutter、D:\haflutter）严格隔离；本脚本一律用绝对路径调用，不修改 PATH。

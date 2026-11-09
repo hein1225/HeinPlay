@@ -130,10 +130,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   /// 打开本地视频播放页。
+  ///
+  /// 🔴 2026-11-04（华为应用商店审核意见：本地视频也应有播放记录）：
+  /// 从**列表**进入也要**续播**到上次位置（不只是从「播放记录」进入）。
   Future<void> _openLocalVideo(LocalVideoItem item) async {
+    var resume = Duration.zero;
+    try {
+      final record = await PlayRecordService.getLocalVideoRecord(item.path);
+      if (record != null) resume = Duration(seconds: record.playTime);
+    } catch (e) {
+      // 取不到记录就从头播（不影响播放）。
+    }
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => LocalVideoPlayerScreen(item: item),
+        builder: (_) =>
+            LocalVideoPlayerScreen(item: item, initialPosition: resume),
       ),
     );
   }
@@ -250,6 +262,33 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   Future<void> _openHistory(PlayRecord record) async {
+    // 🔴🔴🔴 2026-11-04（1.4.2 四轮修正）：**本地视频记录直接进播放页**，
+    //   不进详情页。
+    //
+    // 【真机实锤：hilog 2026-11-04 22:48:02】
+    //   本地视频记录（source=`__local_video__`）点「继续播放」后，日志出现：
+    //     [LunaTVService._get] GET .../api/favorites?key=__local_video__%2B%2Fdata%2F...
+    //     [LunaTVService._get] GET .../api/search?q=VID_20261103_202715.mp4
+    //     [SourceSearch] 开始搜索: title=VID_20261103_202715.mp4, exactMatch=true
+    //   ⇒ 走的是 **MobileDetailScreen.fromPlayRecord**（详情页）
+    //   ⇒ 详情页拿本地视频的标题去**搜站源**（`searchOnLoad: true`）
+    //   ⇒ 搜不到 ⇒ 详情页空/报错 ⇒ 用户看到的是「错误的详情页」。
+    //
+    // 【为什么本函数之前漏了】`history_screen` / `profile_screen` 的
+    //   `_openRecord` / `_openHistory` 已加本地视频分支，
+    //   但**首页「继续播放」这一处**（本函数）漏加。
+    //
+    // 【正确行为】本地视频 ⇒ 直接打开本地视频播放页并**续播**到记录位置。
+    if (PlayRecordService.isLocalVideoRecord(record)) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => LocalVideoPlayerScreen.fromPlayRecord(record),
+        ),
+      );
+      // 从播放页返回后仅读取本地增量更新，避免再次请求远程。
+      if (mounted) await _loadContinueWatching(localOnly: true);
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MobileDetailScreen.fromPlayRecord(record),
@@ -292,9 +331,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         title: record.title,
         // 游客态不展示任何海报：继续播放仅以文字卡片呈现（2026-10-31 上架整改）。
         posterUrl: (!_guest && record.cover.isNotEmpty) ? record.cover : null,
-        subtitle: record.sourceName.isNotEmpty
-            ? record.sourceName
-            : record.source,
+        // 🔴 2026-11-04（1.4.2 四轮修正）：本地视频记录显示「本地视频 · 已看 xx%」，
+        //   而不是把内部标记 `__local_video__` 露给用户。
+        subtitle: PlayRecordService.isLocalVideoRecord(record)
+            ? '本地视频${record.totalTime > 0 ? ' · 已看 ${((record.playTime / record.totalTime) * 100).clamp(0, 100).round()}%' : ''}'
+            : (record.sourceName.isNotEmpty ? record.sourceName : record.source),
         onTap: () => _openHistory(record),
       );
     }).toList();
@@ -389,67 +430,57 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     await _loadLocalVideos();
   }
 
-  /// 游客态引导卡片：说明当前可用能力，并提供「添加服务器」入口。
-  Widget _buildGuestGuide() {
-    return Container(
-      padding: const EdgeInsets.all(AppSpacing.md),
-      decoration: BoxDecoration(
-        color: AppColors.primary.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        border: Border.all(color: AppColors.primary.withValues(alpha: 0.25)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.info_outline, color: AppColors.primary, size: 18),
-              const SizedBox(width: AppSpacing.sm),
-              Text(
-                '未连接服务器（可离线使用）',
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.textPrimary,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.xs),
-          Text(
-            '当前可使用本地播放记录、直播源与本地视频。'
-            '连接服务器后可浏览影视分类与推荐内容。',
-            style: TextStyle(
-              fontFamily: 'NotoSansSC',
-              fontSize: 13,
-              color: AppColors.textSecondary,
-            ),
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          Wrap(
-            spacing: AppSpacing.sm,
-            runSpacing: AppSpacing.sm,
-            children: [
-              ElevatedButton.icon(
-                onPressed: () => showAddMenuSheet(context),
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text('添加服务器 / 直播源 / 本地视频'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.primary,
-                  foregroundColor: Colors.white,
-                  textStyle: const TextStyle(
-                    fontFamily: 'NotoSansSC',
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
+  /// 🔴 2026-11-07：单栏重试。
+  /// 首页某栏（热门电影/电视剧/综艺/动漫）加载不出来时会显示「加载失败，点击重试」，
+  /// 点击后只重新请求该栏，不影响其它已加载成功的栏。
+  Future<void> _reloadHotSection(String kind) async {
+    const pageLimit = 18;
+    try {
+      final List<DoubanMovie> data;
+      switch (kind) {
+        case 'movie':
+          final r = await DoubanService.getHotMovies(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'tv':
+          final r = await DoubanService.getHotTvShows(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'show':
+          final r = await DoubanService.getHotShows(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'anime':
+          final r = await DoubanService.getHotAnimes(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        default:
+          return;
+      }
+      if (data.isEmpty || !mounted) return;
+      setState(() {
+        switch (kind) {
+          case 'movie':
+            _hotMovies = data;
+            break;
+          case 'tv':
+            _hotTvShows = data;
+            break;
+          case 'show':
+            _hotShows = data;
+            break;
+          case 'anime':
+            _hotAnimes = data;
+            break;
+        }
+      });
+    } catch (e) {
+      debugPrint('首页单栏重试失败(\$kind): \$e');
+    }
   }
 
   @override
@@ -529,14 +560,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             ),
           ),
         ),
-        // 游客态引导条：未连接服务器时提示可用能力与添加入口。
-        if (_guest)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
-              child: _buildGuestGuide(),
-            ),
-          ),
         // 本地视频区块（无服务器也能播放本机视频）。
         if (_localVideos.isNotEmpty) ...[
           SliverToBoxAdapter(child: _buildLocalVideosSection()),
@@ -560,6 +583,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             child: MobileHorizontalList(
               title: '热门电影',
               items: _toPosterItems(_hotMovies, context),
+              onRetry: () => _reloadHotSection('movie'),
               onViewMore: () => _viewMoreCategory('movie', '电影'),
             ),
           ),
@@ -568,6 +592,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             child: MobileHorizontalList(
               title: '热门电视剧',
               items: _toPosterItems(_hotTvShows, context),
+              onRetry: () => _reloadHotSection('tv'),
               onViewMore: () => _viewMoreCategory('tv', '电视剧'),
             ),
           ),
@@ -576,6 +601,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             child: MobileHorizontalList(
               title: '热门综艺',
               items: _toPosterItems(_hotShows, context),
+              onRetry: () => _reloadHotSection('show'),
               onViewMore: () => _viewMoreCategory('show', '综艺'),
             ),
           ),
@@ -584,6 +610,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             child: MobileHorizontalList(
               title: '热门动漫',
               items: _toPosterItems(_hotAnimes, context),
+              onRetry: () => _reloadHotSection('anime'),
               onViewMore: () => _viewMoreCategory('anime', '动漫'),
             ),
           ),

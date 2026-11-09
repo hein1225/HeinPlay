@@ -27,8 +27,8 @@ class AppLogger {
   static bool _flushing = false;
   static DebugPrintCallback? _originalDebugPrint;
 
-  /// 供其它日志源跟随开关同步启停——例如 `MdkLogBridge` 把 fvp 插件内部
-  /// libmdk 的日志（`package:logging` 的 `Logger('mdk')`）接入 [logDirect]，
+  /// 供其它日志源跟随开关同步启停——例如把原生插件内部
+  /// 的日志（`package:logging` 的 Logger）接入 [logDirect]，
   /// 必须在开关打开/关闭时同步放开/收紧其日志级别。
   static final List<void Function(bool)> _enableListeners = [];
 
@@ -233,7 +233,7 @@ class AppLogger {
   ///
   /// 与 [log] 的差别只在控制台出口：[log] 走 [debugPrint]，其默认实现
   /// `debugPrintThrottled` 把输出限速在 **12KB/秒**，且待输出队列无上限——
-  /// 当产生速率持续高于该值时（libmdk 在 reader 死寂等异常下可达上千条/秒）
+  /// 当产生速率持续高于该值时（原生插件在 reader 死寂等异常下可达上千条/秒）
   /// 队列会一路积压：日志严重滞后，并带来内存与 GC 压力。
   ///
   /// 本方法直接 `print`（Android 上即 logcat），没有 Dart 侧队列与限速。

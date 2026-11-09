@@ -58,9 +58,9 @@ void main() async {
     debugPrint('AppLogger 初始化失败（已忽略，不阻塞启动）: $e');
   }
 
-  // 🔴 2026-10-06：fvp（libmdk）已从鸿蒙侧移除，mpv 接管全部播放角色。
+  // 🔴 2026-10-06：原 libmdk 内核已从鸿蒙侧移除，mpv 接管全部播放角色。
   // 非标准源/自签证书兼容现由 mpv 的 tls_verify=0 等价项 + 去广告代理承担，
-  // 不再需要此处 fvp.registerWith 注册。
+  // 不再需要此处的内核注册。
   //
   // 鸿蒙（OHOS）没有 Android 运行时，ExoPlayer / VLC 均不可用；
   // 现仅保留 mpv（默认）与系统原生 avplayer（兜底）。

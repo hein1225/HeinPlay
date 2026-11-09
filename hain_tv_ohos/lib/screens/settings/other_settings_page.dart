@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'package:hain_tv/services/app_info_service.dart';
+import 'package:hain_tv/services/app_mode_service.dart';
 import 'package:hain_tv/services/cache_service.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
 import 'package:hain_tv/services/user_data_service.dart';
@@ -204,14 +205,17 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
       ),
       body: buildSettingsScrollView(
         children: [
-          buildSectionTitle('其他'),
-          buildActionTile(
-            title: '清除缓存源',
-            subtitle: '清除海报、图片与豆瓣数据缓存，保留播放记录、搜索记录、跳过设置等数据',
-            icon: Icons.cleaning_services_outlined,
-            onTap: _clearCache,
-          ),
-          const SizedBox(height: AppSpacing.lg),
+          // 游客态没有影视海报/豆瓣数据缓存，无需显示「清除缓存源」。
+          if (!AppModeService.instance.isGuest) ...[
+            buildSectionTitle('其他'),
+            buildActionTile(
+              title: '清除缓存源',
+              subtitle: '清除海报、图片与豆瓣数据缓存，保留播放记录、搜索记录、跳过设置等数据',
+              icon: Icons.cleaning_services_outlined,
+              onTap: _clearCache,
+            ),
+            const SizedBox(height: AppSpacing.lg),
+          ],
           buildSectionTitle('日志与调试'),
           _buildLogCard(),
           if (DeviceUtils.isComputer) ...[

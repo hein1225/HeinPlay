@@ -832,17 +832,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ fvp / mpv 后端必须跳过这段：
-      //   · fvp 的起点定位已由 VideoPlayerBackendImpl 在 initialize() 完成后
-      //     **立即**执行（2026-09-22 起不再延后 —— 即「播放记录第一时间读取」）。
-      //     若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
-      //     2026-09-20 17:20 日志实证第 1 次会话「起播稳定」读到的 position 已是续播点
-      //     125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
-      //     （起播稳定时 position=1520ms）全部一次定位成功。
+      // ⚠️ mpv 后端必须跳过这段：
       //   · mpv 的续播定位由 open() 把 startAt 透传为 `loadfile ... start=<秒>`，
       //     在加载时即定位；此处再 seek 一次属于重复定位，反而会打断首帧。
-      if (_currentPlayerBackend == PlayerBackendType.fvp ||
-          _currentPlayerBackend == PlayerBackendType.mpv) {
+      if (_currentPlayerBackend == PlayerBackendType.mpv) {
         _pendingInitialPositionMs = 0;
       } else if (_pendingInitialPositionMs > 0) {
         final maxMs = _duration.inMilliseconds > 500
@@ -1075,12 +1068,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // ---------------------------------------------------------------------
     // 换源 = 释放旧后端 + 新建后端，必须「先卸载视频层，再释放原生播放器」。
     //
-    // 2026-09-19 闪退定位（Android，fvp 唯一后端）：
-    // fvp(Android) 的 FvpVideoView 在 surfaceCreated 里用**构造时缓存的 player
-    // handle** 调 nativeSetSurface；该 handle 在 Dart 侧 controller 被 dispose 的
-    // 那一刻就悬垂。libfvp 的 players[surfaceId] 仍保存着指向已销毁 TexturePlayer
-    // 的 shared_ptr，只要之后还有一次 surface 回调落到这个 surfaceId 上，
-    // mdk::abi::VideoPresenter::updateNativeSurface 就会解引用空的 VideoPresenter
+    // 历史沿革（2026-09-19 闪退定位，Android）：旧版唯一后端 fvp 的视频视图
+    // 在 surfaceCreated 里用**构造时缓存的 player handle** 调 nativeSetSurface，
+    // 控制器 dispose 后该 handle 悬垂，随后落地的 surface 回调解引用空对象
     // → SIGSEGV（fault addr 0x88，进程直接闪退，无 Dart 异常可捕获）。
     //
     // 旧实现的两处缺失（对照 _switchPlayerBackend 已做对）：
@@ -1298,9 +1288,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   switch (type) {
                     case PlayerBackendType.exo:
                       label = 'ExoPlayer';
-                      break;
-                    case PlayerBackendType.fvp:
-                      label = 'FVP';
                       break;
                     case PlayerBackendType.vlc:
                       label = 'VLC';
@@ -1986,8 +1973,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
-      case PlayerBackendType.fvp:
-        return 'FVP';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -1995,10 +1980,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  /// 安全释放播放后端：先摘掉视频 widget（fvp 平台视图从渲染树移除、原生 surface 解绑），
+  /// 安全释放播放后端：先摘掉视频 widget（从渲染树移除、原生 surface 解绑），
   /// 等一帧后再 dispose player。否则 `_backend.dispose()` 释放 player 后，平台视图拆树
-  /// 时的 surface 回调会在已释放的 player 上调用 nativeSetSurface → 空指针闪退
-  ///（fault addr 0x0 @ libfvp.so）。详见 MEMORY.md fvp surface 竞态铁律。
+  /// 时的 surface 回调会在已释放的 player 上调用 nativeSetSurface → 空指针闪退。
+  /// 详见 MEMORY.md 的 surface 竞态铁律。
   Future<void> _safeDisposeBackend() async {
     final backend = _backend;
     if (backend == null) return;
@@ -2183,6 +2168,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);

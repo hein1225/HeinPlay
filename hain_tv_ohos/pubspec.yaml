@@ -50,18 +50,14 @@ dependencies:
   win32: ^6.4.0
   window_manager: ^0.5.2
   ffi: ^2.1.0
-  # fvp 插件内部用 package:logging 转发 libmdk 的原生日志：
-  # `Logger('mdk')` = libmdk 内部日志（reader/demuxer/解码决策），
-  # `Logger('fvp')` = fvp 插件自身日志。package:logging 在**没有任何 listener**
-  # 时会把日志静默丢弃，且 root 默认 Level.INFO 会把 debug/all 级别直接过滤掉。
-  # 现由 utils/mdk_log_bridge.dart 接入 AppLogger（受「获取日志」开关控制），
-  # 因此显式声明该依赖（原为 transitive）。
+  # package:logging：原为转发 libmdk 原生日志（reader/demuxer/解码决策）而引入，
+  # 该内核已从鸿蒙侧移除；此处保留依赖声明以兼容源码共享时的编译。
   logging: ^1.3.0
-  # 🔴 2026-10-06：fvp 已**彻底从鸿蒙工程移除**（mpv 接管默认、avplayer 兜底）。
-  # 代码侧不再 import package:fvp，video_player_backend_impl.dart 的 fvp 专有扩展
+  # 🔴 2026-10-06：原 libmdk 内核已**彻底从鸿蒙工程移除**（mpv 接管默认、avplayer 兜底）。
+  # 代码侧不再 import 该内核包，video_player_backend_impl.dart 的相关专有扩展
   # （setBufferRange / setVideoDecoders / setProperty）调用已全部清除；
-  # player_backend_factory 的 availableBackends 仅剩 [mpv, avplayer]。
-  # 本地代理的 AES-128 加密 HLS 解密（原仅 fvp 后端使用，现仍保留该能力供代理链路）。
+  # player_backend_factory 的 availableBackends 仅剩 [avplayer, mpv]。
+  # 本地代理的 AES-128 加密 HLS 解密（现由 mpv 后端使用）仍保留该能力。
   pointycastle: ^3.9.0
   # 【已移除】Erika 播放内核（Rust/wgpu）：2026-09-30 实测在鸿蒙 Maleoon 910 上
   # 取不到帧→卡死强杀，已彻底弃用并删除（代码 + 依赖 + 原生 so 全移除，见本回合）。
@@ -93,7 +89,7 @@ dependency_overrides:
   # getApplicationDocumentsDirectory / getTemporaryDirectory，会连锁导致
   # flutter_cache_manager（CachedNetworkImage 的磁盘缓存层）整体不可用 —— 表现为
   # 「海报全部加载不出来」，同时 AppLogger 日志目录初始化失败（实测 554 次）。
-  # 视频仍能播是因为 fvp 走 libmdk 原生网络栈，完全不经过 Dart 侧插件。
+  # 视频仍能播是因为播放内核走原生网络栈，完全不经过 Dart 侧插件。
   # OpenHarmony TPC 的 git 版主包 pubspec 含 `ohos: default_package: path_provider_ohos`，
   # 联邦插件机制才会把 ohos 实现接进 dart_plugin_registrant。
   path_provider:

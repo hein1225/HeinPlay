@@ -19,7 +19,7 @@ class VodSettingsPage extends StatefulWidget {
 }
 
 class _VodSettingsPageState extends State<VodSettingsPage> {
-  // ⚠️ 初值不能写死 exo：鸿蒙没有 ExoPlayer 运行时。用平台默认（鸿蒙=fvp），
+  // ⚠️ 初值不能写死 exo：鸿蒙没有 ExoPlayer 运行时。用平台默认（鸿蒙=avplayer），
   // 保证首帧渲染到 _load() 完成之间不会闪现错误的「ExoPlayer（默认）」。
   PlayerBackendType _playerBackend = PlayerBackendFactory.platformDefault;
   bool _autoSkipOpeningEnding = true;
@@ -30,6 +30,10 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
   String _m3u8ProxyUrl = '';
   bool _adFilterEnabled = false;
   bool _hlsPrefetchEnabled = false;
+  bool _aggregateSearchEnabled = true;
+  // 🔴 2026-11-06：详情页首段预取**默认关闭**（与 UserDataService 的默认值一致，
+  //   否则 UI 在异步读取 prefs 完成前会先显示「开」，造成一瞬间的自相矛盾）。
+  bool _precacheOnDetailEnabled = false;
   BufferProfile _bufferProfile = BufferProfile.standard;
   VideoRenderMode _renderMode = VideoRenderMode.texture;
 
@@ -41,7 +45,7 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
 
   Future<void> _load() async {
     final backend = await UserDataService.getPlayerBackend();
-    // ⚠️ 可用性校验：鸿蒙只有 fvp，历史设置里的 `exo` 必须纠正，
+    // ⚠️ 可用性校验：历史设置里的 `exo` 必须纠正，
     // 否则本页单选组会错误显示「ExoPlayer（默认）」（点选后也不生效）。
     final effectiveBackend =
         PlayerBackendFactory.availableBackends.contains(backend)
@@ -56,6 +60,8 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     final m3u8ProxyUrl = await UserDataService.getM3u8ProxyUrl();
     final adFilterEnabled = await AdFilterService.isEnabled();
     final hlsPrefetchEnabled = await UserDataService.getHlsPrefetchEnabled();
+    final aggregateSearchEnabled = await UserDataService.getAggregateSearch();
+    final precacheOnDetailEnabled = await UserDataService.getPrecacheOnDetail();
     final bufferProfile = await UserDataService.getBufferProfile();
     final renderMode = await UserDataService.getVodRenderMode();
     if (!mounted) return;
@@ -69,6 +75,8 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
       _m3u8ProxyUrl = m3u8ProxyUrl;
       _adFilterEnabled = adFilterEnabled;
       _hlsPrefetchEnabled = hlsPrefetchEnabled;
+      _aggregateSearchEnabled = aggregateSearchEnabled;
+      _precacheOnDetailEnabled = precacheOnDetailEnabled;
       _bufferProfile = bufferProfile;
       _renderMode = renderMode;
     });
@@ -112,6 +120,16 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
   Future<void> _setHlsPrefetchEnabled(bool value) async {
     await UserDataService.saveHlsPrefetchEnabled(value);
     setState(() => _hlsPrefetchEnabled = value);
+  }
+
+  Future<void> _setAggregateSearch(bool value) async {
+    await UserDataService.saveAggregateSearch(value);
+    setState(() => _aggregateSearchEnabled = value);
+  }
+
+  Future<void> _setPrecacheOnDetail(bool value) async {
+    await UserDataService.savePrecacheOnDetail(value);
+    setState(() => _precacheOnDetailEnabled = value);
   }
 
   Future<void> _setBufferProfile(BufferProfile value) async {
@@ -191,8 +209,6 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
-      case PlayerBackendType.fvp:
-        return isDefault ? 'FVP（默认）' : 'FVP';
       case PlayerBackendType.vlc:
         return isDefault ? 'VLC（默认）' : 'VLC';
       case PlayerBackendType.avplayer:
@@ -207,15 +223,29 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
       case PlayerBackendType.exo:
         // 鸿蒙工程无 Android 运行时，此值仅为兼容历史设置而保留，不会出现在选项里。
         return 'Android 原生播放器，硬解能力强';
-      case PlayerBackendType.fvp:
-        return '基于 libmdk，兼容性较好';
       case PlayerBackendType.vlc:
         return '基于 libvlc，格式兼容性最强';
       case PlayerBackendType.avplayer:
         // 鸿蒙原生系统播放器，与安卓的 ExoPlayer 定位对等。
-        return '鸿蒙原生播放器，硬解省电、起播快';
+        //
+        // 🔴🔴 2026-11-04（1.4.2 二次修正）：把「**无插帧**」写进副标题。
+        //
+        // 【为什么必须写】真机实测（hilog 2026-11-04 21:05，源 1920×1080@24fps，
+        //   屏幕合成器 60Hz）⇒ 24fps 放在 60Hz 上每帧占 2.5 个 vsync，
+        //   形成 2-3-2-3 交替的 **3:2 judder**（用户观感「帧数低」）。
+        //   而**鸿蒙 media 框架不提供任何插帧 / 帧率转换 API**
+        //   （SDK 6.1.0 @ohos.multimedia.media.d.ts 实测：唯一与帧率相关的
+        //   `videoFrameRate` 是 **AVRecorder 录像参数**，播放侧无对应项）
+        //   ⇒ **AVPlayer 路径的 judder 在应用层无解**，只能换 mpv。
+        //
+        //   这是本轮给用户的最重要的可决策信息：不要在 AVPlayer 上纠结帧率。
+        return '鸿蒙原生播放器，硬解省电、起播快（⚠️ 24fps 源无插帧，会有 3:2 抖动）';
       case PlayerBackendType.mpv:
-        return '基于 libmpv，鸿蒙 XComponent 渲染、续播稳定';
+        // 🔴🔴 2026-11-04：明确标注 mpv **有 GPU 插帧**。
+        //   mpv 走 vo_gpu_next（libplacebo）+ Vulkan，插帧由 GPU 帧混合实现
+        //   ⇒ 能把 24fps 在 60Hz 上的 2-3-2-3 交替抹平成等距，是
+        //   **本工程唯一能消除 judder 的后端**。
+        return '基于 libmpv，硬解 + GPU 插帧（✅ 24fps 源可消除 3:2 抖动）';
     }
   }
 
@@ -269,6 +299,21 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
             value: _hlsPrefetchEnabled,
             onChanged: _setHlsPrefetchEnabled,
           ),
+          buildSwitchTile(
+            context: context,
+            title: '搜索结果聚合',
+            subtitle: '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
+            value: _aggregateSearchEnabled,
+            onChanged: _setAggregateSearch,
+          ),
+          buildSwitchTile(
+            context: context,
+            title: '详情页首段预取',
+            subtitle: '从播放记录进入详情页时提前预取首段，点播放起播更快',
+            value: _precacheOnDetailEnabled,
+            onChanged: _setPrecacheOnDetail,
+          ),
+
           // 🔴 2026-10-07：删除「硬件解码」开关。
           //   用户决定不再暴露硬解/软解选择 —— mpv 始终优先硬解，
           //   硬解黑屏时由播放页看门狗自动回退软解，无需人工干预。

@@ -79,7 +79,7 @@ class MainActivity : FlutterActivity() {
             }
 
         // 🔴 HeinPlay mpv：注册自写原生播放插件（PlatformView + MethodChannel/EventChannel）。
-        // tvLegacy 的播放器已由 fvp 切换为 mpv（自编译官方内核 + 本工程自写壳），
+        // tvLegacy 的播放器为 mpv（自编译官方内核 + 本工程自写壳），
         // 该插件负责把 libmpv 的渲染与状态事件接到 Dart 侧 MpvBackend。
         flutterEngine.plugins.add(MpvPlugin())
     }

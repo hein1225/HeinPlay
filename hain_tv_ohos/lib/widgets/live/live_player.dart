@@ -108,7 +108,7 @@ class _LivePlayerState extends State<LivePlayer> {
 
   /// 桌面端（Windows/Linux）无缝换台的就绪延后时长。
   ///
-  /// fvp 在桌面端走 texture 渲染，底层 `play()` 返回时视频纹理往往还没产出第一帧
+  /// 桌面端走 texture 渲染时，底层 `play()` 返回后视频纹理往往还没产出第一帧
   /// （Android 的 platformView 路径不存在该问题）。若此时就让上层撤掉旧画面，
   /// 会露出「声音已切、画面还是黑的」空档（Linux 电脑版实测换台黑屏数秒）。
   /// 因此桌面端在底层报告开始播放后再等这段时间，让纹理确实出帧后才通知就绪。
@@ -364,7 +364,7 @@ class _LivePlayerState extends State<LivePlayer> {
 
   /// 后台关闭后由用户手动继续播放：恢复入口在 live_player_screen 通过卸载并
   /// 重挂 LivePlayer（全新实例）实现。卸载走 Flutter 正常的平台视图拆除流程，
-  /// 由系统先释放 fvp 视频纹理与 SurfaceView，再延迟释放后端，规避“组件仍挂载时
+  /// 由系统先释放视频纹理与 SurfaceView，再延迟释放后端，规避“组件仍挂载时
   /// 手动 dispose 后端 → 原生 surface 回调打在已释放后端上 → SIGSEGV 闪退”的问题。
 
   @override
@@ -383,7 +383,7 @@ class _LivePlayerState extends State<LivePlayer> {
     }
     // 销毁播放器后端。
     //
-    // 立即销毁时 VideoPlayer 纹理仍挂载于正在卸载的子树，Windows FVP 释放
+    // 立即销毁时 VideoPlayer 纹理仍挂载于正在卸载的子树，Windows 侧释放
     // 纹理时易与渲染线程竞态导致退出卡死/闪退。因此先立即暂停（停止渲染
     // 与声音），再延迟到 widget 树卸载完成后销毁，且不阻塞页面退出。
     final backend = _backend;
@@ -449,7 +449,7 @@ class _LivePlayerState extends State<LivePlayer> {
                         Texture(textureId: textureId),
                     ],
                   )
-                // 其他后端（video_player/fvp 等）自行渲染，直接铺满即可。
+                // 其他后端（video_player 等）自行渲染，直接铺满即可。
                 : _backend!.buildVideoWidget(),
           if (_initializing && widget.showOverlay)
             Container(

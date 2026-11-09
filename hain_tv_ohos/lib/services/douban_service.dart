@@ -187,11 +187,33 @@ class DoubanService {
         .toString();
 
     try {
-      final response = await http
-          .get(Uri.parse(apiUrl), headers: await _headers())
-          .timeout(const Duration(seconds: 15));
+      // 🔴 2026-11-07：首页偶发「整栏加载不出来（黑块）」。
+      // 【根因】/api/douban 偶发超时或返回非 200，而这里**只请求一次**；
+      //   失败即直接走 fallback，fallback 再失败就返回空列表 ⇒ 该栏整栏空白。
+      // 【修法】原请求最多尝试 2 次（间隔 500ms），仍失败再走 fallback。
+      http.Response? lastResponse;
+      Object? lastError;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await Future.delayed(const Duration(milliseconds: 500));
+        }
+        try {
+          final resp = await http
+              .get(Uri.parse(apiUrl), headers: await _headers())
+              .timeout(const Duration(seconds: 15));
+          lastResponse = resp;
+          if (resp.statusCode == 200) break;
+        } catch (e) {
+          lastError = e;
+          lastResponse = null;
+        }
+      }
+      if (lastError != null) {
+        print('豆瓣热门请求失败（已重试 2 次）: $lastError');
+      }
+      final response = lastResponse;
 
-      if (response.statusCode == 200) {
+      if (response != null && response.statusCode == 200) {
         final data = json.decode(response.body) as Map<String, dynamic>;
         final listData = data['list'] as List<dynamic>? ?? [];
         final items = listData

@@ -15,6 +15,17 @@ class PlayRecord {
   final String? doubanId;
   final String? type;
 
+  /// 🔴 2026-11-04（1.4.2）该条记录**当时实际使用的播放器后端**名
+  /// （如 `mpv` / `avplayer` / `exo`）。
+  ///
+  /// 【为什么必须记】详情页首段预取要按**与起播完全相同的后端**解析播放列表：
+  ///   · mpv ⇒ 代理解密 + PTS 归一化；
+  ///   · avplayer ⇒ 纯流式透传（既不解密也不归一化）。
+  ///   后端不同 ⇒ 代理产出的播放列表与字节**逐字节不同** ⇒ 用错后端预取，
+  ///   起播时缓存命中不了，等于白预取（甚至拿到不匹配的字节）。
+  ///   因此记录里固化「上次用的后端」，详情页预取与起播都按它来。
+  final String? playerBackend;
+
   PlayRecord({
     required this.id,
     required this.source,
@@ -31,6 +42,7 @@ class PlayRecord {
     this.remarks,
     this.doubanId,
     this.type,
+    this.playerBackend,
   });
 
   /// 从后端返回的 key-value 格式创建，key 格式为 "source+id"
@@ -77,6 +89,7 @@ class PlayRecord {
       remarks: json['remarks']?.toString(),
       doubanId: json['douban_id']?.toString(),
       type: json['type']?.toString(),
+      playerBackend: json['player_backend']?.toString(),
     );
   }
 
@@ -96,6 +109,9 @@ class PlayRecord {
       'remarks': remarks,
       'douban_id': doubanId,
       'type': type,
+      // ⚠️ **不上传** player_backend：LunaTV 播放记录接口对 record 字段可能做
+      //   白名单校验，多传未知键有 400 风险 ⇒ 宁可只保存在本地。
+      //   （fromJson 仍会读，兼容后端若已存了该字段。）
     };
   }
 
@@ -128,6 +144,7 @@ class PlayRecord {
     String? remarks,
     String? doubanId,
     String? type,
+    String? playerBackend,
   }) {
     return PlayRecord(
       id: id ?? this.id,
@@ -145,6 +162,7 @@ class PlayRecord {
       remarks: remarks ?? this.remarks,
       doubanId: doubanId ?? this.doubanId,
       type: type ?? this.type,
+      playerBackend: playerBackend ?? this.playerBackend,
     );
   }
 }

@@ -1031,17 +1031,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
-      // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
+      // ⚠️ 历史 fvp 后端（已移除）曾必须跳过这段：其起点定位由 VideoPlayerBackendImpl
+      // 在 initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
-      // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
+      // 若此处赶在 open 后约 200ms 抢先 seek，会在旧内核尚未稳定时把它打进冻结：
       // 2026-09-20 17:20 日志实证第 1 次会话「起播稳定」读到的 position 已是续播点
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       // 🔴 2026-10-16：原「fvp 后端跳过本段」的特判已删除（fvp 已摘除）。
-      //   历史背景：fvp 的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
-      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把 libmdk 打进冻结
-      //   （2026-09-20 17:20 日志实证）。该缺陷属 libmdk 专有，mpv/exo/vlc 无此问题，
+      //   历史背景：老后端的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
+      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把内核打进冻结
+      //   （2026-09-20 17:20 日志实证）。该缺陷属旧内核专有，mpv/exo/vlc 无此问题，
       //   故不再需要后端特判。
       if (_pendingInitialPositionMs > 0) {
         // 🔴🔴 2026-10-23：时长未就绪时**不能**把恢复点钳成 0，否则从头播放。
@@ -1599,10 +1599,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     case PlayerBackendType.exo:
                       label = 'ExoPlayer';
                       break;
-                    // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
-                    case PlayerBackendType.fvp:
-                      label = 'FVP（已移除）';
-                      break;
                     case PlayerBackendType.vlc:
                       label = 'VLC';
                       break;
@@ -1746,7 +1742,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _backend = null;
     // 先摘引用并等一帧，让视频层（PlatformView）先卸载，再释放原生播放器。
     // 否则 Android 侧重建 platformView 时 surface 回调可能打到已释放的
-    // player handle 上（fvp 时代实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
+    // player handle 上（历史实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
     if (mounted) {
       setState(() => _initialized = false);
       // 🔴 2026-10-23：endOfFrame 在无帧调度时可能长时间不返回（窗口最小化/
@@ -2110,7 +2106,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       case LogicalKeyboardKey.goBack:
       case LogicalKeyboardKey.escape:
         // TV/Android：控制栏显示时先隐藏控制栏；隐藏后再按则安全退出播放页
-        //（先摘视频 widget、等一帧再 dispose 后端，避免 fvp surface 竞态闪退）。
+        //（先摘视频 widget、等一帧再 dispose 后端，避免 surface 竞态闪退）。
         // 🔴 记账：告诉 PopScope「这一次返回已由键盘层处理」，
         // 否则系统返回事件会把刚隐藏控制栏的同一按键当成「第二次按返回」
         // 而直接退出播放页（详见 `_lastBackKeyHandledAt` 注释）。
@@ -2353,9 +2349,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
-      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
-      case PlayerBackendType.fvp:
-        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -2558,6 +2551,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);
@@ -3147,7 +3143,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return PopScope(
       // TV 版无窗口全屏概念：控制栏显示时先隐藏控制栏，再按返回才退出播放页。
       // canPop 恒为 false：所有退出（系统返回手势 / 滑动返回）统一走 _exitPlayer，
-      // 先摘视频 widget、等一帧再 dispose 后端，避免退出时 fvp surface 竞态闪退。
+      // 先摘视频 widget、等一帧再 dispose 后端，避免退出时 surface 竞态闪退。
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;

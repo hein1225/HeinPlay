@@ -99,9 +99,29 @@ class OhosVideoPlayer extends VideoPlayerPlatform {
         uri = dataSource.uri;
         break;
       case DataSourceType.file:
-        uri = dataSource.uri?.startsWith('fd://') == true
-            ? dataSource.uri
-            : 'fd://${await VideoPlayerOhosChannel.getFileFdByPath(dataSource.uri!)}';
+        // 🔴🔴🔴 2026-11-06 新增（HeinPlay 本地 fork，**方案 A**）：
+        // 本地 m3u8 播放列表**保留 file:// 路径**，不转成 fd://。
+        //
+        // 【为什么】原生侧要靠**文件扩展名**识别「这是 HLS 播放列表」，
+        // 才会走 createMediaSourceWithUrl + setMimeType(APPLICATION_M3U8)；
+        // 转成 fd:// 之后扩展名信息丢失，只能走本地 demuxer 管线（播不了 m3u8）。
+        //
+        // 【官方依据】《使用AVPlayer设置播放URL(ArkTS)》"情况四/五"：
+        //   fileIo.openSync(filePath, READ_ONLY) → "fd://" + fd + "?offset=..&size=.."
+        //   → createMediaSourceWithUrl(fdUrl, headers)
+        //   → setMimeType(APPLICATION_M3U8) → setMediaSource(...)
+        // 即：**由原生侧自己 openSync 并转 fd**，Dart 侧必须保留原始路径。
+        final fileUri = dataSource.uri;
+        final lowerPath = (fileUri ?? '').toLowerCase();
+        final isLocalPlaylist = lowerPath.endsWith('.m3u8') ||
+            lowerPath.endsWith('.m3u');
+        if (isLocalPlaylist && fileUri != null) {
+          uri = fileUri;
+        } else {
+          uri = fileUri?.startsWith('fd://') == true
+              ? fileUri
+              : 'fd://${await VideoPlayerOhosChannel.getFileFdByPath(fileUri!)}';
+        }
         break;
       default:
         uri = dataSource.uri;

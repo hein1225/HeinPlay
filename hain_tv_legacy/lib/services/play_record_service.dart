@@ -38,6 +38,8 @@ class PlayRecordService {
         updatedAt: DateTime.fromMillisecondsSinceEpoch(record.saveTime),
         doubanId: record.doubanId,
         year: record.year.isNotEmpty ? record.year : null,
+        // 🔴 2026-11-04（1.4.2）记录当时用的播放器后端，供详情页首段预取对齐后端。
+        playerBackend: record.playerBackend,
       ),
     );
 
@@ -282,6 +284,7 @@ class PlayRecordService {
       saveTime: r.updatedAt.millisecondsSinceEpoch,
       searchTitle: r.title,
       doubanId: r.doubanId,
+      playerBackend: r.playerBackend,
     );
   }
 
@@ -299,6 +302,7 @@ class PlayRecordService {
       updatedAt: DateTime.fromMillisecondsSinceEpoch(r.saveTime),
       doubanId: r.doubanId,
       year: r.year.isNotEmpty ? r.year : null,
+      playerBackend: r.playerBackend,
     );
   }
 

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:hain_tv/services/screen_wake_ohos.dart';
+import 'package:hain_tv/services/volume_ohos.dart';
 import 'package:hain_tv/models/play_record.dart';
 import 'package:hain_tv/models/source_option.dart';
 import 'package:hain_tv/services/playback_activity.dart';
@@ -15,13 +16,18 @@ import 'package:hain_tv/player/video_player_backend.dart';
 import 'package:hain_tv/player/mpv_backend.dart';
 import 'package:hain_tv/player/switch_gate.dart';
 import 'package:hain_tv/services/ad_filter_engine.dart';
+import 'package:hain_tv/services/cast_service.dart';
 import 'package:hain_tv/services/local_m3u8_proxy.dart';
+import 'package:hain_tv/services/local_trimmed_m3u8.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
 import 'package:hain_tv/services/lunatv_service.dart';
 import 'package:hain_tv/services/play_record_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/common/tech_loading_indicator.dart';
+import 'package:hain_tv/widgets/mobile/cast_device_dialog.dart';
+import 'package:hain_tv/widgets/mobile/cast_transfer_overlay.dart';
+import 'package:hain_tv/widgets/system_volume_panel.dart';
 import 'package:hain_tv/widgets/common/skip_config_dialog.dart';
 
 class MobilePlayerScreen extends StatefulWidget {
@@ -84,8 +90,8 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     _eagerVideoLayer = null;
   }
 
-  bool _switchingBackend = false; // fvp 续播卡死→原地重建 fvp 后端过程中防重入
-  int _fvpStallRetries = 0; // fvp 续播卡死重建次数（防止无限重建循环）
+  bool _switchingBackend = false; // 播放器卡死→原地重建后端过程中防重入
+  int _stallRebuildRetries = 0; // 播放器卡死重建次数（防止无限重建循环）
   // 🔴 2026-10-07：硬解黑屏自动回退软解的「已用掉」标记。
   //   同一集内只回退一次，避免「软解也失败 → 再回退」的死循环；
   //   换到别的集时复位（比对 _hwdecFallbackEpisodeIndex）。
@@ -101,11 +107,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   //   而 _hwdecFallbackUsed 已置位 → 再无机会 → 用户必须退出重进。
   //   这个标记就是给那种情况留的一线生机，仅用一次。
   bool _sourceRetryAfterFallbackUsed = false;
-  static const int _kMaxFvpStallRetries = 2; // 最多重建 2 次，仍失败则放弃自动恢复
+  static const int _kMaxStallRebuildRetries = 2; // 最多重建 2 次，仍失败则放弃自动恢复
   // 🔴 2026-10-24（第十六轮）：**seek 重建**的独立计数。
   //
-  // 【为什么不复用 _fvpStallRetries】语义不同、额度也不该共用：
-  //   · _fvpStallRetries 治「播放器死了」，一次会话里出现 2 次已很异常；
+  // 【为什么不复用 _stallRebuildRetries】语义不同、额度也不该共用：
+  //   · _stallRebuildRetries 治「播放器死了」，一次会话里出现 2 次已很异常；
   //   · seek 重建治「用户想跳到裁剪落点之前」，这是**正常操作**
   //     （用户连续快退几次就会触发多次）⇒ 与故障额度共用会让
   //     用户退两下就再也跳不动了。
@@ -190,6 +196,24 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   ///   （见 [_trustedPositionMs] 的证伪判据，2026-10-08 补）。
   int _lastUserSeekTargetMs = 0;
 
+  /// 🔴🔴🔴 2026-11-06：**本次播放会话的起播落点**（用户轴，毫秒）。
+  ///
+  /// 【为什么需要】`_lastUserSeekTargetMs` 只在**用户手动 seek** 时更新；
+  ///   而「从播放记录进入详情页续播」这一最常见场景，用户**没有**手动 seek
+  ///   ⇒ `_lastUserSeekTargetMs` 恒为 0。
+  ///
+  /// 【真机故障（hilog 2026-11-06 15:01:33~15:01:37）】
+  ///   续播落点 1450000ms → 方案 A 生成裁剪列表（offset=1448040ms）→ AVPlayer
+  ///   拉分片失败（5411003 IO Network Abnormal）⇒ 触发 AVP-FATAL-RECOVER 重建
+  ///   ⇒ `_reopenBackendOnStall` 的落点取值为
+  ///   `targetMs ?? (_lastUserSeekTargetMs>0 ? … : _position)`，
+  ///   此时三者全为 0（播放器刚死，position 未上报）⇒ **重建到 0ms**
+  ///   ⇒ 用户看到「读取播放记录失败，直接从头开始播放」。
+  ///
+  /// 【语义】本字段在**进入播放页**时取 `widget.initialPositionMs`（播放记录里的
+  ///   位置），在重建/换源时保持不变 ⇒ 重建时用它当落点。
+  int _sessionResumeAnchorMs = 0;
+
   /// 🔴 2026-10-08 新增：mpv 上报的**真实播放位置**（毫秒，不含 seek 期乐观置位）。
   ///
   /// 【与 `_position` 的区别】`_position` 在 seek 期间是**请求目标值**
@@ -236,7 +260,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   /// 首次观测到「有效播放位置」的时刻（位置 > [_kSkipValidPositionThresholdMs]）。
   ///
   /// 🔴 2026-09-28 新增：用于抑制起播阶段的位置回跳误触发跳过片头/片尾。
-  /// 起播瞬间 AVPlayer / fvp 会把 position 先报告成 0，若此时续播点本应在后半段，
+  /// 起播瞬间 AVPlayer 会把 position 先报告成 0，若此时续播点本应在后半段，
   /// 0 会落进片头区间并触发跳过，把正确的续播位置覆盖成片头结束点。
   /// 详见 [_checkSkipSegments] 顶部说明。
   DateTime? _firstValidPositionAt;
@@ -258,7 +282,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   ///   17:32:21.435  首帧 position=1064442ms   ← 定位已成功（setPlaybackRange 生效）
   ///   17:32:23.638  position=521ms            ← AVPlayer 位置流回跳到片头
   ///   17:32:24.037  触发跳过片段: type=opening start=0.0 end=105.279
-  ///   17:32:24.041  [FVP-DIAG] seek target=105579ms before=925ms
+  ///   17:32:24.041  [AVP-DIAG] seek target=105579ms before=925ms
   /// 即：正确的续播点 1064442ms 被「跳过片头」逻辑覆盖成了 105579ms。
   ///
   /// 【为什么会误判】[_checkSkipSegments] 唯一的判据是「位置落在片头区间内」。
@@ -272,8 +296,8 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   /// 那么任何「落在片头区间的位置」都只可能是抖动，**一律不得触发跳过**。
   /// 故这里保留续播点作为基线，供 [_checkSkipSegments] 判定。
   ///
-  /// 注意与 [_pendingInitialPositionMs] 的区别：后者在 fvp/AVPlayer 起播成功后
-  /// 会被清零（见 _openEpisode 中「fvp / avplayer 必须跳过二次 seek」那段），
+  /// 注意与 [_pendingInitialPositionMs] 的区别：后者在 mpv/AVPlayer 起播成功后
+  /// 会被清零（见 _openEpisode 中「mpv / avplayer 必须跳过二次 seek」那段），
   /// 清零后就不再能作判据，故必须另设本字段独立保存。
   int _resumeAnchorMs = 0;
 
@@ -352,11 +376,62 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   double _currentVolume = 0.5;
   double _gestureStartBrightness = 0.5;
   double _gestureStartVolume = 0.5;
+
+  /// 🔴🔴 2026-11-03：手势音量是否走「**系统媒体音量**」模式。
+  ///
+  /// 【true】手势写系统媒体音量（`AVVolumePanel.volumeLevel` 通路），
+  ///   播放增益保持 1.0 ⇒ 输出 = 系统音量（与安卓/原生 B 站一致）。
+  /// 【false】读回校验失败或原生写入失败 ⇒ 降级为「只调播放增益」
+  ///   （即 2026-10-09 的旧行为，至少音量条能动、不至于完全失效）。
+  bool _systemVolumeMode = true;
+
+  /// 手势写系统音量的节流时间戳（毫秒）：拖动期间最多 ~8 次/秒。
+  int _lastSystemVolumeWriteMs = 0;
+
+  /// 是否已经提示过「系统音量写不进、已降级」（只提示一次，避免刷屏）。
+  bool _systemVolumeFallbackNotified = false;
   Offset? _gestureStartPosition;
   double _cumulativeDeltaY = 0.0;
   double _cumulativeDeltaX = 0.0;
   static const double _verticalGestureSensitivity = 0.005;
   static const double _horizontalGestureSensitivity = 0.5;
+
+  /// 🔴 2026-11-03：系统音量面板（原生 AVVolumePanel）是否展开。
+  ///
+  /// 【2026-11-04 更新 · 关键机制】原生 B 站手势能改系统音量的真正原因，
+  ///   已由用户提供的真机 hilog 定位（见 plan/worklogs/
+  ///   2026-11-04-鸿蒙手势系统音量第二轮修复.md）：
+  ///   B 站手势调节时，系统侧出现
+  ///   `VolumePanelEntry --> loadVolumePanel isShowView` +
+  ///   `VolumePanelModel --> onVolumeChange, type 3 level N volume V`
+  ///   ⇒ **系统音量面板被真正加载（可见）时，音量写入才被系统接受**。
+  ///   而我们此前把面板常驻挂载但用 `Opacity(0)` 隐藏 ⇒ 系统从未
+  ///   loadVolumePanel ⇒ 写入被丢弃（系统侧无任何 onVolumeChange）。
+  ///   ⇒ 手势调节音量时必须**让面板真正可见**（原生 App 的音量条 HUD 行为）。
+  bool _systemVolumePanelVisible = false;
+
+  /// 手势调节音量时自动展开的音量面板隐藏定时器（对齐原生 HUD：显示后短暂停留）。
+  Timer? _systemVolumePanelAutoHideTimer;
+
+  /// 系统音量档位总数（原生回传，默认 15）。
+  ///
+  /// 【为什么要它】系统音量是**整数档位**（0..max），手势百分比与实际写入档位
+  ///   存在四舍五入误差（如手势 23% → 档位 3/15 = 20%）。HUD 若显示手势值，
+  ///   会与系统音量条显示不一致 ⇒ 用档位换算后的真实百分比展示。
+  int _systemVolumeMaxSteps = 15;
+
+  /// 当前是否正在做垂直手势（音量/亮度）。
+  ///
+  /// 拖动过程中**忽略**原生推来的音量变化事件：那是我们自己刚写进去的值
+  /// （已被档位化取整），若回灌会让 HUD 数字在拖动中跳动。
+  bool _isVerticalDragging = false;
+
+  /// 把归一化音量换算成**真实档位百分比**文本（与系统音量条显示一致）。
+  String _systemVolumePercentText(double normalized) {
+    final max = _systemVolumeMaxSteps > 0 ? _systemVolumeMaxSteps : 15;
+    final step = (normalized * max).round().clamp(0, max);
+    return '${(step * 100 / max).round()}%';
+  }
 
   /// 记录进入播放页前设备/系统的方向，退出时恢复。
   Orientation? _originalOrientation;
@@ -401,6 +476,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         : '${_currentVideoDetail.source}+${_currentVideoDetail.id}';
     _currentPlayerBackend = widget.playerBackend;
     _pendingInitialPositionMs = widget.initialPositionMs;
+    // 🔴 2026-11-06：记录本次会话的起播落点（播放记录续播位置）。
+    // 播放器失败重建时用它当落点，避免「读取播放记录失败 ⇒ 从头播放」。
+    _sessionResumeAnchorMs = widget.initialPositionMs;
     widget.sourcesNotifier?.addListener(_onSourcesChanged);
     _loadSkipConfig();
     // 申请播放会话：后台测速据此给播放缓冲让路
@@ -413,7 +491,29 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     _initBackend();
     _initWakelock();
     _initBrightnessAndVolume();
+    _listenSystemVolumeChanges();
     _startClock();
+  }
+
+  /// 🔴 2026-11-04：订阅原生推送的**系统音量变化**。
+  ///
+  /// 【为什么】手势起点必须是真实系统音量。用户用音量键 / 系统音量条
+  ///   改过音量后，本地缓存会失真 ⇒ 真机出现「音量为 0% 时轻滑一下
+  ///   直接跳到 100%」。原生 `AudioManager.on('volumeChange')` 推送后，
+  ///   这里始终保持与系统一致。
+  void _listenSystemVolumeChanges() {
+    VolumeOhos.setSystemVolumeListener((volume, max) {
+      if (!mounted) return;
+      // 拖动中忽略：那是自己刚写入的（已档位化）值，回灌会让 HUD 数字跳动。
+      if (_isVerticalDragging) return;
+      setState(() {
+        if (max > 0 && max != _systemVolumeMaxSteps) {
+          _systemVolumeMaxSteps = max;
+        }
+        _currentVolume = volume;
+        _gestureStartVolume = volume;
+      });
+    });
   }
 
   Future<void> _initWakelock() async {
@@ -450,29 +550,37 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     }
     _gestureStartBrightness = _currentBrightness;
 
-    // 🔴🔴 2026-10-09 重定方案：音量语义改为【播放器音量】，起点固定 1.0。
+    // 🔴🔴🔴 2026-11-04：手势音量语义 = **系统媒体音量**（主通路改为原生
+    //   `AudioManager.setVolume(AudioVolumeType.MEDIA, 档位)`）。
     //
-    // 【为什么不再读系统音量】旧实现读系统媒体音量作为手势起点（`VolumeOhos.get`），
-    //   但写入侧已确证三方应用**无法**改系统音量（详见 `_onVerticalDragUpdate`
-    //   内的完整说明）。若仍读系统值做起點，会出现「起点 0.89 → 下滑到 0.3」
-    //   但实际只改了播放器音量、系统音量纹丝不动 —— 起点与终点的语义不一致，
-    //   且下次进入又是 0.89，用户感觉「调了不记住」。
+    // 【历程】
+    //   · 2026-10-09：起点固定 1.0、手势只改「播放增益」——
+    //     起因是当时认定「三方应用无法程序化写系统音量」。
+    //   · 2026-11-03：改走 `AVVolumePanel.volumeLevel`（@Prop 写回通路），
+    //     真机实测**系统音量纹丝不动**（系统侧无 onVolumeChange 记录）⇒
+    //     官方所说「改变 volumeLevel 需触发音量面板才生效」在三方应用内不成立。
+    //   · 2026-11-04：改用公开 SDK 的 `AudioManager.setVolume(AudioVolumeType.MEDIA)`
+    //     （@deprecated 但仍公开，需 ACCESS_NOTIFICATION_POLICY 权限，
+    //     该权限 availableLevel=normal ⇒ 三方可申请），失败再回退面板通路。
     //
-    //   现统一为「播放器音量」这一个语义：起点 1.0（满音量，等价于 mpv/AVPlayer
-    //   的默认值），手势只改播放器音量，行为自洽可预期。
-    //
-    //   `VolumeOhos` 的**读取**能力仍然可用（`getVolume`/`getVolumeByStream` 是
-    //   公开 API，无 @systemapi），若日后要做「系统音量上限提示」再启用。
-    //
-    // 🔴 2026-10-11 补充：此处**不再**立即下发。
-    //   真机日志（21:11:30.871）实测到 `MpvBackend setVolume 跳过：view 尚未创建
-    //   或已销毁` —— `_loadPlaybackSettings` 在 `_replaceBackend` 之前执行，
-    //   此刻 `_viewId` 仍为 null，调用被 `_invoke` 守卫吞掉。
-    //   虽然没有副作用（mpv 默认音量本就是 100），但会留下一句误导性的日志，
-    //   且一旦将来默认值不是 1.0 就会静默不生效。故改为**只记值、不下发**，
-    //   真正的首次下发交给后端就绪后的 [_onBackendReady] 统一做。
-    _currentVolume = 1.0;
-    debugPrint('MobilePlayerScreen: 播放音量初始 $_currentVolume（待后端就绪后下发）');
+    // 【读不到系统音量时】退回 1.0 起点；读回校验只记录日志，
+    //   仅当原生**明确报错**时才降级为播放增益模式。
+    final sysVolume = await VolumeOhos.getSystemVolume();
+    if (sysVolume != null) {
+      _currentVolume = sysVolume;
+      _systemVolumeMode = true;
+      debugPrint(
+        'MobilePlayerScreen: 系统媒体音量初始 $sysVolume（手势将写系统音量）',
+      );
+    } else {
+      // 🔴 2026-11-04：读不到时**不再用 1.0**（那会让「轻滑一下」直接到 100%）。
+      //   保守取 0.5；同时原生 volumeChange 监听会把真实值同步过来。
+      _currentVolume = 0.5;
+      debugPrint(
+        'MobilePlayerScreen: 读不到系统媒体音量，起点 0.5'
+        '（原生明确报错才降级为播放增益；音量变化监听会实时校正）',
+      );
+    }
     _gestureStartVolume = _currentVolume;
   }
 
@@ -556,23 +664,23 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     }
   }
 
-  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op（reader 真死）时由后端上抛。
-  /// 在 microtask 中执行，避免在 fvp 自身 position 监听器回调内 dispose 旧后端。
-  /// 原地重建 fvp 后端（仍从续播点）而非切 ExoPlayer：重建等于再给 libmdk 一次
+  /// 播放器卡死且 App 层 seek 重试/回退片头均 no-op（reader 真死）时由后端上抛。
+  /// 在 microtask 中执行，避免在播放器自身 position 监听器回调内 dispose 旧后端。
+  /// 原地重建当前后端（仍从续播点）而非切其它后端：重建等于再给原生内核一次
   /// 「prepare(position:) 从续播点打开」的机会，绕开读取器死寂竞态。有次数上限防循环。
-  void _onFvpStallUnrecoverable() {
+  void _onBackendStallUnrecoverable() {
     if (_switchingBackend) return;
     if (_currentPlayerBackend == PlayerBackendType.exo) return;
-    if (_fvpStallRetries >= _kMaxFvpStallRetries) {
-      // 已重建多次仍卡死，放弃自动恢复（维持 fvp，避免无限循环）。
+    if (_stallRebuildRetries >= _kMaxStallRebuildRetries) {
+      // 已重建多次仍卡死，放弃自动恢复（维持当前后端，避免无限循环）。
       debugPrint(
-        '[BACKEND-REOPEN] 续播卡死已重建 $_kMaxFvpStallRetries 次仍失败，放弃自动恢复',
+        '[BACKEND-REOPEN] 续播卡死已重建 $_kMaxStallRebuildRetries 次仍失败，放弃自动恢复',
       );
       return;
     }
-    _fvpStallRetries++;
+    _stallRebuildRetries++;
     _switchingBackend = true;
-    Future.microtask(() => _reopenFvpOnStall());
+    Future.microtask(() => _reopenBackendOnStall());
   }
 
   /// 🔴🔴🔴 2026-10-24（第十六轮）：**seek 目标落在裁剪落点之前 ⇒ 请求重建**。
@@ -620,7 +728,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         '[SEEK-FALLBACK] 原生 seek 被 AVPlayer 放弃（回退重解）⇒ 兜底重建播放器'
         '到目标=${targetMs}ms（第 $_seekFallbackRetries/$_kMaxSeekFallbackRetries 次）',
       );
-      Future.microtask(() => _reopenFvpOnStall(targetMs: targetMs));
+      Future.microtask(() => _reopenBackendOnStall(targetMs: targetMs));
       return;
     }
     // ⚠️ 用**独立**额度（_seekRebuildRetries）：seek 重建是正常操作，
@@ -638,13 +746,13 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       '[SEEK-REBUILD] 目标=${targetMs}ms 落在裁剪落点之前 ⇒ 重建播放器到该位置'
       '（第 $_seekRebuildRetries/$_kMaxSeekRebuildRetries 次）',
     );
-    Future.microtask(() => _reopenFvpOnStall(targetMs: targetMs));
+    Future.microtask(() => _reopenBackendOnStall(targetMs: targetMs));
   }
 
-  /// fvp 救不活时：释放当前 fvp 后端，原地重建 fvp 后端，并从冻结的续播点继续播放
-  /// （不再从片头重启，避免「读取播放记录后自动重新开始」）。保持 fvp 后端，不切 ExoPlayer。
+  /// 播放器救不活时：释放当前后端，原地重建后端，并从冻结的续播点继续播放
+  /// （不再从片头重启，避免「读取播放记录后自动重新开始」）。保持当前后端，不切换。
   /// 重建经由 prepare(position:) 原生定位续播点，绕开读取器死寂竞态。
-  Future<void> _reopenFvpOnStall({int? targetMs}) async {
+  Future<void> _reopenBackendOnStall({int? targetMs}) async {
     if (!mounted) {
       _switchingBackend = false;
       return;
@@ -656,17 +764,29 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     //   用户「快进到 2 分 22 秒」却看到播放器从别处重新起播。
     //   [_lastUserSeekTargetMs] 记录的是**用户意图**（每次用户 seek 都更新）⇒ 正确。
     //
-    // 【三级回退】显式 targetMs（seek 重建请求）→ 用户最近 seek 目标 → 当前播放位置。
+    // 【四级回退】显式 targetMs（seek 重建请求）→ 用户最近 seek 目标
+    //   → **本次会话起播落点**（播放记录续播位置）→ 当前播放位置。
+    //
+    // 🔴🔴🔴 2026-11-06：新增第三级（`_sessionResumeAnchorMs`）。
+    //   真机故障：hilog 2026-11-06 15:01:37，续播落点 1450000ms 的会话
+    //   在起播 4 秒后因分片 IO 失败触发重建，当时 `_lastUserSeekTargetMs`=0
+    //   （用户没手动 seek）、`_position`=0（播放器已死）⇒ 重建到 0ms
+    //   ⇒ 表现为「读取播放记录失败，直接从头开始播放」。
+    //   第三级回退保证「从播放记录进入」的续播落点在任何重建中都不丢。
     final resumeMs =
         targetMs ??
-        (_lastUserSeekTargetMs > 0 ? _lastUserSeekTargetMs : _position.inMilliseconds);
+        (_lastUserSeekTargetMs > 0
+            ? _lastUserSeekTargetMs
+            : (_sessionResumeAnchorMs > 0
+                  ? _sessionResumeAnchorMs
+                  : _position.inMilliseconds));
     debugPrint(
       '[BACKEND-REOPEN] 续播卡死，原地重建后端（续播点=$resumeMs ms，'
-      '${targetMs != null ? "seek重建第 $_seekRebuildRetries/$_kMaxSeekRebuildRetries 次" : "卡死重建第 $_fvpStallRetries/$_kMaxFvpStallRetries 次"}，'
-      '来源=${targetMs != null ? "seek重建请求" : (_lastUserSeekTargetMs > 0 ? "用户seek目标" : "当前播放位置")}）',
+      '${targetMs != null ? "seek重建第 $_seekRebuildRetries/$_kMaxSeekRebuildRetries 次" : "卡死重建第 $_stallRebuildRetries/$_kMaxStallRebuildRetries 次"}，'
+      '来源=${targetMs != null ? "seek重建请求" : (_lastUserSeekTargetMs > 0 ? "用户seek目标" : (_sessionResumeAnchorMs > 0 ? "起播落点(播放记录)" : "当前播放位置"))}）',
     );
 
-    // 注销旧 fvp 后端监听器并释放
+    // 注销旧后端监听器并释放
     for (final s in _subscriptions) {
       s.cancel();
     }
@@ -675,7 +795,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     _backend = null;
     _eagerVideoLayer = null;
 
-    // 保持 fvp 后端（不切 ExoPlayer），从续播点恢复，不丢进度。
+    // 保持当前后端，从续播点恢复，不丢进度。
     _pendingInitialPositionMs = resumeMs;
 
     // 🔴🔴🔴 2026-10-24（第十六轮）：**显式把代理的裁剪起点改到新落点**。
@@ -697,7 +817,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     // 后端已更换：丢弃旧的常驻视频层，否则会复用上一个后端的 PlatformView。
     _eagerVideoLayer = null;
     _backend?.fit = _videoFit;
-    backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+    backend.onUnrecoverableStall = _onBackendStallUnrecoverable;
     // 🔴 2026-10-24（第十六轮）：seek 目标落在裁剪落点之前 ⇒ 请求重建。
     backend.onSeekRebuildRequested = _onSeekRebuildRequested;
     _bindTextureReady(backend);
@@ -748,7 +868,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
           //   首帧才是「真的能播」的硬证据。
           // 【为什么不复位 _seekRebuildRetries】
           //   它防的是「重建到某目标仍不可达」的死循环，必须跨重建累积。
-          _fvpStallRetries = 0;
+          _stallRebuildRetries = 0;
           // 🔴 2026-10-26（第二十一轮）：**兜底重建额度在此复位**。
           //   重建出了首帧 ⇒ 新会话正常 ⇒ 之前的「快进回退」已解决；
           //   而落点前重建的额度 [_seekRebuildRetries] 仍**不**复位
@@ -794,7 +914,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     if (mounted) {
       setState(() {});
     }
-    backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+    backend.onUnrecoverableStall = _onBackendStallUnrecoverable;
     // 🔴 2026-10-24（第十六轮）：seek 目标落在裁剪落点之前 ⇒ 请求重建。
     backend.onSeekRebuildRequested = _onSeekRebuildRequested;
     // 🔴 2026-09-30 路线 B：纹理就绪后重建 _buildVideo，让 Texture(textureId) 出画。
@@ -944,6 +1064,27 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     await Future<void>.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
     backend.forceSoftwareDecodingForNextOpen();
+    // 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：重建前**回填续播落点**。
+    //
+    // 【真机实锤：hilog 2026-11-04 22:15:03~22:15:10】
+    //   22:15:03.520  mpv 首次 open：start=**341.477s**（正确的续播落点）
+    //   22:15:10.978  硬解回退重建：start=**0s**  ⇒ **从片头重新播放**
+    //
+    // 【根因】`_pendingInitialPositionMs` 在**首次起播成功**时就被清零了
+    //   （见下方 `else if` 分支的 `_pendingInitialPositionMs = 0`，
+    //     因为 mpv 在 open() 内已用 startAt 定位，无需再 seek 一次）。
+    //   ⇒ 硬解回退重建时落点已丢 ⇒ `startAt=null` ⇒ 从头播。
+    //
+    // 【修法】重建前用**当前实际播放位置**（`_position`）回填落点。
+    //   · `_position` 是播放器已经在播的位置（真实进度，毫秒），
+    //     比落点更准确 —— 硬解黑屏期间用户没动过，落点≈当前位置；
+    //   · 用户若在黑屏期间手动拖动过进度条，以 `_position` 为准更合理；
+    //   · 位置为 0（还没起播就黑屏）⇒ 不回填，保持从头播（本就如此）。
+    final currentMs = _position.inMilliseconds;
+    if (currentMs > 0) {
+      _pendingInitialPositionMs = currentMs;
+      debugPrint('硬解回退：重建前回填续播落点 ${currentMs}ms（避免重建后从头播放）');
+    }
     // 🔴 2026-10-23：必须带 isStallRecovery —— 本路径的语义是
     //   「复用同一后端实例重新 open 当前集」（软解标记刚打在 backend 实例上，
     //   释放后重建会让标记丢失，回退形同虚设）。
@@ -1010,7 +1151,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
 
     // 🔴 2026-09-28 修正：起播稳定前的位置「回跳」不得触发跳过。
     //
-    // 【原来的 bug】AVPlayer / fvp 在起播阶段会先把 position 报告成 0（尚未出帧），
+    // 【原来的 bug】AVPlayer 在起播阶段会先把 position 报告成 0（尚未出帧），
     // 随后才跳到真实续播点。若此刻续播点本应落在后半段，位置流却先送来一个 0，
     // 而 0 必然落在片头区间 [0, 105.279] 内 → 立即触发 `_safeSeekToSeconds(105.279+0.3)`
     // = seek 到 105579ms，把本来正确的续播位置**覆盖掉**。
@@ -1019,7 +1160,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     // 期间没有任何新的 open/起播）：
     //   13:29:35.322  进度 position=718520ms      ← 续播点正确
     //   13:29:36.521  进度 position=105579ms      ← 被跳过逻辑改写成片头结束点
-    //   13:29:36.324  [FVP-DIAG] seek target=105579ms before=0ms after=105579ms
+    //   13:29:36.324  [AVP-DIAG] seek target=105579ms before=0ms after=105579ms
     // （105.279 + 0.3 秒余量 = 105.579s，与日志数值逐位吻合，可确认是该 seek。）
     //
     // 【判据】只有「起播已稳定」后才允许跳过。稳定 = 收到过距 0 足够远的位置。
@@ -1171,7 +1312,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   ///   而 HLS 的 duration 在 prepared 阶段（早于 seek 落地）就已上报。
   ///   于是调用方拿到 true → `_initialized = true` → `_buildVideo()` 露出视频层，
   ///   而此时播放位置仍在 0 —— 观众先看到片头画面，几十~几百毫秒后 seek 落地，
-  ///   画面才跳到续播点，表现为「闪一下开头」。这正是 fvp 与 avp **共同**的
+  ///   画面才跳到续播点，表现为「闪一下开头」。这正是 avp 与 mpv **共同**的
   ///   上层成因（两后端 internal 定位时机不同，但此判据都过早放行）。
   ///
   ///   修复：续播场景下额外要求位置进入续播点邻域。为避免个别源 seek 永不落地
@@ -1227,9 +1368,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     bool isStallRecovery = false,
     bool isFirstOpen = false,
   }) async {
-    // 非卡死重建的正常开播：清零 fvp 续播卡死重建计数，避免上次残留计数误杀本次。
+    // 非卡死重建的正常开播：清零卡死重建计数，避免上次残留计数误杀本次。
     if (!isStallRecovery) {
-      _fvpStallRetries = 0;
+      _stallRebuildRetries = 0;
       // 🔴 2026-10-24（第十六轮）：正常开播（换集/换源/首播）⇒ seek 重建额度归零。
       //   额度是「本次播放会话内」的防死循环措施，跨会话不该累积。
       _seekRebuildRetries = 0;
@@ -1386,7 +1527,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     // 【真机日志证据】hilog 2026-09-28 13:29:35-36：
     //   13:29:35.322  进度 position=718520ms        ← 真实播放位置（播放记录）
     //   13:29:36.521  进度 position=105579ms        ← 被抬到片头结束点 105.279s
-    //   13:29:36.324  [FVP-DIAG] seek target=105579ms before=0ms after=105579ms
+    //   13:29:36.324  [AVP-DIAG] seek target=105579ms before=0ms after=105579ms
     // 即：续播点本应是 718520ms，却因为中途 _position 归零而被改成了 105279ms。
     //
     // 【判据】0 (Duration.zero) 是「无有效续播点」的哨兵值，不是「用户想从第 0 秒看」。
@@ -1450,6 +1591,10 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       sourceType: _currentVideoDetail.source,
       originalUrl: url,
       playerBackend: _currentPlayerBackend,
+      // 🔴🔴🔴 2026-11-06（方案 A）：把续播落点传给过滤层 ——
+      //   去广告关闭 + avplayer 时用它把列表裁成「第 0 片 = 落点片」，
+      //   AVPlayer 直接起播、不闪开头、也不踩 PREPARED 态 seek 的 5400103 死结。
+      startAtMs: _pendingInitialPositionMs,
     );
     if (filteredUrl != null && filteredUrl.isNotEmpty) {
       url = filteredUrl;
@@ -1512,7 +1657,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
+      // ⚠️ mpv 后端必须跳过这段：mpv 的起点定位已由 VideoPlayerBackendImpl 在
       // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
       // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
@@ -1520,13 +1665,12 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       //
-      // ⚠️ 2026-09-28：AVPlayer 后端同样必须跳过。原因与 fvp 一致 ——
+      // ⚠️ 2026-09-28：AVPlayer 后端同样必须跳过。原因与 mpv 一致 ——
       // VideoPlayerBackendImpl 已在 initialize() 后立即定位，此处再 seek 一次是
-      // 重复动作；实测「从 fvp 切换到 avplayer」时会因此再闪一下开头
+      // 重复动作；实测「从 mpv 切换到 avplayer」时会因此再闪一下开头
       // （open 成功 → 已定位到续播点 → 本段 200ms 后二次 seek 造成画面回跳）。
       // 只有 ExoPlayer（安卓/TV/Linux）保留这段，因其 seek 可靠且与上述定位不冲突。
-      if (_currentPlayerBackend == PlayerBackendType.fvp ||
-          _currentPlayerBackend == PlayerBackendType.avplayer ||
+      if (_currentPlayerBackend == PlayerBackendType.avplayer ||
           _currentPlayerBackend == PlayerBackendType.mpv) {
         // mpv 在 open() 内已把 startAt 经 MediaOptions.start 透传，加载时即定位，
         // 此处再 200ms 后追一次会造成回跳，故同样跳过。
@@ -1666,7 +1810,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       _eagerVideoLayer = null;
       _backend?.fit = _videoFit;
       _bindTextureReady(backend);
-      backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+      backend.onUnrecoverableStall = _onBackendStallUnrecoverable;
       // 🔴 2026-10-24（第十六轮）：seek 目标落在裁剪落点之前 ⇒ 请求重建。
       backend.onSeekRebuildRequested = _onSeekRebuildRequested;
       _subscriptions
@@ -1698,6 +1842,8 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         sourceType: _currentVideoDetail.source,
         originalUrl: url,
         playerBackend: _currentPlayerBackend,
+        // 🔴 2026-11-06（方案 A）：换源时同样把落点传下去（见主路径注释）。
+        startAtMs: previousPositionMs,
       );
       if (filteredUrl != null && filteredUrl.isNotEmpty) {
         url = filteredUrl;
@@ -2188,7 +2334,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     //    再释放原生播放器。
     //    切集现在会「释放 → 重建后端」，若旧 PlatformView 还没卸干净就 dispose
     //    原生 player，重建时 surface 回调会打到已释放的 player handle 上
-    //    （安卓 fvp 时代实测 SIGSEGV 闪退，鸿蒙 mpv 同样是原生壳，风险等价）。
+    //    （安卓原生壳时代实测 SIGSEGV 闪退，鸿蒙 mpv 同样是原生壳，风险等价）。
     if (mounted) {
       setState(() => _initialized = false);
       await WidgetsBinding.instance.endOfFrame;
@@ -2407,6 +2553,31 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     _gestureStartBrightness = _currentBrightness;
     _gestureStartVolume = _currentVolume;
     _cumulativeDeltaY = 0.0;
+    _isVerticalDragging = true;
+    // 🔴 2026-11-04：手势起点必须等于**真实系统音量**。
+    //   真机反馈「音量为 0% 时往上轻滑直接跳到 100%」⇒ 起点取错。
+    //   这里异步读一次真实值并**平移起点**（保持当前位移 ⇒ 音量连续不跳变）。
+    _syncGestureVolumeBase();
+  }
+
+  /// 【2026-11-04 新增】用真实系统音量校正手势起点。
+  void _syncGestureVolumeBase() {
+    VolumeOhos.getSystemVolume().then((real) {
+      if (real == null || !mounted) return;
+      if ((real - _gestureStartVolume).abs() < 0.02) return;
+      // 当前显示值 = 起点 + 位移 ⇒ 平移起点以对齐真实音量。
+      final delta = _cumulativeDeltaY * _verticalGestureSensitivity;
+      setState(() {
+        _currentVolume = real;
+        _gestureStartVolume = real - delta;
+      });
+      debugPrint(
+        'MobilePlayerScreen: 手势起点校正为真实系统音量 $real'
+        '（原起点 $_gestureStartVolume）',
+      );
+    }).catchError((Object e) {
+      debugPrint('MobilePlayerScreen: 读取真实系统音量失败: $e');
+    });
   }
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
@@ -2425,33 +2596,128 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       );
     } else {
       _currentVolume = (_gestureStartVolume + delta).clamp(0.0, 1.0);
-      // 🔴🔴 2026-10-09 重定方案：手势改为【直接驱动播放器自身音量】。
+      // 🔴🔴🔴 2026-11-03：手势改**系统媒体音量**（AVVolumePanel 通路）。
       //
-      // 【为什么放弃原有两套做法】真机 + SDK 双重确证：
-      //   ① `VolumeController.instance.setVolume()` —— volume_controller 插件无 ohos
-      //      实现，鸿蒙上走空实现（只改 Dart 本地变量）。**已知无效**。
-      //   ② `VolumeOhos.set()` → ArkTS `setAppVolumePercentage()` —— 该 API 只影响
-      //      `AudioRendererInfo.volumeMode == APP_INDIVIDUAL` 的 AudioRenderer；
-      //      而 mpv 走自带 ohaudio 输出，`ohos/mpv_arkts` 全模块 grep `volumeMode`
-      //      零命中 → 调用成功返回但音量纹丝不动。**静默失效**。
-      //      （SDK 原文见 @ohos.multimedia.audio.d.ts:4669）
+      // 【通路】`VolumeOhos.setSystemVolume` → 原生 `AppStorage.setAndProp`
+      //   → 常驻 `AVVolumePanel` 的 `@StorageLink` → `volumeLevel` 变化
+      //   ⇒ **系统音量被真正改写**（与安卓/原生 B 站的手势行为一致）。
       //
-      // 【为什么不能调系统媒体音量】三方应用无此能力：
-      //   · `AudioVolumeGroupManager.setVolume` = @systemapi +
-      //     ohos.permission.ACCESS_NOTIFICATION_POLICY
-      //   · `AudioVolumeManager.setVolume` 自 API 9 起废弃且 @systemapi
-      //   · `AVVolumePanel` 官方明文「暂不支持TV设备使用」，且只能由用户拖动，
-      //     无法程序化联动（volumeLevel 是 @Prop 初始档位，非写入通道）
+      // 【为什么不是原来的播放增益】原方案（2026-10-09）写的是
+      //   mpv `volume` / AVPlayer 流音量 —— 那是**应用内增益**，
+      //   与系统音量条不同步（用户拉系统音量条时本应用不变，反之亦然），
+      //   体验上「音量条在动、实际音量不变」。
       //
-      // 【现方案】改调**播放器自身音量**（mpv `volume` 属性 / AVPlayer 流音量）：
-      //   三方天然可用、无权限、无 API 版本门槛、TV 形态同样成立，且立即生效。
-      //   语义由「系统音量」改为「播放音量」—— 提示条文案同步修改，避免预期落差。
-      _applyPlayerVolume(_currentVolume);
+      // 【兜底】若本机写不进系统音量（原生返回失败 / 读回校验不一致），
+      //   自动降级为「只调播放增益」（见 [_fallbackToPlayerVolume]），
+      //   保证手势**永远不会变成完全无效**。
+      _applyGestureVolume(_currentVolume);
       _showGestureIndicator(
-        '音量 ${(_currentVolume * 100).toInt()}%',
+        '音量 ${_systemVolumePercentText(_currentVolume)}',
         _currentVolume > 0 ? Icons.volume_up : Icons.volume_off,
       );
     }
+  }
+
+  /// 手势音量落地：系统音量模式写系统音量，否则写播放增益。
+  void _applyGestureVolume(double volume) {
+    if (!_systemVolumeMode) {
+      _applyPlayerVolume(volume);
+      return;
+    }
+    _writeSystemVolume(volume);
+  }
+
+  /// 写系统媒体音量（带节流；[verify] 为 true 时不受节流限制）。
+  ///
+  /// 🔴 2026-11-04：只有**原生明确报错**（权限被拒 / 调用异常）才降级为
+  /// 播放增益；「读回不一致」不再直接降级（上一轮就是因为读错了流——用
+  /// `getVolumeByStream(STREAM_USAGE_MEDIA)` 恒读出 0——被误判成「写不进」
+  /// 而永久降级，用户看到的现象就是「手势音量怎么都不管用」）。
+  void _writeSystemVolume(double volume, {bool verify = false}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!verify && now - _lastSystemVolumeWriteMs < 120) return;
+    _lastSystemVolumeWriteMs = now;
+    // 🔴 2026-11-04（第三轮后修正）：**不再自动展开原生音量面板**。
+    //   真机日志已证明主路 `AudioManager.setVolume(MEDIA, N)` 写入成功
+    //   （"AudioManager.setVolume(MEDIA, 3) 成功" + 随后读回 "cur=3"），
+    //   系统音量确实被改写；而原生 AVVolumePanel 在应用内渲染为一条**黑色
+    //   空槽**（系统那套带百分比的音量 HUD 是系统级 overlay，不在应用内），
+    //   与 Flutter 自己的手势 HUD（喇叭 + 音量 xx%）叠在一起 ⇒ 显示错乱。
+    //   ⇒ 常规路径：只显示 Flutter 手势 HUD，原生面板保持隐藏。
+    //   ⇒ 仅当主路明确失败时，才展开原生面板，让用户直接拖系统音量条兜底。
+    VolumeOhos.setSystemVolume(volume).then((r) {
+      debugPrint('MobilePlayerScreen: 写系统媒体音量 $volume → $r');
+      if (r != null && r.max > 0 && r.max != _systemVolumeMaxSteps) {
+        // 原生回传真实档位总数 ⇒ HUD 按真实档位换算百分比（与系统音量条一致）。
+        setState(() => _systemVolumeMaxSteps = r.max);
+      }
+      if (r != null && !r.ok) {
+        // 原生明确失败 ⇒ 展开原生音量面板供用户拖动，并降级保证手势不失效。
+        _showSystemVolumePanelBriefly();
+        _fallbackToPlayerVolume('原生写入失败: ${r.error}');
+      }
+    }).catchError((Object e) {
+      debugPrint('MobilePlayerScreen: 写系统媒体音量异常: $e');
+      _showSystemVolumePanelBriefly();
+      _fallbackToPlayerVolume('异常 $e');
+    });
+  }
+
+  /// 【兜底用】展开原生音量面板（用户可直接拖动系统音量条）。
+  ///
+  /// ⚠️ 仅在主路写入失败时调用：原生面板在应用内渲染为一条黑色空槽，
+  ///   与 Flutter 手势 HUD 重叠会显示错乱。
+  void _showSystemVolumePanelBriefly() {
+    if (!mounted) return;
+    if (!_systemVolumePanelVisible) {
+      setState(() => _systemVolumePanelVisible = true);
+    }
+    // 兜底场景下要给用户留出拖动时间（普通 HUD 1.2s 太少）⇒ 8 秒后收起。
+    _systemVolumePanelAutoHideTimer?.cancel();
+    _systemVolumePanelAutoHideTimer = Timer(const Duration(milliseconds: 8000), () {
+      if (!mounted) return;
+      if (_systemVolumePanelVisible) {
+        setState(() => _systemVolumePanelVisible = false);
+      }
+    });
+  }
+
+  /// 拖动结束后**读回校验**：系统音量是否真的变成了目标值。
+  ///
+  /// 【为什么必须校验】原生写入可能被系统丢弃（档位超范围、权限被拒等）
+  ///   ⇒ 存在「调用成功、音量纹丝不动」的可能。
+  /// 【读不到时保守处理】`getSystemVolume` 返回 null（读不到）⇒ 仅记日志，
+  ///   不降级（避免把「读不到」误判成「写不进」）。
+  /// 【不一致时也不降级】只记录日志与提示；是否降级由「原生明确失败」决定。
+  Future<void> _verifySystemVolumeWritten(double target) async {
+    if (!_systemVolumeMode) return;
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    final actual = await VolumeOhos.getSystemVolume();
+    debugPrint(
+      'MobilePlayerScreen: 系统音量读回校验 target=$target actual=$actual',
+    );
+    if (actual == null) {
+      debugPrint('MobilePlayerScreen: 读不到系统音量，跳过校验（不降级）');
+      return;
+    }
+    if ((actual - target).abs() > 0.08) {
+      debugPrint(
+        'MobilePlayerScreen: 读回 $actual 与目标 $target 不一致（仅记录，不降级）',
+      );
+    }
+  }
+
+  /// 降级为「只调播放增益」模式（本次播放页会话内生效）。
+  void _fallbackToPlayerVolume(String reason) {
+    if (!_systemVolumeMode) return;
+    _systemVolumeMode = false;
+    debugPrint('MobilePlayerScreen: 系统音量不可用（$reason），降级为播放增益模式');
+    if (!_systemVolumeFallbackNotified) {
+      _systemVolumeFallbackNotified = true;
+      _showGestureIndicator('本机系统音量不可用，已改为播放音量', Icons.volume_off);
+    }
+    _applyPlayerVolume(_currentVolume);
   }
 
   /// 把归一化音量（0..1）下发给当前播放后端。
@@ -2470,6 +2736,12 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   void _onVerticalDragEnd(DragEndDetails details) {
     _gestureStartPosition = null;
     _cumulativeDeltaY = 0.0;
+    _isVerticalDragging = false;
+    // 🔴 2026-11-03：松手时补写一次最终值（绕过节流）+ 读回校验。
+    if (_systemVolumeMode) {
+      _writeSystemVolume(_currentVolume, verify: true);
+      _verifySystemVolumeWritten(_currentVolume);
+    }
     _gestureIndicatorTimer?.cancel();
     _gestureIndicatorTimer = Timer(Duration(milliseconds: 500), () {
       if (mounted) setState(() => _gestureIndicatorVisible = false);
@@ -2605,8 +2877,6 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
-      case PlayerBackendType.fvp:
-        return 'FVP';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.avplayer:
@@ -2717,6 +2987,13 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
           debugPrint('MobilePlayerScreen: 释放 M3U8 代理失败/超时: $e');
         }),
       );
+      // 🔴 2026-11-06（方案 A）：清理沙盒里的本地裁剪列表。
+      //   每次起播/重建都会生成一份新文件 ⇒ 不清理会无限堆积。
+      unawaited(
+        LocalTrimmedM3u8Builder.cleanupOldFiles().catchError((e) {
+          debugPrint('MobilePlayerScreen: 清理本地裁剪列表失败（忽略）: $e');
+        }),
+      );
     });
   }
 
@@ -2772,6 +3049,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     _autoSwitchTimer?.cancel();
     _locateGateTimer?.cancel();
     _surfaceResizeTimer?.cancel();
+    _systemVolumePanelAutoHideTimer?.cancel();
     for (final sub in _subscriptions) {
       sub.cancel();
     }
@@ -2836,6 +3114,13 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         AdFilterEngine.dispose().timeout(Duration(seconds: 5)).catchError(
             (e) {
           debugPrint('MobilePlayerScreen: 释放 M3U8 代理失败/超时: $e');
+        }),
+      );
+      // 🔴 2026-11-06（方案 A）：清理沙盒里的本地裁剪列表。
+      //   每次起播/重建都会生成一份新文件 ⇒ 不清理会无限堆积。
+      unawaited(
+        LocalTrimmedM3u8Builder.cleanupOldFiles().catchError((e) {
+          debugPrint('MobilePlayerScreen: 清理本地裁剪列表失败（忽略）: $e');
         }),
       );
     });
@@ -2977,6 +3262,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);
@@ -3027,7 +3315,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     //   用 IndexedStack + 不透明黑遮罩来隐藏定位前的画面，
     //   从而既不死锁、也不露出片头画面。
     //
-    //   走 texture 的后端（fvp/avplayer/video_player）不受影响 —— 它们的
+    //   走 texture 的后端（avplayer/video_player）不受影响 —— 它们的
     //   open() 不依赖 Flutter 侧挂载，引擎自行出帧并上报位置，闸门能正常开闸。
     if (_backend != null && _backend!.requiresEagerMount) {
       // 🔴 2026-09-30 路线 B：mpv 后端画面走 Flutter 纹理（Texture(textureId)）。
@@ -3226,6 +3514,74 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     );
   }
 
+  /// 🔴 2026-11-03：展开/收起系统音量面板（原生 AVVolumePanel）。
+  ///
+  /// 鸿蒙上这是用户能改**系统媒体音量**的唯一通路（详见
+  /// `lib/widgets/system_volume_panel.dart` 顶部说明）。
+  void _toggleSystemVolumePanel() {
+    // 用户手动展开 ⇒ 取消手势触发的自动隐藏定时器（面板保持展开）。
+    _systemVolumePanelAutoHideTimer?.cancel();
+    _systemVolumePanelAutoHideTimer = null;
+    setState(() => _systemVolumePanelVisible = !_systemVolumePanelVisible);
+  }
+
+  void _hideSystemVolumePanel() {
+    if (!_systemVolumePanelVisible) return;
+    setState(() => _systemVolumePanelVisible = false);
+  }
+
+  /// 系统音量面板浮层：底层遮罩负责点击收起，上层是原生音量条本体。
+  ///
+  /// ⚠️ 面板是 PlatformView，必须**独立于**视频层的 RepaintBoundary：
+  ///   PlatformView 走 flutter-ohos 的纹理合成路径，不能嵌进被 RepaintBoundary
+  ///   隔离的视频层（那层还有 IgnorePointer，会吞掉触摸）。
+  ///
+  /// 🔴🔴 2026-11-03：**常驻挂载**（不再按需创建）。
+  ///   【为什么】原生侧靠 `AppStorage` + `@StorageLink` 把 Dart 的手势音量
+  ///   写进 `AVVolumePanel.volumeLevel` ⇒ **组件必须一直在组件树里**，
+  ///   否则手势写完没有任何接收者，系统音量纹丝不动。
+  ///   ⇒ 不可见时用 `Opacity(opacity: 0)` + `IgnorePointer` 隐藏：
+  ///   组件仍然存活、仍接收 @StorageLink 变更，但既不可见也不吃触摸。
+  Widget _buildSystemVolumePanel() {
+    final visible = _systemVolumePanelVisible;
+    return Stack(
+      children: [
+        // 遮罩只在展开时存在（负责点击收起）。
+        if (visible)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _hideSystemVolumePanel,
+            ),
+          ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 110,
+          child: Center(
+            child: IgnorePointer(
+              ignoring: !visible,
+              child: Opacity(
+                opacity: visible ? 1.0 : 0.0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xE60A0A0F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const SystemVolumePanel(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildGestureOverlay() {
     return Positioned.fill(
       child: GestureDetector(
@@ -3416,7 +3772,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
                     ],
                   ),
                   SizedBox(height: AppSpacing.sm),
-                  _buildControlsRow(children: _buildFunctionButtons()),
+                  // 🔴 2026-11-04：竖屏宽度有限，功能按钮（音量/跳过/倍速/画面/
+                  //   后端/换源/选集/旋转）共 8 个，Row + spaceEvenly 必然溢出，
+                  //   最后一个「旋转」被挤到屏幕外点不到 ⇒ 改为**自动换行平铺**
+                  //   （两行内全部可见，无需横滑即可点到「旋转」）。
+                  _buildWrapFunctionRow(),
                 ],
               )
             else
@@ -3456,6 +3816,30 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     );
   }
 
+  /// 【2026-11-04 新增】功能按钮区：**自动换行平铺**。
+  ///
+  /// 【为什么】竖屏宽度放不下 8 个按钮，单行 Row 会溢出并把最后一项
+  ///   （「旋转」）挤出屏幕 ⇒ 难以点到。改成 Wrap 后按屏宽自动折行，
+  ///   所有按钮均完整可见、可点；横向滚动的备选方案已弃用。
+  Widget _buildWrapFunctionRow() {
+    final buttons = _buildFunctionButtons();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // 依据可用宽度决定每行能放几个（按按钮最小宽 56 + 间距 4 估算）。
+        final perRow = ((constraints.maxWidth + 4) / 60).floor().clamp(3, 8);
+        return Wrap(
+          alignment: WrapAlignment.spaceEvenly,
+          spacing: 4,
+          runSpacing: 2,
+          children: [
+            for (var i = 0; i < buttons.length; i++)
+              SizedBox(width: (constraints.maxWidth - 4 * (perRow - 1)) / perRow, child: buttons[i]),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildControlsRow({required List<Widget> children}) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -3465,6 +3849,13 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
 
   List<Widget> _buildFunctionButtons() {
     return [
+      // 🔴 2026-11-03：系统音量入口（原生 AVVolumePanel，见 system_volume_panel.dart）。
+      _buildControlButton(
+        onTap: _toggleSystemVolumePanel,
+        icon: Icons.volume_up,
+        label: '音量',
+        active: _systemVolumePanelVisible,
+      ),
       if (_currentVideoDetail.source.isNotEmpty &&
           _currentVideoDetail.id.isNotEmpty)
         _buildControlButton(
@@ -3506,7 +3897,96 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
         icon: Icons.screen_rotation,
         label: '旋转',
       ),
+      // 🔴 2026-11-04（1.4.2 F3）：推送到 TV（仅局域网）。
+      //   入口图标改用投屏语义（Icons.cast），不再用 Icons.share —— 分享图标
+      //   容易被误认为「分享当前内容」；文案明确写成「推送到 TV」。
+      _buildControlButton(
+        onTap: _showCastDeviceDialog,
+        icon: Icons.cast,
+        label: '推送到 TV',
+      ),
     ];
+  }
+
+  // ===== 🔴 2026-11-04（1.4.2 F3）分享到 TV =====
+
+  /// 打开「分享到电视」设备选择弹窗。
+  Future<void> _showCastDeviceDialog() async {
+    var sent = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return CastDeviceDialog(
+          onSend: (hostPort) async {
+            final record = await _buildCastPlayRecord();
+            if (record == null) return '当前没有可分享的播放记录';
+            final error = await CastService.sendCast(
+              hostPort: hostPort,
+              record: record,
+            );
+            sent = error == null;
+            return error;
+          },
+        );
+      },
+    );
+    // 分享成功 ⇒ 播放「上传传输」过场动画，随后自动退回视频详情页。
+    if (sent && mounted) {
+      await _playCastTransferAndBackToDetail();
+    }
+  }
+
+  /// 构造用于分享的播放记录（取当前播放进度）。
+  Future<PlayRecord?> _buildCastPlayRecord() async {
+    try {
+      final totalSec = _duration.inSeconds;
+      final rawPos = _position.inSeconds;
+      final playSec = rawPos < 0
+          ? 0
+          : (totalSec > 0 && rawPos > totalSec ? totalSec : rawPos);
+      return PlayRecord(
+        id: _currentVideoDetail.id,
+        source: _currentVideoDetail.source,
+        title: _currentVideoDetail.title,
+        sourceName: _currentVideoDetail.source,
+        cover: _currentVideoDetail.poster,
+        year: _currentVideoDetail.year,
+        index: _currentEpisodeIndex + 1,
+        totalEpisodes: _currentVideoDetail.episodes.length,
+        playTime: playSec,
+        totalTime: totalSec,
+        saveTime: DateTime.now().millisecondsSinceEpoch,
+        searchTitle: _currentVideoDetail.title,
+        doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
+      );
+    } catch (e) {
+      debugPrint('构造分享播放记录失败: $e');
+      return null;
+    }
+  }
+
+  /// 播放「上传传输」过场动画，结束后退回视频详情页。
+  Future<void> _playCastTransferAndBackToDetail() async {
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 120),
+      pageBuilder: (ctx, _, __) => CastTransferOverlay(
+        title: _currentVideoDetail.title,
+      ),
+      transitionBuilder: (ctx, anim, _, child) => FadeTransition(
+        opacity: anim,
+        child: child,
+      ),
+    );
+    if (!mounted) return;
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   Widget _buildControlButton({
@@ -3519,7 +3999,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(AppRadius.md),
+      // 🔴 2026-11-04：加大点击热区（原先只有图标+文字大小，容易点不中）。
       child: Container(
+        constraints: const BoxConstraints(minWidth: 52, minHeight: 44),
         padding: EdgeInsets.symmetric(
           horizontal: AppSpacing.sm,
           vertical: AppSpacing.xs,
@@ -3549,6 +4031,10 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
             SizedBox(height: 2),
             Text(
               label,
+              // 🔴 2026-11-04：单行 + 省略号 —— 竖屏按钮行里文案换行会把
+              //   整行控件顶得高低不齐（用户实报「显示不整齐」）。
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
                 fontSize: 11,
@@ -3689,6 +4175,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
               ),
             // 手势操作提示（亮度/音量/进度）
             _buildGestureIndicator(),
+            // 🔴 2026-11-03：系统音量面板浮层（原生 AVVolumePanel）。
+            // 放在最上层：面板要接收触摸，不能被手势层/控制栏遮挡。
+            _buildSystemVolumePanel(),
           ],
         ),
       ),
@@ -3740,6 +4229,7 @@ class _SourceSelectorDialogState extends State<_SourceSelectorDialog> {
 
   @override
   void dispose() {
+    VolumeOhos.setSystemVolumeListener(null);
     _scrollController.dispose();
     super.dispose();
   }
@@ -4034,6 +4524,7 @@ class _EpisodeSelectorDialogState extends State<_EpisodeSelectorDialog> {
 
   @override
   void dispose() {
+    VolumeOhos.setSystemVolumeListener(null);
     _scrollController.dispose();
     super.dispose();
   }

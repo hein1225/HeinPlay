@@ -67,25 +67,30 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
     _loadSearchHistory();
 
     try {
-      final response = await SearchService.search(
+      final response = await SearchService.searchForPage(
         keyword: trimmed,
         cancelClient: client,
         fuzzy: true,
+        // 🔴 2026-11-04（1.4.2 F2 修正）：结果**已经是聚合后的**，
+        //   且「先聚合再补海报」⇒ 第一个源的卡片很快就能出海报。
         onProgress: (results, progressText) {
-          if (mounted && _searchClient == client) {
-            setState(() {
-              _results = results;
-              _progressText = progressText;
-            });
-          }
+          if (!mounted || _searchClient != client) return;
+          setState(() {
+            _results = results;
+            _progressText = progressText;
+          });
         },
       );
       if (mounted && _searchClient == client) {
+        final data = response.success
+            ? (response.data ?? <SearchResult>[])
+            : <SearchResult>[];
+        if (!mounted || _searchClient != client) return;
         setState(() {
           _loading = false;
           _progressText = null;
           if (response.success) {
-            _results = response.data ?? [];
+            _results = data;
           } else {
             _error = response.message;
           }
@@ -120,9 +125,13 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
     await LocalStorageService.addSearchHistory(result.title);
     _loadSearchHistory();
     if (!mounted) return;
+    // 聚合结果：进入详情页时带上该片的全部来源，可在详情页内切换源。
+    final aggregated = result.aggregatedSources;
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => MobileDetailScreen.fromSearchResult(result),
+        builder: (_) => aggregated.length > 1
+            ? MobileDetailScreen.fromSearchResults(aggregated, searchOnLoad: true)
+            : MobileDetailScreen.fromSearchResult(result),
       ),
     );
   }
@@ -306,9 +315,11 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
         title: result.title,
         posterUrl: result.poster.isNotEmpty ? result.poster : null,
         year: result.year,
-        subtitle: result.sourceName.isNotEmpty
-            ? result.sourceName
-            : result.source,
+        subtitle: result.sourceCount > 1
+            ? '共 ${result.sourceCount} 个源'
+            : (result.sourceName.isNotEmpty
+                ? result.sourceName
+                : result.source),
         onTap: () => _openDetail(result),
       );
     }).toList();

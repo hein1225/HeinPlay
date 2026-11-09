@@ -4,7 +4,7 @@
 /// 而 ffmpeg 的 HLS demuxer（hls.c）并不解析 DISCONTINUITY / PROGRAM-DATE-TIME，
 /// 只会把"EXTINF 名义累加轴"与"首个分片真实 PTS(first_timestamp)"对齐一次，
 /// 导致续播 seek 后极大一段分片命中"在 seek 目标之前"的丢弃判据 → 起播前看门狗
-/// 触发 STALL-RECOVER → 重建 → 死循环（fvp 点播无法续播）。
+/// 触发 STALL-RECOVER → 重建 → 死循环（旧后端点播无法续播）。
 ///
 /// 本模块在本地代理侧把每个分片的 PTS/DTS/PCR 平移一个**逐段常量 delta**，
 /// 使"真实 PTS 轴"与"EXTINF 名义累加轴"对齐（real' = 名义轴）。平移后
@@ -299,5 +299,60 @@ PtsShiftCheck verifyPtsShift(
     expectedDeltaMs: deltaMs,
     actualDeltaMs: (actualTicks / 90).round(),
     reason: ok ? 'ok' : 'delta-mismatch(diff=${diff}tick)',
+  );
+}
+
+/// 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：**后台 isolate 专用**的
+/// 「平移 + 自校验」合并执行器（鸿蒙/主工程先落地，此处同源同步）。
+///
+/// 【为什么必须有这个函数 —— 鸿蒙真机实锤：hilog 2026-11-04 22:13~22:16】
+///   · **两个播放器都规律性卡顿**，换源后规律依旧
+///     ⇒ 根因在**共用代理层**，不在解码器/渲染器。
+///   · 代理每 ~1 秒处理一个分片（p50 ≈ 376KB），每 2 秒**固定**爆发一次
+///     `OH_NativeImage_AcquireNativeWindowBuffer() failed ... ret = 40601000`
+///     （真机累计 565 次），且爆发时刻与代理的 `proxySegment request`
+///     **同一毫秒** ⇒ 代理每处理一个分片，Flutter 就取不到纹理缓冲
+///     ⇒ 显示上一帧 ⇒ 观感 = **规律性卡一下**。
+///   · 漏网的元凶是 [verifyPtsShift]：它内部**又同步调了两次**
+///     [firstPesPtsMs]（各扫一遍整段 376KB）⇒ 每次取分片，
+///     主 isolate 就要同步扫描 ~750KB ⇒ 足以挤掉渲染帧提交。
+///     （平移本身与 PES 探测早已隔离，唯独这个自校验漏了。）
+///
+/// 【本函数的职责】
+///   在**后台 isolate 里一次做完**：平移 → 自校验 → 返回结果。
+///   避免「平移回主 isolate + 自校验再回主 isolate」的两次跨 isolate
+///   数据搬运（376KB × 2 的 memcpy），同时把 2 次全段扫描合并为 1 次。
+///
+/// 【返回类型必须是可跨 isolate 传递的】
+///   [PtsShiftCheck] 是普通类，**不能**跨 isolate 传递 ⇒ 这里返回
+///   `List<Object?>`（只含 int/bool/String/Uint8List，均可跨 isolate）。
+///   调用方用 [decodeShiftAndVerifyResult] 还原成 [PtsShiftCheck]。
+List<Object?> shiftAndVerifyInBackground(
+  Uint8List body,
+  int deltaMs, {
+  bool videoOnly = true,
+}) {
+  final shifted = normalizeTsPts(body, deltaMs);
+  final chk = verifyPtsShift(body, shifted, deltaMs, videoOnly: videoOnly);
+  return <Object?>[
+    chk.ok,
+    chk.beforeMs,
+    chk.afterMs,
+    chk.expectedDeltaMs,
+    chk.actualDeltaMs,
+    chk.reason,
+    shifted,
+  ];
+}
+
+/// 把 [shiftAndVerifyInBackground] 的返回值还原成 [PtsShiftCheck]。
+PtsShiftCheck decodeShiftAndVerifyResult(List<Object?> raw) {
+  return PtsShiftCheck(
+    ok: (raw[0] as bool?) ?? false,
+    beforeMs: raw[1] as int?,
+    afterMs: raw[2] as int?,
+    expectedDeltaMs: (raw[3] as int?) ?? 0,
+    actualDeltaMs: raw[4] as int?,
+    reason: (raw[5] as String?) ?? 'unknown',
   );
 }

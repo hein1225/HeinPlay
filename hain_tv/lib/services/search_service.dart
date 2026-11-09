@@ -12,6 +12,7 @@ import 'local_storage_service.dart';
 import 'lunatv_service.dart';
 import 'm3u8_utils.dart';
 import 'playback_activity.dart';
+import 'user_data_service.dart';
 
 class SearchService {
   static const double _similarityThreshold = 0.6;
@@ -554,6 +555,206 @@ class SearchService {
       enriched.toList(),
       statusCode: lunaResponse.statusCode,
     );
+  }
+
+  /// 搜索结果按「标题 + 年份」聚合。
+  ///
+  /// - 聚合键 = 归一化标题 + 年份；同名不同年份不合并。
+  /// - 年份缺失时以空年份单独成组（与有年份的同名条目不合并）。
+  /// - 每组输出一条代表结果，其 [SearchResult.aggregatedSources] 携带组内全部来源；
+  ///   组内只有 1 条时不写 aggregatedSources（等价于未聚合）。
+  ///
+  /// 代表条目优先选带海报的（聚合后的卡片展示更完整）。
+  static List<SearchResult> aggregateByTitleYear(List<SearchResult> results) {
+    final groups = <String, List<SearchResult>>{};
+    final order = <String>[];
+    for (final result in results) {
+      final key = _aggregateKey(result.title, result.year);
+      if (!groups.containsKey(key)) {
+        groups[key] = <SearchResult>[];
+        order.add(key);
+      }
+      groups[key]!.add(result);
+    }
+
+    final aggregated = <SearchResult>[];
+    for (final key in order) {
+      final group = groups[key]!;
+      if (group.length == 1) {
+        aggregated.add(group.first);
+        continue;
+      }
+      final representative = group.firstWhere(
+        (item) => item.poster.isNotEmpty,
+        orElse: () => group.first,
+      );
+      aggregated.add(
+        representative.copyWith(
+          aggregatedSources: List<SearchResult>.unmodifiable(group),
+        ),
+      );
+    }
+    return aggregated;
+  }
+
+  /// 聚合键：归一化标题 + 年份。
+  static String _aggregateKey(String title, String year) {
+    return '${_normalize(title)}|${year.trim()}';
+  }
+
+  /// 按当前设置决定是否聚合搜索结果。
+  ///
+  /// 聚合只在「搜索结果页」这一层生效；详情页的后台搜源
+  /// （[search] / [searchSources]）**不聚合**，否则同片多源会被压成一条，
+  /// 详情页就再也列不出其它可切换的源了。
+  static Future<List<SearchResult>> aggregateForSearchPage(
+    List<SearchResult> results,
+  ) async {
+    if (results.length < 2) return results;
+    final enabled = await UserDataService.getAggregateSearch();
+    if (!enabled) return results;
+    return aggregateByTitleYear(results);
+  }
+
+
+  /// 🔴🔴 2026-11-04（1.4.2 F2 修正）：搜索页专用入口 —— **先聚合、再补海报**。
+  ///
+  /// 【为什么不能沿用「先补海报、再聚合」】豆瓣海报是**逐条来源**补的：
+  ///   同一部片子有 5 个源就要发 5 次豆瓣请求（每次最长 2s 超时），
+  ///   开启聚合后这 5 条**最后只会显示成 1 张卡片** ⇒ 4/5 的请求纯属浪费，
+  ///   而用户看到的第一张海报还得等最慢的那批 ⇒ 实报「搜索很久才显示内容」。
+  ///   改法：**先按「标题 + 年份」分组，每组只补一次海报**，
+  ///   组内所有来源共享同一张海报（同片同年份，海报本就该一样）。
+  ///
+  /// 【聚合关闭时】完全走原路径（每条来源各补一次），行为与开关前一致。
+  static Future<ApiResponse<List<SearchResult>>> searchForPage({
+    required String keyword,
+    http.Client? cancelClient,
+    bool fuzzy = false,
+    void Function(List<SearchResult> results, String progressText)? onProgress,
+  }) async {
+    if (!await UserDataService.getAggregateSearch()) {
+      return search(
+        keyword: keyword,
+        cancelClient: cancelClient,
+        fuzzy: fuzzy,
+        onProgress: onProgress,
+      );
+    }
+
+    final lunaResponse = await LunaTVService.search(
+      keyword: keyword,
+      cancelClient: cancelClient,
+    );
+    if (!lunaResponse.success || lunaResponse.data == null) {
+      return ApiResponse.error(
+        lunaResponse.message ?? '搜索失败',
+        statusCode: lunaResponse.statusCode,
+      );
+    }
+
+    var results = _filterByRelevance(
+      lunaResponse.data!,
+      keyword,
+      exactMatch: false,
+      fuzzy: fuzzy,
+    );
+    if (results.isEmpty) {
+      // 模糊搜索模式下若全部被过滤，直接用 LunaTV 原始结果兜底（同 search()）。
+      if (fuzzy && lunaResponse.data!.isNotEmpty) {
+        results = lunaResponse.data!;
+      } else {
+        return ApiResponse.success([], statusCode: lunaResponse.statusCode);
+      }
+    }
+
+    // ① 先分组（聚合键与 [aggregateByTitleYear] 完全一致）。
+    final groups = _groupByTitleYear(results);
+    // ② 每组**只补一次**海报。
+    final reps = groups.map((g) => g.first).toList();
+    _notifyProgress(
+      onProgress,
+      _assembleAggregated(groups, reps, const <SearchResult>[]),
+      '已找到 ${results.length} 个结果，正在补充海报信息...',
+    );
+    final enriched = await _enrichAllWithDouban(
+      reps,
+      onProgress: (completed, total, enrichedSoFar) {
+        _notifyProgress(
+          onProgress,
+          _assembleAggregated(groups, reps, enrichedSoFar),
+          '正在补充海报信息 ($completed/$total)',
+        );
+      },
+    );
+    return ApiResponse.success(
+      _assembleAggregated(groups, reps, enriched),
+      statusCode: lunaResponse.statusCode,
+    );
+  }
+
+  /// 按「标题 + 年份」分组（聚合键与 [aggregateByTitleYear] 一致），保持原始顺序。
+  static List<List<SearchResult>> _groupByTitleYear(
+    List<SearchResult> results,
+  ) {
+    final groups = <String, List<SearchResult>>{};
+    final order = <String>[];
+    for (final result in results) {
+      final key = _aggregateKey(result.title, result.year);
+      if (!groups.containsKey(key)) {
+        groups[key] = <SearchResult>[];
+        order.add(key);
+      }
+      groups[key]!.add(result);
+    }
+    return [for (final key in order) groups[key]!];
+  }
+
+  /// 把「分组 + 已补海报的代表条目」组装成搜索页要的列表。
+  ///
+  /// [enrichedPrefix] 是 [_enrichAllWithDouban] 已完成的前若干条代表条目
+  /// （顺序与分组一一对应）；未补到的组用原代表条目占位。
+  static List<SearchResult> _assembleAggregated(
+    List<List<SearchResult>> groups,
+    List<SearchResult> reps,
+    List<SearchResult> enrichedPrefix,
+  ) {
+    final out = <SearchResult>[];
+    for (var i = 0; i < groups.length; i++) {
+      final group = groups[i];
+      final enrichedRep =
+          i < enrichedPrefix.length ? enrichedPrefix[i] : reps[i];
+      // 海报/豆瓣 ID：优先用已补好的代表条目；代表条目没有就退而求其次，
+      // 从组内任一来源取（与 aggregateByTitleYear「代表条目优先选带海报的」一致）。
+      var poster = enrichedRep.poster;
+      var doubanId = enrichedRep.doubanId;
+      for (final m in group) {
+        if (poster.isEmpty && m.poster.isNotEmpty) poster = m.poster;
+        if (doubanId == null && m.doubanId != null) doubanId = m.doubanId;
+      }
+      // 组内每条来源共享同一张海报（详情页切源时显示一致）。
+      final members = group
+          .map((m) => m.copyWith(
+                poster: poster.isNotEmpty ? poster : null,
+                doubanId: doubanId,
+              ))
+          .toList();
+      var representative = enrichedRep.copyWith(
+        poster: poster.isNotEmpty ? poster : null,
+        doubanId: doubanId,
+        year: enrichedRep.year.isEmpty && group.first.year.isNotEmpty
+            ? group.first.year
+            : null,
+      );
+      // 只有多来源的组才写 aggregatedSources（单来源组等价于「未聚合」）。
+      if (group.length > 1) {
+        representative = representative.copyWith(
+          aggregatedSources: List<SearchResult>.unmodifiable(members),
+        );
+      }
+      out.add(representative);
+    }
+    return out;
   }
 
   static List<SourceOption> groupBySource(List<SearchResult> results) {

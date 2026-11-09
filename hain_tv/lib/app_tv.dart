@@ -69,6 +69,10 @@ class _HainTvAppState extends State<HainTvApp> with WindowListener {
     RemoteInputService().setAccountActionHandler(
       (d) => handleRemoteAccountAction(d, _navigatorKey),
     );
+    // 🔴 2026-11-04（1.4.2 F3）：手机 → TV 播放记录分享处理器常驻注册。
+    RemoteInputService().setCastHandler(
+      (d) => handleRemoteCast(d, _navigatorKey),
+    );
   }
 
   // 手机搜索跳转逻辑已迁移到 TvShell：搜索是 TvShell 的常驻 Tab（顶栏"搜索"，index 1），

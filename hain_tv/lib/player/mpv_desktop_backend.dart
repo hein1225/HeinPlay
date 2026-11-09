@@ -90,7 +90,7 @@ class MpvDesktopBackend implements VideoPlayerBackend {
   //
   //   壳里的 mpv 是**进程级全局单例**（g_mpv），而 Dart 侧每个
   //   MpvDesktopBackend 实例都会调 `init` / `dispose` 这一对通道方法。
-  //   LivePlayer.dispose() 为了规避 FVP 纹理竞态，**延迟 500ms** 才真正
+  //   LivePlayer.dispose() 为了规避纹理竞态，**延迟 500ms** 才真正
   //   dispose 后端（见 live_player.dart 的延迟销毁）。于是进回放时：
   //
   //     ① 旧 LivePlayer dispose → 排入 500ms 延迟销毁

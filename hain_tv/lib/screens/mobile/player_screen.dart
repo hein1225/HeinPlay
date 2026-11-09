@@ -15,12 +15,15 @@ import 'package:hain_tv/player/player_backend_factory.dart';
 import 'package:hain_tv/player/video_player_backend.dart';
 import 'package:hain_tv/player/switch_gate.dart';
 import 'package:hain_tv/services/ad_filter_engine.dart';
+import 'package:hain_tv/services/cast_service.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
 import 'package:hain_tv/services/lunatv_service.dart';
 import 'package:hain_tv/services/play_record_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/common/tech_loading_indicator.dart';
+import 'package:hain_tv/widgets/mobile/cast_device_dialog.dart';
+import 'package:hain_tv/widgets/mobile/cast_transfer_overlay.dart';
 import 'package:hain_tv/widgets/tv/skip_config_dialog.dart';
 
 class MobilePlayerScreen extends StatefulWidget {
@@ -55,9 +58,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
   // 导致播放源被重置到列表首位。
   String? _initialSourceKey;
   VideoPlayerBackend? _backend;
-  bool _switchingBackend = false; // fvp 续播卡死→原地重建 fvp 后端过程中防重入
-  int _fvpStallRetries = 0; // fvp 续播卡死重建次数（防止无限重建循环）
-  static const int _kMaxFvpStallRetries = 2; // 最多重建 2 次，仍失败则放弃自动恢复
+  bool _switchingBackend = false; // 续播卡死→原地重建后端过程中防重入
+  int _stallRetries = 0; // 续播卡死重建次数（防止无限重建循环）
+  static const int _kMaxStallRetries = 2; // 最多重建 2 次，仍失败则放弃自动恢复
   final PlayerSwitchGate _switchGate = PlayerSwitchGate();
   late int _currentEpisodeIndex;
   bool _controlsVisible = true;
@@ -383,39 +386,39 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     }
   }
 
-  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op（reader 真死）时由后端上抛。
-  /// 在 microtask 中执行，避免在 fvp 自身 position 监听器回调内 dispose 旧后端。
-  /// 原地重建 fvp 后端（仍从续播点）而非切 ExoPlayer：重建等于再给 libmdk 一次
+  /// 续播卡死且 App 层 seek 重试/回退片头均 no-op（reader 真死）时由后端上抛。
+  /// 在 microtask 中执行，避免在自身 position 监听器回调内 dispose 旧后端。
+  /// 原地重建后端（仍从续播点）而非切 ExoPlayer：重建等于再给内核一次
   /// 「prepare(position:) 从续播点打开」的机会，绕开读取器死寂竞态。有次数上限防循环。
-  void _onFvpStallUnrecoverable() {
+  void _onStallUnrecoverable() {
     if (_switchingBackend) return;
     if (_currentPlayerBackend == PlayerBackendType.exo) return;
-    if (_fvpStallRetries >= _kMaxFvpStallRetries) {
-      // 已重建多次仍卡死，放弃自动恢复（维持 fvp，避免无限循环）。
+    if (_stallRetries >= _kMaxStallRetries) {
+      // 已重建多次仍卡死，放弃自动恢复（维持当前后端，避免无限循环）。
       debugPrint(
-        '[FVP-REOPEN] fvp 续播卡死已重建 $_kMaxFvpStallRetries 次仍失败，放弃自动恢复',
+        '[STALL-REOPEN] 续播卡死已重建 $_kMaxStallRetries 次仍失败，放弃自动恢复',
       );
       return;
     }
-    _fvpStallRetries++;
+    _stallRetries++;
     _switchingBackend = true;
-    Future.microtask(() => _reopenFvpOnStall());
+    Future.microtask(() => _reopenOnStall());
   }
 
-  /// fvp 救不活时：释放当前 fvp 后端，原地重建 fvp 后端，并从冻结的续播点继续播放
-  /// （不再从片头重启，避免「读取播放记录后自动重新开始」）。保持 fvp 后端，不切 ExoPlayer。
+  /// 救不活时：释放当前后端，原地重建后端，并从冻结的续播点继续播放
+  /// （不再从片头重启，避免「读取播放记录后自动重新开始」）。保持当前后端，不切 ExoPlayer。
   /// 重建经由 prepare(position:) 原生定位续播点，绕开读取器死寂竞态。
-  Future<void> _reopenFvpOnStall() async {
+  Future<void> _reopenOnStall() async {
     if (!mounted) {
       _switchingBackend = false;
       return;
     }
     final resumeMs = _position.inMilliseconds; // 冻结位置即续播点
     debugPrint(
-      '[FVP-REOPEN] fvp 续播卡死，原地重建 fvp 后端（续播点=$resumeMs ms，第 $_fvpStallRetries/$_kMaxFvpStallRetries 次）',
+      '[STALL-REOPEN] 续播卡死，原地重建后端（续播点=$resumeMs ms，第 $_stallRetries/$_kMaxStallRetries 次）',
     );
 
-    // 注销旧 fvp 后端监听器并释放
+    // 注销旧后端监听器并释放
     for (final s in _subscriptions) {
       s.cancel();
     }
@@ -423,7 +426,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     await _backend?.dispose();
     _backend = null;
 
-    // 保持 fvp 后端（不切 ExoPlayer），从续播点恢复，不丢进度。
+    // 保持当前后端（不切 ExoPlayer），从续播点恢复，不丢进度。
     _pendingInitialPositionMs = resumeMs;
 
     final backend = PlayerBackendFactory.create(_currentPlayerBackend);
@@ -433,7 +436,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     _eagerVideoLayer = null;
     _mpvTextureId = null;
     _backend?.fit = _videoFit;
-    backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+    backend.onUnrecoverableStall = _onStallUnrecoverable;
     _attachMpvTextureListener(backend);
     _subscriptions
       ..add(
@@ -570,7 +573,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     _eagerVideoLayer = null;
     _mpvTextureId = null;
     _backend?.fit = _videoFit;
-    backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+    backend.onUnrecoverableStall = _onStallUnrecoverable;
     _attachMpvTextureListener(backend);
     _subscriptions
       ..add(
@@ -898,9 +901,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     bool isStallRecovery = false,
     bool isFirstOpen = false,
   }) async {
-    // 非卡死重建的正常开播：清零 fvp 续播卡死重建计数，避免上次残留计数误杀本次。
+    // 非卡死重建的正常开播：清零续播卡死重建计数，避免上次残留计数误杀本次。
     if (!isStallRecovery) {
-      _fvpStallRetries = 0;
+      _stallRetries = 0;
     }
     final episodes = _currentVideoDetail.episodes;
     if (index < 0 || index >= episodes.length) return;
@@ -909,7 +912,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     _autoSwitchTimer = null;
 
     // 🔴 切集：先停止播放、保存播放记录、释放旧后端，再加载新集。
-    //    fvp 续播卡死的原地重建（isStallRecovery）与首次开播都不走这里 ——
+    //    续播卡死的原地重建（isStallRecovery）与首次开播都不走这里 ——
     //    前者复用同一后端、仅重建实例，后者 _backend 尚为 null。
     if (!isStallRecovery && !isFirstOpen) {
       await _stopSaveAndReleaseBackend();
@@ -1058,7 +1061,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
+      // ⚠️ 历史 fvp 后端必须跳过这段（该后端已移除）：其起点定位已由 VideoPlayerBackendImpl 在
       // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
       // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
@@ -1066,7 +1069,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       // 🔴 2026-10-16：原「fvp 后端跳过本段」的特判已删除（fvp 已摘除）。
-      //   历史背景：fvp 的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
+      //   历史背景：老后端的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
       //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把 libmdk 打进冻结
       //   （2026-09-20 17:20 日志实证）。该缺陷属 libmdk 专有，mpv/exo/vlc 无此问题，
       //   故不再需要后端特判。
@@ -1194,7 +1197,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
       _eagerVideoLayer = null;
     _mpvTextureId = null;
       _backend?.fit = _videoFit;
-      backend.onUnrecoverableStall = _onFvpStallUnrecoverable;
+      backend.onUnrecoverableStall = _onStallUnrecoverable;
     _attachMpvTextureListener(backend);
       _subscriptions
         ..add(
@@ -1507,10 +1510,6 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
                   case PlayerBackendType.exo:
                     label = 'ExoPlayer';
                     break;
-                  // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
-                  case PlayerBackendType.fvp:
-                    label = 'FVP（已移除）';
-                    break;
                   case PlayerBackendType.vlc:
                     label = 'VLC';
                     break;
@@ -1600,7 +1599,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     _backend = null;
     // 先摘引用并等一帧，让视频层（PlatformView）先卸载，再释放原生播放器。
     // 否则 Android 侧重建 platformView 时 surface 回调可能打到已释放的
-    // player handle 上（fvp 时代实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
+    // player handle 上（历史实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
     if (mounted) {
       setState(() => _initialized = false);
       // 🔴 2026-10-23：endOfFrame 在无帧调度时可能长时间不返回，必须带超时。
@@ -1987,9 +1986,6 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
-      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
-      case PlayerBackendType.fvp:
-        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -2323,6 +2319,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);
@@ -2642,7 +2641,10 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
                     ],
                   ),
                   SizedBox(height: AppSpacing.sm),
-                  _buildControlsRow(children: _buildFunctionButtons()),
+                  // 🔴 2026-11-04：与鸿蒙版同步 —— 竖屏宽度放不下全部功能按钮，
+                  //   单行 Row + spaceEvenly 会把最后的「旋转」挤出屏幕点不到，
+                  //   改为 LayoutBuilder + Wrap 自动折行平铺，全部可见可点。
+                  _buildWrapFunctionRow(),
                 ],
               )
             else
@@ -2679,6 +2681,28 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  /// 【2026-11-04 新增，与鸿蒙版一致】功能按钮区：自动折行平铺。
+  Widget _buildWrapFunctionRow() {
+    final buttons = _buildFunctionButtons();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final perRow = ((constraints.maxWidth + 4) / 60).floor().clamp(3, 8);
+        return Wrap(
+          alignment: WrapAlignment.spaceEvenly,
+          spacing: 4,
+          runSpacing: 2,
+          children: [
+            for (var i = 0; i < buttons.length; i++)
+              SizedBox(
+                width: (constraints.maxWidth - 4 * (perRow - 1)) / perRow,
+                child: buttons[i],
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -2732,7 +2756,97 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
         icon: Icons.screen_rotation,
         label: '旋转',
       ),
+      // 🔴 2026-11-04（1.4.2 F3）：推送到 TV（仅局域网）。
+      //   入口图标改用投屏语义（Icons.cast），不再用 Icons.share —— 分享图标
+      //   容易被误认为「分享当前内容」；文案明确写成「推送到 TV」。
+      _buildControlButton(
+        onTap: _showCastDeviceDialog,
+        icon: Icons.cast,
+        label: '推送到 TV',
+      ),
     ];
+  }
+
+  // ===== 🔴 2026-11-04（1.4.2 F3）分享到 TV =====
+
+  /// 打开「分享到电视」设备选择弹窗。
+  Future<void> _showCastDeviceDialog() async {
+    var sent = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return CastDeviceDialog(
+          onSend: (hostPort) async {
+            final record = await _buildCastPlayRecord();
+            if (record == null) return '当前没有可分享的播放记录';
+            final error = await CastService.sendCast(
+              hostPort: hostPort,
+              record: record,
+            );
+            sent = error == null;
+            return error;
+          },
+        );
+      },
+    );
+    // 分享成功 ⇒ 播放「上传传输」过场动画，随后自动退回视频详情页。
+    if (sent && mounted) {
+      await _playCastTransferAndBackToDetail();
+    }
+  }
+
+  /// 构造用于分享的播放记录（取当前播放进度）。
+  Future<PlayRecord?> _buildCastPlayRecord() async {
+    try {
+      final totalSec = _duration.inSeconds;
+      final rawPos = _position.inSeconds;
+      final playSec = rawPos < 0
+          ? 0
+          : (totalSec > 0 && rawPos > totalSec ? totalSec : rawPos);
+      return PlayRecord(
+        id: _currentVideoDetail.id,
+        source: _currentVideoDetail.source,
+        title: _currentVideoDetail.title,
+        sourceName: _currentVideoDetail.source,
+        cover: _currentVideoDetail.poster,
+        year: _currentVideoDetail.year,
+        index: _currentEpisodeIndex + 1,
+        totalEpisodes: _currentVideoDetail.episodes.length,
+        playTime: playSec,
+        totalTime: totalSec,
+        saveTime: DateTime.now().millisecondsSinceEpoch,
+        searchTitle: _currentVideoDetail.title,
+        doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
+      );
+    } catch (e) {
+      debugPrint('构造分享播放记录失败: $e');
+      return null;
+    }
+  }
+
+  /// 播放「上传传输」过场动画，结束后退回视频详情页。
+  Future<void> _playCastTransferAndBackToDetail() async {
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 120),
+      pageBuilder: (ctx, _, __) => CastTransferOverlay(
+        title: _currentVideoDetail.title,
+      ),
+      transitionBuilder: (ctx, anim, _, child) => FadeTransition(
+        opacity: anim,
+        child: child,
+      ),
+    );
+    if (!mounted) return;
+    // 退回详情页（不是首页）。
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   Widget _buildControlButton({
@@ -2745,7 +2859,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(AppRadius.md),
+      // 🔴 2026-11-04：加大点击热区（与鸿蒙版一致），避免小图标点不中。
       child: Container(
+        constraints: const BoxConstraints(minWidth: 52, minHeight: 44),
         padding: EdgeInsets.symmetric(
           horizontal: AppSpacing.sm,
           vertical: AppSpacing.xs,
@@ -2775,6 +2891,10 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen> {
             SizedBox(height: 2),
             Text(
               label,
+              // 🔴 2026-11-04：单行 + 省略号 —— 竖屏按钮行里文案换行会把
+              //   整行控件顶得高低不齐（用户实报「显示不整齐」）。
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
                 fontSize: 11,

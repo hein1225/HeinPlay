@@ -14,7 +14,7 @@ abstract class VideoPlayerBackend {
   ///
   /// mpv 后端为 true：原生 mpv 实例随 PlatformView 创建，而「等待 view 创建」
   /// 会与续播定位闸门互相死锁，因此播放页需提前挂载。
-  /// 旧 fvp 后端为 false（其 open() 不依赖 Flutter 侧挂载）。
+  /// 旧后端为 false（其 open() 不依赖 Flutter 侧挂载）。
   bool get requiresEagerMount;
 
   /// 纹理路线下已注册的 Flutter 外部纹理 id；未就绪或平台视图路线时为 null。
@@ -40,7 +40,7 @@ abstract class VideoPlayerBackend {
     VideoFormat? formatHint,
 
     /// 强制使用 textureView 渲染（即使平台默认是 platformView）。
-    /// 仅供历史 fvp 后端使用；tvLegacy 已移除 fvp，mpv 恒为纹理路线。
+    /// tvLegacy 只有 mpv，恒为纹理路线。
     bool preferTextureView = false,
   });
 
@@ -59,11 +59,11 @@ abstract class VideoPlayerBackend {
   /// 用于在 position 流未精确到达片尾时仍能可靠切下一集。
   Stream<void> get completedStream;
 
-  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
-  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅 fvp 后端会赋值并触发，
+  /// 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
+  /// 上抛到播放页以自动切换后端。仅旧后端会赋值并触发，
   /// 其余后端以空实现满足接口契约。
   ///
-  /// tvLegacy 已移除 fvp，该回调恒为 null；保留以兼容共享代码路径。
+  /// tvLegacy 已无该后端，该回调恒为 null；保留以兼容共享代码路径。
   void set onUnrecoverableStall(VoidCallback? cb);
 
   Future<void> dispose();

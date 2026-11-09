@@ -28,6 +28,10 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
   String _m3u8ProxyUrl = '';
   bool _adFilterEnabled = false;
   bool _hardwareDecoding = true;
+  bool _aggregateSearchEnabled = true;
+  // 🔴 2026-11-06：详情页首段预取**默认关闭**（与 UserDataService 的默认值一致，
+  //   否则 UI 在异步读取 prefs 完成前会先显示「开」，造成一瞬间的自相矛盾）。
+  bool _precacheOnDetailEnabled = false;
   BufferProfile _bufferProfile = BufferProfile.standard;
 
   @override
@@ -47,6 +51,8 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     final m3u8ProxyUrl = await UserDataService.getM3u8ProxyUrl();
     final adFilterEnabled = await AdFilterService.isEnabled();
     final hardwareDecoding = await UserDataService.getHardwareDecoding();
+    final aggregateSearchEnabled = await UserDataService.getAggregateSearch();
+    final precacheOnDetailEnabled = await UserDataService.getPrecacheOnDetail();
     final bufferProfile = await UserDataService.getBufferProfile();
     if (!mounted) return;
     setState(() {
@@ -59,6 +65,8 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
       _m3u8ProxyUrl = m3u8ProxyUrl;
       _adFilterEnabled = adFilterEnabled;
       _hardwareDecoding = hardwareDecoding;
+      _aggregateSearchEnabled = aggregateSearchEnabled;
+      _precacheOnDetailEnabled = precacheOnDetailEnabled;
       _bufferProfile = bufferProfile;
     });
   }
@@ -98,6 +106,16 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     setState(() => _adFilterEnabled = value);
   }
 
+  Future<void> _setAggregateSearch(bool value) async {
+    await UserDataService.saveAggregateSearch(value);
+    setState(() => _aggregateSearchEnabled = value);
+  }
+
+  Future<void> _setPrecacheOnDetail(bool value) async {
+    await UserDataService.savePrecacheOnDetail(value);
+    setState(() => _precacheOnDetailEnabled = value);
+  }
+
   Future<void> _setHardwareDecoding(bool value) async {
     await UserDataService.saveHardwareDecoding(value);
     setState(() => _hardwareDecoding = value);
@@ -120,8 +138,6 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
-      case PlayerBackendType.fvp:
-        return isDefault ? 'FVP（默认）' : 'FVP';
       case PlayerBackendType.vlc:
         return isDefault ? 'VLC（默认）' : 'VLC';
       case PlayerBackendType.mpv:
@@ -134,8 +150,6 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'Android 原生播放器，硬解能力强';
-      case PlayerBackendType.fvp:
-        return '基于 libmdk，兼容性较好';
       case PlayerBackendType.vlc:
         return '基于 libvlc，格式兼容性最强';
       case PlayerBackendType.mpv:
@@ -186,6 +200,22 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
             value: _adFilterEnabled,
             onChanged: _setAdFilterEnabled,
           ),
+          buildSwitchTile(
+            context: context,
+            title: '搜索结果聚合',
+            subtitle: '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
+            value: _aggregateSearchEnabled,
+            onChanged: _setAggregateSearch,
+          ),
+          buildSwitchTile(
+            context: context,
+            title: '详情页首段预取',
+            subtitle: '从播放记录进入详情页时提前预取首段，点播放起播更快'
+                '（去广告关闭时也经本地代理预热，只预热不删广告）',
+            value: _precacheOnDetailEnabled,
+            onChanged: _setPrecacheOnDetail,
+          ),
+
           buildSwitchTile(
             context: context,
             title: '硬件解码',

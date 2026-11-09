@@ -792,14 +792,12 @@ class RemoteInputService {
   ) {
     const titles = {
       PlayerBackendType.exo: 'ExoPlayer',
-      PlayerBackendType.fvp: 'FVP',
       PlayerBackendType.vlc: 'VLC',
       PlayerBackendType.avplayer: 'AVPlayer',
       PlayerBackendType.mpv: 'mpv',
     };
     const subtitles = {
       PlayerBackendType.exo: 'Android 原生播放器，硬解能力强',
-      PlayerBackendType.fvp: '基于 libmdk，兼容性较好',
       PlayerBackendType.vlc: '基于 libvlc，格式兼容性最强',
       PlayerBackendType.avplayer: '鸿蒙原生播放器，硬解省电、起播快',
       PlayerBackendType.mpv: '基于 libmpv，鸿蒙 XComponent 渲染、续播稳定',
@@ -831,7 +829,7 @@ class RemoteInputService {
       );
     } catch (e) {
       vodBackends = const [
-        <String, String>{'value': 'fvp', 'title': 'FVP（默认）'},
+        <String, String>{'value': 'avplayer', 'title': 'AVPlayer（默认）'},
       ];
       liveBackends = vodBackends;
     }
@@ -1073,6 +1071,20 @@ class RemoteInputService {
           "配置后 M3U8/HLS 播放地址将通过代理请求，用于解决跨域或 Referer 限制",
           (vod['m3u8ProxyUrl']?.toString() ?? ""),
           "例如 http://127.0.0.1:8080/proxy?url=",
+        ) +
+        sw(
+          "vod",
+          "aggregateSearch",
+          "搜索结果聚合",
+          "同一部影片的多来源合并为一条结果，进入详情页后可切换播放源",
+          vod['aggregateSearch'] == true,
+        ) +
+        sw(
+          "vod",
+          "precacheOnDetail",
+          "详情页首段预取",
+          "从播放记录进入详情页时提前预取首段，点播放起播更快",
+          vod['precacheOnDetail'] == true,
         ) +
         sw(
           "vod",
@@ -1448,6 +1460,8 @@ class RemoteInputService {
       'autoSpeedTest': await UserDataService.getAutoSpeedTest(),
       'm3u8ProxyUrl': await UserDataService.getM3u8ProxyUrl(),
       'adFilter': await AdFilterService.isEnabled(),
+      'aggregateSearch': await UserDataService.getAggregateSearch(),
+      'precacheOnDetail': await UserDataService.getPrecacheOnDetail(),
       'playerBackend': (await UserDataService.getPlayerBackend()).name,
       'doubanSource': (await UserDataService.getDoubanDataSource()).name,
       'defaultQuality': await UserDataService.getDefaultQuality(),
@@ -1536,6 +1550,10 @@ class RemoteInputService {
               await AdFilterService.setEnabled(_asBool(value));
             case 'hlsPrefetch':
               await UserDataService.saveHlsPrefetchEnabled(_asBool(value));
+            case 'aggregateSearch':
+              await UserDataService.saveAggregateSearch(_asBool(value));
+            case 'precacheOnDetail':
+              await UserDataService.savePrecacheOnDetail(_asBool(value));
             case 'bufferProfile':
               await UserDataService.saveBufferProfile(
                 BufferProfile.values.byName(_asString(value)),

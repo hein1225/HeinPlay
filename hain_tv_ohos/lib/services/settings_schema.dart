@@ -27,7 +27,7 @@ class SettingsSchema {
 
     // 点播
     // ⚠️ 可用性校验：选项列表虽已取自 availableBackends（鸿蒙为 mpv / avplayer），
-    // 但当前值若直接透传历史设置里的 `exo`/`fvp`，会出现「选中项不在选项列表内」——
+    // 但当前值若直接透传历史设置里的 `exo`，会出现「选中项不在选项列表内」——
     // 手机设置页该单选组无任何选中项且点选后不生效。
     final vodBackendRaw = await UserDataService.getPlayerBackend();
     final vodBackend =
@@ -43,6 +43,8 @@ class SettingsSchema {
     final m3u8Proxy = await UserDataService.getM3u8ProxyUrl();
     final adFilter = await AdFilterService.isEnabled();
     final hlsPrefetch = await UserDataService.getHlsPrefetchEnabled();
+    final aggregateSearch = await UserDataService.getAggregateSearch();
+    final precacheOnDetail = await UserDataService.getPrecacheOnDetail();
     final bufferProfile = await UserDataService.getBufferProfile();
 
     // 直播
@@ -198,6 +200,21 @@ class SettingsSchema {
             '开启后鸿蒙端强制走本地代理并并发预取后续分片，弱网/换段缓冲更快；会额外消耗带宽（建议 Wi-Fi 下开启）',
             hlsPrefetch,
           ),
+          _switch(
+            'vod',
+            'aggregateSearch',
+            '搜索结果聚合',
+            '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
+            aggregateSearch,
+          ),
+          _switch(
+            'vod',
+            'precacheOnDetail',
+            '详情页首段预取',
+            '从播放记录进入详情页时提前预取首段，点播放起播更快',
+            precacheOnDetail,
+          ),
+
           // 🔴 2026-10-07：删除「硬件解码」远程设置项 —— mpv 始终优先硬解，
           //   黑屏由播放页看门狗自动回退软解（无人工开关）。
           _radio(
@@ -395,9 +412,6 @@ class SettingsSchema {
           // 不会出现在 availableBackends 里。
           title = isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
           subtitle = 'Android 原生播放器，硬解能力强';
-        case PlayerBackendType.fvp:
-          title = isDefault ? 'FVP（默认）' : 'FVP';
-          subtitle = '基于 libmdk，兼容性较好';
         case PlayerBackendType.vlc:
           title = isDefault ? 'VLC（默认）' : 'VLC';
           subtitle = '基于 libvlc，格式兼容性最强';

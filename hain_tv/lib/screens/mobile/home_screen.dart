@@ -227,6 +227,59 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }).toList();
   }
 
+  /// 🔴 2026-11-07：单栏重试。
+  /// 首页某栏（热门电影/电视剧/综艺/动漫）加载不出来时会显示「加载失败，点击重试」，
+  /// 点击后只重新请求该栏，不影响其它已加载成功的栏。
+  Future<void> _reloadHotSection(String kind) async {
+    const pageLimit = 18;
+    try {
+      final List<DoubanMovie> data;
+      switch (kind) {
+        case 'movie':
+          final r = await DoubanService.getHotMovies(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'tv':
+          final r = await DoubanService.getHotTvShows(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'show':
+          final r = await DoubanService.getHotShows(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        case 'anime':
+          final r = await DoubanService.getHotAnimes(pageLimit: pageLimit);
+          if (!r.success) return;
+          data = r.data ?? [];
+          break;
+        default:
+          return;
+      }
+      if (data.isEmpty || !mounted) return;
+      setState(() {
+        switch (kind) {
+          case 'movie':
+            _hotMovies = data;
+            break;
+          case 'tv':
+            _hotTvShows = data;
+            break;
+          case 'show':
+            _hotShows = data;
+            break;
+          case 'anime':
+            _hotAnimes = data;
+            break;
+        }
+      });
+    } catch (e) {
+      debugPrint('首页单栏重试失败(\$kind): \$e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -307,6 +360,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           child: MobileHorizontalList(
             title: '热门电影',
             items: _toPosterItems(_hotMovies, context),
+              onRetry: () => _reloadHotSection('movie'),
             onViewMore: () => _viewMoreCategory('movie', '电影'),
           ),
         ),
@@ -315,6 +369,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           child: MobileHorizontalList(
             title: '热门电视剧',
             items: _toPosterItems(_hotTvShows, context),
+              onRetry: () => _reloadHotSection('tv'),
             onViewMore: () => _viewMoreCategory('tv', '电视剧'),
           ),
         ),
@@ -323,6 +378,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           child: MobileHorizontalList(
             title: '热门综艺',
             items: _toPosterItems(_hotShows, context),
+              onRetry: () => _reloadHotSection('show'),
             onViewMore: () => _viewMoreCategory('show', '综艺'),
           ),
         ),
@@ -331,6 +387,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           child: MobileHorizontalList(
             title: '热门动漫',
             items: _toPosterItems(_hotAnimes, context),
+              onRetry: () => _reloadHotSection('anime'),
             onViewMore: () => _viewMoreCategory('anime', '动漫'),
           ),
         ),

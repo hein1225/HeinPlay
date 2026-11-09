@@ -32,8 +32,8 @@ class AppLogger {
 
   /// 「获取日志」开关的变更监听器。
   ///
-  /// 供其它日志源跟随开关同步启停——例如 `MdkLogBridge` 把 fvp 插件内部
-  /// libmdk 的日志（`package:logging` 的 `Logger('mdk')`）接入 [log]，
+  /// 供其它日志源跟随开关同步启停——例如把旧内核插件的日志
+  /// （`package:logging` 的 `Logger('mdk')`）接入 [log]，
   /// 必须在开关打开/关闭时同步放开/收紧其日志级别。
   static final List<void Function(bool)> _enableListeners = [];
 

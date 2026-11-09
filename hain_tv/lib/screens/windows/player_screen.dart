@@ -832,7 +832,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     _episodeSwitchAt = DateTime.now();
 
     // 跳过配置改为后台加载，不再阻塞 open() 起播：片头片尾跳过本就是非关键功能，
-    // 其网络往返若放在起播关键路径上会显著拖慢首帧（fvp/vlc 均受影响）。
+    // 其网络往返若放在起播关键路径上会显著拖慢首帧（vlc 等均受影响）。
     // 配置加载完成后 _loadSkipConfig 内部会 _checkSkipSegments 补偿定位。
     unawaited(_loadSkipConfig().catchError((_) {}));
 
@@ -956,17 +956,17 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
-      // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
+      // ⚠️ 历史 fvp 后端（已移除）曾必须跳过这段：其起点定位由 VideoPlayerBackendImpl
+      // 在 initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
-      // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
+      // 若此处赶在 open 后约 200ms 抢先 seek，会在旧内核尚未稳定时把它打进冻结：
       // 2026-09-20 17:20 日志实证第 1 次会话「起播稳定」读到的 position 已是续播点
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       // 🔴 2026-10-16：原「fvp 后端跳过本段」的特判已删除（fvp 已摘除）。
-      //   历史背景：fvp 的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
-      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把 libmdk 打进冻结
-      //   （2026-09-20 17:20 日志实证）。该缺陷属 libmdk 专有，mpv/exo/vlc 无此问题，
+      //   历史背景：老后端的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
+      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把内核打进冻结
+      //   （2026-09-20 17:20 日志实证）。该缺陷属旧内核专有，mpv/exo/vlc 无此问题，
       //   故不再需要后端特判。
       if (_pendingInitialPositionMs > 0) {
         // 🔴🔴 2026-10-23 修复「切播放器后从头播放」（mpv→vlc 实测复现）：
@@ -1594,10 +1594,6 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
                   case PlayerBackendType.exo:
                     label = 'ExoPlayer';
                     break;
-                  case PlayerBackendType.fvp:
-                    // fvp 已摘除，仅保留分支以满足穷尽 switch。
-                    label = 'FVP（已移除）';
-                    break;
                   case PlayerBackendType.vlc:
                     label = 'VLC';
                     break;
@@ -1760,7 +1756,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     _backend = null;
     // 先摘引用并等一帧，让视频层（PlatformView）先卸载，再释放原生播放器。
     // 否则 Android 侧重建 platformView 时 surface 回调可能打到已释放的
-    // player handle 上（fvp 时代实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
+    // player handle 上（历史实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
     if (mounted) {
       setState(() => _initialized = false);
       // 🔴 2026-10-23：endOfFrame 在无帧调度时可能长时间不返回（窗口最小化/
@@ -1828,7 +1824,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     );
     debugPrint('[HeinPlay] 旧后端已释放（播放记录已落盘），进入重建/起播阶段');
 
-    // 切换播放器后端时重置本地代理（VLC/fvp 共用同一个 LocalM3u8Proxy 单例）。
+    // 切换播放器后端时重置本地代理（VLC/mpv 共用同一个 LocalM3u8Proxy 单例）。
     // 否则旧后端的 keep-alive 连接残留会让新后端经代理拉流时连接池被占满而阻塞，
     // 表现为“软件未响应”卡死——去广告开启、走代理透传时尤为明显。
     // 重置后下一次 filterM3u8 会创建全新代理实例（新端口 + 新连接池）。
@@ -2428,9 +2424,6 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
-      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
-      case PlayerBackendType.fvp:
-        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -2663,7 +2656,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     // 直播页的播放器挂在 LivePlayer widget 上，随 widget 树卸载时销毁，
     // 此时 VideoPlayer 纹理已从渲染树移除，释放无竞态；点播页后端挂在
     // State 上，若在 State.dispose 中立即销毁，VideoPlayer 纹理仍挂载于
-    // 正在卸载的子树，Windows FVP 释放纹理时易与渲染线程竞态导致闪退。
+    // 正在卸载的子树，桌面端释放纹理时易与渲染线程竞态导致闪退。
     // 因此先立即暂停（停止渲染与声音），再延迟到 widget 树卸载完成后销毁。
     final backend = _backend;
     _backend = null;
@@ -2796,6 +2789,9 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
+        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
+        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
+        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);

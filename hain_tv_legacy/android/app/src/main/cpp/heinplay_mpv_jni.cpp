@@ -239,6 +239,35 @@ JNIEXPORT void JNICALL Java_com_heinplay_hain_1tv_MpvCore_command(JNIEnv *env, j
     free(jstrs); free(argv);
 }
 
+// 🔴🔴🔴 2026-11-08 新增：**异步**命令（mpv_command_async）。
+//
+// 【为什么必须有】`mpv_command` 是同步的：等到 mpv 核心处理完命令才返回。
+//   Android 上调用点在**主线程** ⇒ mpv 核心处理 `loadfile`（要等代理返回播放
+//   列表）期间，主线程被占死 ⇒ InputDispatcher 超时 ⇒ ANR；
+//   同时 MethodChannel 回包递不回 Dart ⇒ flutter 侧零日志、播放页永远转圈。
+//   `mpv_command_async` 只入队即返回，主线程永不被 mpv 拖住。
+JNIEXPORT void JNICALL Java_com_heinplay_hain_1tv_MpvCore_commandAsync(JNIEnv *env, jobject thiz,
+    jlong handle, jobjectArray args) {
+    auto *inst = reinterpret_cast<MpvInstance *>(handle);
+    jsize len = env->GetArrayLength(args);
+    const char **argv = (const char **)calloc(len + 1, sizeof(char *));
+    jstring *jstrs = (jstring *)calloc(len, sizeof(jstring));
+    for (jsize i = 0; i < len; i++) {
+        jstring s = (jstring)env->GetObjectArrayElement(args, i);
+        jstrs[i] = s;
+        argv[i] = env->GetStringUTFChars(s, NULL);
+    }
+    argv[len] = NULL;
+    // mpv 0.41 的 mpv_command_async 签名带 reply_userdata（0 = 不需要回执）。
+    int err = mpv_command_async(inst->ctx, 0, argv);
+    if (err < 0) LOGE("commandAsync err=%d (%s)", err, mpv_error_string(err));
+    for (jsize i = 0; i < len; i++) {
+        env->ReleaseStringUTFChars(jstrs[i], argv[i]);
+        env->DeleteLocalRef(jstrs[i]);
+    }
+    free(jstrs); free(argv);
+}
+
 JNIEXPORT void JNICALL Java_com_heinplay_hain_1tv_MpvCore_setPropertyString(JNIEnv *env, jobject thiz,
     jlong handle, jstring name, jstring value) {
     auto *inst = reinterpret_cast<MpvInstance *>(handle);

@@ -7,6 +7,7 @@ import 'package:hain_tv/models/account_info.dart';
 import 'package:hain_tv/models/favorite.dart';
 import 'package:hain_tv/models/play_record.dart' as models;
 import 'package:hain_tv/screens/mobile/detail_screen.dart';
+import 'package:hain_tv/screens/mobile/local_video_player_screen.dart';
 import 'package:hain_tv/screens/settings/settings_screen.dart';
 import 'package:hain_tv/screens/settings/account_management_screen.dart';
 import 'package:hain_tv/screens/settings/server_management_screen.dart';
@@ -125,6 +126,16 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
   }
 
   Future<void> _openHistory(models.PlayRecord record) async {
+    // 🔴 2026-11-04：**本地视频记录**直接打开本地视频播放页（续播到记录位置）。
+    //   本地视频没有服务器详情页，走 MobileDetailScreen 会查不到内容。
+    if (PlayRecordService.isLocalVideoRecord(record)) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => LocalVideoPlayerScreen.fromPlayRecord(record),
+        ),
+      );
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MobileDetailScreen.fromPlayRecord(record),
@@ -181,12 +192,20 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
       title: '播放记录',
       items: _history,
       emptyMessage: '暂无播放记录',
-      toKey: (r) => r.title,
+      // 🔴 2026-11-04：本地视频记录按**路径**作 key，
+      //   否则两个同名本地文件会被当成同一条（删除/合并都会出错）。
+      toKey: (r) => PlayRecordService.isLocalVideoRecord(r)
+          ? '${PlayRecordService.kLocalVideoSource}|${r.id}'
+          : r.title,
       toPosterItem: (r) => PosterItem(
         id: r.id,
         title: r.title,
         posterUrl: r.cover.isNotEmpty ? r.cover : null,
-        subtitle: r.sourceName.isNotEmpty ? r.sourceName : r.source,
+        // 🔴 2026-11-04：本地视频记录显示「本地视频 · 已看 xx%」，
+        //   而不是把内部标记 `__local_video__` 露给用户。
+        subtitle: PlayRecordService.isLocalVideoRecord(r)
+            ? '本地视频${r.totalTime > 0 ? ' · 已看 ${((r.playTime / r.totalTime) * 100).clamp(0, 100).round()}%' : ''}'
+            : (r.sourceName.isNotEmpty ? r.sourceName : r.source),
         onTap: () => _openHistory(r),
       ),
       onDeleteKeys: (keys) => PlayRecordService.deleteByKeys(keys),
