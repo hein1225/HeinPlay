@@ -225,3 +225,6 @@ hain_tv_legacy/third_party/
 
 # 本地指向 HeinPlayMPV 内核仓的符号链接（不入库，仅本机开发用）
 HeinPlayMPV
+
+# 项目规则文件（AGENTS.md）不入库，内容维护在全局 ~/.dsh/AGENTS.md 与项目内工作日志
+AGENTS.md
