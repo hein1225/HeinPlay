@@ -48,8 +48,13 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig REQUIRED)
   # 官方源码编译安装到 /usr/local，需要显式把它加进搜索路径。
+  # 🔴 2026-11-21 固化：HeinPlay 预编译 libmpv 分发在工程内 third_party/mpv-linux/，
+  #   其 mpv.pc 的 prefix 是**绝对路径**（指向工作区），必须显式把该目录加进
+  #   PKG_CONFIG_PATH，否则 pkg_check_modules(mpv) 直接报「mpv not found」。
+  #   之前靠每次会话手动 export ⇒ 记忆漂移 ⇒ 新容器必失败。现在由 CMake 自己补。
+  get_filename_component(_HEIN_MPV_PC_DIR "${CMAKE_CURRENT_LIST_DIR}/../../third_party/mpv-linux" ABSOLUTE)
   set(ENV{PKG_CONFIG_PATH}
-      "/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/share/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+      "${_HEIN_MPV_PC_DIR}:/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/share/pkgconfig:$ENV{PKG_CONFIG_PATH}")
   pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
   pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
   pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
@@ -131,6 +136,16 @@ if(WIN32)
   #   故装到 CMAKE_INSTALL_PREFIX 根（与 hain_tv.exe 同级）。
   set(HEIN_MPV_DLL "${HEIN_MPV_WIN_DIR}/bin/libmpv-2.dll")
   if(EXISTS "${HEIN_MPV_DLL}")
+    # 🔴🔴 2026-11-14：这里的 DESTINATION 依赖 `CMAKE_INSTALL_PREFIX` 在
+    #   **本文件被 include 之前**就已被设为生成器表达式
+    #   `$<TARGET_FILE_DIR:${BINARY_NAME}>`（windows/CMakeLists.txt 已前置）。
+    #
+    #   【曾踩的坑】prefix 的 set 块若排在本 include **之后**，规则定义处
+    #   展开出来的就是 CMake 默认前缀 `C:/Program Files/hain_tv`
+    #   ⇒ 内核与壳 DLL 被装到那里，Release 目录里没有它们
+    #   ⇒ 分发包缺 mpv 内核 ⇒ 桌面 mpv 后端完全不可用
+    #   （实测 2026-11-14；同一根因也让 CI 打出的 Windows 包缺内核，
+    #     见 2026-11-01 工作日志。旧构建复用旧 CMakeCache 才没暴露。）
     install(FILES "${HEIN_MPV_DLL}"
         DESTINATION "${CMAKE_INSTALL_PREFIX}"
         COMPONENT Runtime)
@@ -146,6 +161,7 @@ if(WIN32)
   #   Dart 侧报 MissingPluginException（method init on channel
   #   hain_tv/mpv_desktop）→ 点播与直播全部无法播放。
   #   症状与 Linux「能正常播放」完全相反，根因就是这条缺失的安装规则。
+  #   🔴 2026-11-14：DESTINATION 同样依赖 prefix 已前置（见上方注释）。
   install(FILES "$<TARGET_FILE:heinplay_mpv_desktop>"
       DESTINATION "${CMAKE_INSTALL_PREFIX}"
       COMPONENT Runtime)

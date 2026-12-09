@@ -126,8 +126,8 @@ class _MobileHistoryScreenState extends State<MobileHistoryScreen> {
           '播放记录',
           style: TextStyle(
             fontFamily: 'NotoSansSC',
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
+            fontSize: 19,
+            fontWeight: FontWeight.w700,
             color: AppColors.textPrimary,
           ),
         ),

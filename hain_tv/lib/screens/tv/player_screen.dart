@@ -9,12 +9,15 @@ import 'package:hain_tv/widgets/tv/focusable.dart';
 import 'package:hain_tv/models/play_record.dart';
 import 'package:hain_tv/models/source_option.dart';
 import 'package:hain_tv/services/playback_activity.dart';
+import 'package:hain_tv/services/local_m3u8_proxy.dart';
 import 'package:hain_tv/models/skip_segment.dart';
 import 'package:hain_tv/models/video_detail.dart';
 import 'package:hain_tv/player/player_backend_factory.dart';
 import 'package:hain_tv/player/mpv_desktop_backend.dart';
 import 'package:hain_tv/player/vlc_backend.dart';
 import 'package:hain_tv/player/video_player_backend.dart';
+import 'package:hain_tv/player/mpv_backend.dart';
+import 'package:hain_tv/widgets/player_debug_overlay.dart';
 import 'package:hain_tv/player/switch_gate.dart';
 import 'package:hain_tv/services/ad_filter_engine.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
@@ -64,6 +67,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   final PlayerSwitchGate _switchGate = PlayerSwitchGate();
   late int _currentEpisodeIndex;
   bool _controlsVisible = true;
+
+  // 🔍 播放调试信息浮层（默认关闭，由「其他设置 → 播放调试信息」控制）。
+  bool _debugInfoEnabled = false;
+  DebugSnapshot _debugSnapshot = DebugSnapshot.empty;
+  Timer? _debugTimer;
 
   /// 🔴🔴 键盘返回键的「已消费」时间戳（2026-10-17）。
   ///
@@ -298,6 +306,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void initState() {
     super.initState();
+    // 🔍 加载「播放调试信息」开关（默认关闭）。
+    _loadDebugSetting();
     // 🔴 2026-10-29 真机复盘（真机日志 22:58:46~56 复现「切后台回来后画面卡死」）：
     //   mpv 在应用退到后台后仍继续解码 + 渲染，会持续吃 CPU；而系统此时正要
     //   销毁并重建 Flutter 的窗口 surface。CPU 被抢占 ⇒ 回前台后第一帧迟迟
@@ -540,23 +550,186 @@ class _PlayerScreenState extends State<PlayerScreen> {
   ///
   /// 🔴 2026-10-23：切集路径需要「只重建后端、不自动起播」，
   ///   否则会与 [_openEpisodeImpl] 形成递归（建后端 → 起播 → 释放后端 → 重建 → …）。
+  // ═══════════════════════════════════════════════════════════════════════
+  // 🔍 播放调试信息（2026-11-09）
+  //
+  // 采样来源：
+  //   · 播放参数：mpv 属性（一次批量 IPC：getProperties）
+  //   · 网络参数：本地代理侧计数（分片请求数 / 回源次数 / 预取命中 / 速率）
+  //
+  // 只读采样，默认关闭；开启后 1 秒一次，对播放无感。
+  // ═══════════════════════════════════════════════════════════════════════
+
+  static const List<String> _debugMpvProps = [
+    'video-params/w',
+    'video-params/h',
+    'video-out-params',
+    'video-params/frame-rate',
+    'video-params/pixelformat',
+    'video-codec',
+    'video-format',
+    'audio-codec',
+    'hwdec-current',
+    'frame-drop-count',
+    'avsync',
+    'demuxer-cache-time',
+    'demuxer-cache-duration',
+    'cache-speed',
+    'demuxer-cache-state',
+    'estimated-display-fps',
+    'display-fps',
+    'video-out-params',
+    'mistimed-frame-count',
+    'video-frame-info',
+    'packet-video-bitrate',
+    'video-bitrate',
+    'demuxer-bitrate',
+    'container-fps',
+    'pause',
+  ];
+
+  Future<void> _loadDebugSetting() async {
+    final enabled = await UserDataService.getPlayerDebugInfo();
+    if (!mounted) return;
+    setState(() => _debugInfoEnabled = enabled);
+    if (enabled) _startDebugSampling();
+  }
+
+  void _startDebugSampling() {
+    _debugTimer?.cancel();
+    _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      _sampleDebugInfo();
+    });
+    _sampleDebugInfo();
+  }
+
+  Future<void> _sampleDebugInfo() async {
+    if (!mounted || !_debugInfoEnabled) return;
+    final backend = _backend;
+    Map<String, String> play = const {};
+
+    if (backend is MpvBackend) {
+      final props = await backend.getProperties(_debugMpvProps);
+      if (!mounted || !_debugInfoEnabled) return;
+      play = _formatDebugProps(props);
+    } else {
+      // 🔴 2026-12-04：非 MPV 后端（TV 默认 ExoPlayer）没有 mpv 属性通道，
+      //   但 video_player 的 VideoPlayerValue 仍能给出分辨率/时长/位置/缓冲。
+      final info = backend?.debugPlaybackInfo;
+      if (info != null) play = info;
+    }
+    if (play.isNotEmpty) {
+      play = {'后端': _backendLabel(), ...play};
+    }
+
+    final net = LocalM3u8Proxy.currentInstance?.debugStats() ?? const {};
+    if (!mounted) return;
+    setState(() {
+      _debugSnapshot = DebugSnapshot(play: play, network: net);
+    });
+  }
+
+  /// 当前播放后端的可读名（浮层首行）。
+  String _backendLabel() {
+    switch (_currentPlayerBackend) {
+      case PlayerBackendType.exo:
+        return 'ExoPlayer';
+      case PlayerBackendType.mpv:
+        return 'MPV';
+      case PlayerBackendType.vlc:
+        return 'VLC';
+      case PlayerBackendType.fvp:
+        return 'MPV';
+    }
+  }
+
+  /// 把 mpv 属性整理成人可读的键值对。
+  Map<String, String> _formatDebugProps(Map<String, String?> props) {
+    String v(String k) => (props[k] ?? '').trim();
+
+    /// 取第一个非空值（不同内核版本暴露的属性名可能不同）。
+    String pick(List<String> keys) {
+      for (final k in keys) {
+        final x = v(k);
+        if (x.isNotEmpty) return x;
+      }
+      return '';
+    }
+
+    final out = <String, String>{};
+    var w = pick(['video-params/w', 'video-out-params/w', 'width']);
+    var h = pick(['video-params/h', 'video-out-params/h', 'height']);
+    if (w.isEmpty || h.isEmpty) {
+      // 🔴 2026-12-04：`video-out-params` 是 mpv 的**聚合属性**，文本形如
+      //   "1920x1080 (16:9) 0.000000/1.000000" ⇒ 多数内核版本下
+      //   `video-params/w`、`width` 都取不到值，只能从这里解析。
+      final vop = pick(['video-out-params']);
+      final m = RegExp(r'(\d{2,5})x(\d{2,5})').firstMatch(vop);
+      if (m != null) {
+        w = m.group(1)!;
+        h = m.group(2)!;
+      }
+    }
+    if (w.isNotEmpty && h.isNotEmpty) out['分辨率'] = '$w x $h';
+    final fps = pick(['video-params/frame-rate', 'fps', 'container-fps']);
+    if (fps.isNotEmpty) out['帧率'] = fps;
+    final disp = pick(['display-fps', 'estimated-display-fps']);
+    if (disp.isNotEmpty) out['屏幕刷新'] = disp;
+    final vc = pick(['video-codec', 'video-format']);
+    if (vc.isNotEmpty) out['视频编码'] = vc;
+    final pf = pick(['video-params/pixelformat', 'pixelformat']);
+    if (pf.isNotEmpty) out['像素格式'] = pf;
+    final hd = pick(['hwdec-current']);
+    if (hd.isNotEmpty) out['硬解'] = hd;
+    final drop = pick(['frame-drop-count']);
+    if (drop.isNotEmpty) out['丢帧'] = drop;
+    final mis = pick(['mistimed-frame-count']);
+    if (mis.isNotEmpty) out['错时帧'] = mis;
+    final av = pick(['avsync']);
+    if (av.isNotEmpty) out['音画同步'] = av;
+    final dct = pick(['demuxer-cache-time']);
+    if (dct.isNotEmpty) out['缓冲时长'] = '${dct}s';
+    final dcd = pick(['demuxer-cache-duration']);
+    if (dcd.isNotEmpty) out['缓存区间'] = '${dcd}s';
+    final cs = pick(['cache-speed']);
+    if (cs.isNotEmpty) out['缓存速度'] = cs;
+    final br = pick(['demuxer-bitrate', 'packet-video-bitrate', 'video-bitrate']);
+    if (br.isNotEmpty) out['码率'] = br;
+    final ac = pick(['audio-codec']);
+    if (ac.isNotEmpty) out['音频编码'] = ac;
+    // 🔴 渲染后端（OpenGL / Vulkan）——排查「画面异常 / 花屏 / 黑屏」时必需。
+    final backend = pick(['renderer.backend']);
+    if (backend.isNotEmpty) {
+      out['渲染后端'] = backend == 'VULKAN' ? 'Vulkan' : 'OpenGL';
+    }
+    final gpuApi = pick(['renderer.gpuApi']);
+    final gpuCtx = pick(['renderer.gpuContext']);
+    if (gpuApi.isNotEmpty || gpuCtx.isNotEmpty) {
+      out['GPU 接口'] = [
+        if (gpuApi.isNotEmpty) gpuApi,
+        if (gpuCtx.isNotEmpty) gpuCtx,
+      ].join(' / ');
+    }
+    final rsum = pick(['renderer.summary']);
+    if (rsum.isNotEmpty) out['设备能力'] = rsum;
+    return out;
+  }
+
+
   Future<void> _initBackend({bool autoOpen = true}) async {
     final backend = PlayerBackendFactory.create(_currentPlayerBackend);
-    // 🔴 2026-11-02：「强制 OpenGL ES」必须在**视图创建之前**读到最新值。
-    //
-    //   原生在**构造期**（mpv_initialize 之前）就用它定死渲染路线
-    //   （applyRendererOptions 早于 initialize，晚下发一律无效），
-    //   而视频层 widget 是在首次 build 时才创建的 ⇒ 若此时快照还是旧值，
-    //   用户在设置里打开「强制 OpenGL ES」后**本次播放依旧走旧路线**。
-    //   这里在建后端后、挂载视图前先刷一次快照。
-    try {
-      final dynamic dyn = backend;
-      await dyn.refreshForceOpenGl?.call();
-    } catch (_) {}
     _backend = backend;
-    // 延后挂载视频层 ⇒ 需要主动触发一次重建，让视频层按新快照创建。
-    if (mounted) setState(() {});
     _backend?.fit = _videoFit;
+    // 🔴 2026-11-09：**在视图创建之前**刷新 mpv 的开关快照。
+    //   「强制 OpenGL ES」与「自动屏幕刷新匹配（GPU 插帧）」都是经
+    //   creationParams 注入、在**视图创建时**生效的；而视图创建发生在下一次
+    //   build 里，晚于 open() ⇒ 若只在 open() 里刷新快照，开关**第一次播放
+    //   不生效、要到第二次才生效**（历史 bug「打开强制 OpenGL 也无法播放」同款）。
+    //   这里在建后端后立刻刷新，保证随后 build 出来的视图拿到的是最新值。
+    if (backend is MpvBackend) {
+      await backend.refreshForceOpenGl();
+      await backend.refreshVideoInterpolation();
+    }
     // 🔴 换后端必须丢弃旧的 eager 视频层缓存，否则会继续渲染已被 dispose 的
     //    上一个后端 widget，画面永远出不来。
     _eagerVideoLayer = null;
@@ -633,7 +806,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 🔴 2026-10-23（荣耀平板 V8 Pro 真机日志实证）：起播定位的**硬上限**。
   ///
-  /// 真机现场（2026-10-23 14:58 手机版换源到 zuidazy.co）：
+  /// 真机现场（2026-10-23 14:58 移动版换源到 zuidazy.co）：
   /// ```
   ///   14:58:15.563 open url → 14:58:27.627 mpv FILE_LOADED（**12.07 秒**）
   /// ```
@@ -974,10 +1147,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final filteredUrl = await AdFilterEngine.filterM3u8(
       sourceType: _currentVideoDetail.source,
       originalUrl: url,
-      backend: _currentPlayerBackend,
       // 🔴 把起播位置告诉探测逻辑：源 PTS 轴错乱的取样点应落在用户真正要看的
       //   那一段附近，而不是播放列表开头。只探测开头会漏判后段才有的错乱。
       probeAtMs: _pendingInitialPositionMs > 0 ? _pendingInitialPositionMs : null,
+      // 🔴 2026-11-14：传实际生效的后端，避免引擎按全局设置误判。
+      backendOverride: _currentPlayerBackend,
     );
     if (filteredUrl != null && filteredUrl.isNotEmpty) {
       url = filteredUrl;
@@ -1031,17 +1205,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ 历史 fvp 后端（已移除）曾必须跳过这段：其起点定位由 VideoPlayerBackendImpl
-      // 在 initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
+      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
+      // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
-      // 若此处赶在 open 后约 200ms 抢先 seek，会在旧内核尚未稳定时把它打进冻结：
+      // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
       // 2026-09-20 17:20 日志实证第 1 次会话「起播稳定」读到的 position 已是续播点
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       // 🔴 2026-10-16：原「fvp 后端跳过本段」的特判已删除（fvp 已摘除）。
-      //   历史背景：老后端的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
-      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把内核打进冻结
-      //   （2026-09-20 17:20 日志实证）。该缺陷属旧内核专有，mpv/exo/vlc 无此问题，
+      //   历史背景：fvp 的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
+      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把 libmdk 打进冻结
+      //   （2026-09-20 17:20 日志实证）。该缺陷属 libmdk 专有，mpv/exo/vlc 无此问题，
       //   故不再需要后端特判。
       if (_pendingInitialPositionMs > 0) {
         // 🔴🔴 2026-10-23：时长未就绪时**不能**把恢复点钳成 0，否则从头播放。
@@ -1213,7 +1387,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final filteredUrl = await AdFilterEngine.filterM3u8(
         sourceType: _currentVideoDetail.source,
         originalUrl: url,
-        backend: _currentPlayerBackend,
       );
       if (filteredUrl != null && filteredUrl.isNotEmpty) {
         url = filteredUrl;
@@ -1599,6 +1772,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     case PlayerBackendType.exo:
                       label = 'ExoPlayer';
                       break;
+                    // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
+                    case PlayerBackendType.fvp:
+                      label = 'FVP（已移除）';
+                      break;
                     case PlayerBackendType.vlc:
                       label = 'VLC';
                       break;
@@ -1740,9 +1917,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
     //    否则平台播放器会在后台继续播放。
     final previousBackend = _backend;
     _backend = null;
+    // 🔴🔴🔴 2026-11-17：**先停播（pause）再释放**（与 Windows 播放页同语义，
+    //   全平台统一）。
+    //   【为什么】旧后端此刻正从本地代理拉流；直接 dispose 会让原生释放
+    //   （Android mpv 的 `mpv_terminate_destroy` / exo 的 release）去等
+    //   读线程退出 ⇒ 释放耗时不可控（历史实测切集/换源卡死）。
+    //   先 pause 让原生停止拉流/解码，dispose 就能快速返回。
+    //   ⚠️ 仅在「真正释放」分支里做：桌面端复用同一实例（keepBackend）
+    //      走的是 mpv loadfile replace，**不能** pause —— mpv 的 pause 是
+    //      持久属性，native open 不会复位它，残留 pause=yes 会让新源
+    //      解码完停在首帧（看起来就是切源后黑屏/卡住）。
+    if (previousBackend != null) {
+      try {
+        await previousBackend.pause().timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // 忽略暂停异常（控制器尚未 attach / 后端已释放），继续释放。
+      }
+      await Future.delayed(const Duration(milliseconds: 150));
+    }
     // 先摘引用并等一帧，让视频层（PlatformView）先卸载，再释放原生播放器。
     // 否则 Android 侧重建 platformView 时 surface 回调可能打到已释放的
-    // player handle 上（历史实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
+    // player handle 上（fvp 时代实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
     if (mounted) {
       setState(() => _initialized = false);
       // 🔴 2026-10-23：endOfFrame 在无帧调度时可能长时间不返回（窗口最小化/
@@ -2106,7 +2301,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       case LogicalKeyboardKey.goBack:
       case LogicalKeyboardKey.escape:
         // TV/Android：控制栏显示时先隐藏控制栏；隐藏后再按则安全退出播放页
-        //（先摘视频 widget、等一帧再 dispose 后端，避免 surface 竞态闪退）。
+        //（先摘视频 widget、等一帧再 dispose 后端，避免 fvp surface 竞态闪退）。
         // 🔴 记账：告诉 PopScope「这一次返回已由键盘层处理」，
         // 否则系统返回事件会把刚隐藏控制栏的同一按键当成「第二次按返回」
         // 而直接退出播放页（详见 `_lastBackKeyHandledAt` 注释）。
@@ -2349,6 +2544,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
+      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
+      case PlayerBackendType.fvp:
+        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -2415,6 +2613,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _controlsTimer?.cancel();
     _gestureIndicatorTimer?.cancel();
     _clockTimer?.cancel();
+    _debugTimer?.cancel();
+    _debugTimer = null;
     _autoSwitchTimer?.cancel();
     _initialPositionRestoreTimer?.cancel();
     _bottomControlsFocusNode.dispose();
@@ -2551,9 +2751,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
-        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
-        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
-        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);
@@ -3143,7 +3340,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return PopScope(
       // TV 版无窗口全屏概念：控制栏显示时先隐藏控制栏，再按返回才退出播放页。
       // canPop 恒为 false：所有退出（系统返回手势 / 滑动返回）统一走 _exitPlayer，
-      // 先摘视频 widget、等一帧再 dispose 后端，避免退出时 surface 竞态闪退。
+      // 先摘视频 widget、等一帧再 dispose 后端，避免退出时 fvp surface 竞态闪退。
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
@@ -3179,6 +3376,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
               Positioned.fill(child: IgnorePointer(child: _buildVideo())),
               // 错误提示
               Center(child: _buildError()),
+              // 🔍 播放调试信息浮层（默认关闭）
+              if (_debugInfoEnabled)
+                PlayerDebugOverlay(snapshot: _debugSnapshot),
               // 切换源遮罩
               Positioned.fill(child: _buildSwitchingOverlay()),
               // 触摸手势层：响应点击、双击、长按、滑动等手势。

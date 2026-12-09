@@ -28,6 +28,17 @@ abstract class VideoPlayerBackend {
   BoxFit get fit;
   set fit(BoxFit value);
 
+  /// 🔍 调试信息浮层用的**播放参数**（可选）。
+  ///
+  /// 【为什么需要】MPV 后端有 `getProperties` 批量属性通道（分辨率/帧率/编码/
+  ///   硬解/丢帧…），但 **ExoPlayer 没有等价通道** ⇒ 用户在安卓移动版上打开
+  ///   「播放调试信息」只看到网络参数，看不到任何播放信息。
+  /// ⇒ 这里给非 MPV 后端一个**最小可用**实现：分辨率 / 总时长 / 播放位置 /
+  ///   缓冲位置（video_player 的 VideoPlayerValue 直接提供）。
+  ///
+  /// 返回 null 表示该后端不提供播放参数（浮层会只显示网络参数）。
+  Map<String, String>? get debugPlaybackInfo => null;
+
   Future<void> open(
     String url, {
     Duration? startAt,
@@ -37,7 +48,7 @@ abstract class VideoPlayerBackend {
     bool isLive = false,
     VideoFormat? formatHint,
     /// 强制使用 textureView 渲染（即使平台默认是 platformView）。
-    /// 历史 fvp 后端曾使用（Android 上其 platformView 路径点播会卡死）。
+    /// 仅供 fvp 后端使用：Android 上 fvp/libmdk 的 platformView 路径点播会卡死。
     bool preferTextureView = false,
   });
 
@@ -56,8 +67,8 @@ abstract class VideoPlayerBackend {
   /// 用于在 position 流未精确到达片尾时仍能可靠切下一集。
   Stream<void> get completedStream;
 
-  /// 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
-  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅部分后端会赋值并触发，
+  /// fvp 续播卡死且 App 层 seek 重试/回退片头均 no-op 时触发，
+  /// 上抛到播放页以自动切换后端（如 ExoPlayer）。仅 fvp 后端会赋值并触发，
   /// 其余后端以空实现满足接口契约。
   void set onUnrecoverableStall(VoidCallback? cb);
 

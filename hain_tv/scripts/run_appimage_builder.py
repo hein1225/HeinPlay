@@ -96,7 +96,7 @@ def _forced_appimage_version(self, version):
     """强制写入 X-AppImage-Version，并保证只有一行、值非空。"""
     ver = str(version or "").strip()
     if not ver:
-        ver = os.environ.get("APP_VERSION", "").strip() or "1.4.1"
+        ver = os.environ.get("APP_VERSION", "").strip() or "1.4.2"
     # 先剔除可能已有的重复键，避免出现两行 X-AppImage-Version。
     self.contents = [
         line for line in self.contents if not line.startswith("X-AppImage-Version=")
@@ -106,6 +106,176 @@ def _forced_appimage_version(self, version):
 
 
 _deg.DesktopEntryGenerator._add_appimage_version = _forced_appimage_version
+
+# 5) AppRun 运行时资源本地缓存（**不要依赖 GitHub 直连**）。
+#
+#    appimage-builder 的 AppRunBinariesResolver 在打包阶段会从
+#    https://github.com/AppImageCrafters/AppRun/releases/download/<ver>/<asset>
+#    下载 AppRun-Release-x86_64 与 libapprun_hooks-Release-x86_64.so。
+#    容器内 GitHub 直连被掐（RemoteDisconnected），打包必失败 —— 这是
+#    「Linux 构建在打包最后一步挂掉」的真实原因，跟代码无关。
+#
+#    固化作法：两个二进制预先放在团队目录 /opt/team/tool-deps/appimage-runtime/，
+#    解析器优先从那里拷（零网络）；缺失时才走镜像代理，最后才直连。
+import shutil
+import logging
+from pathlib import Path
+from urllib import request
+
+from appimagebuilder.modules.setup import apprun_binaries_resolver as _abr
+
+_LOCAL_APPRUN_DIR = Path(
+    os.environ.get("HEIN_APPRUN_RUNTIME_DIR", "/opt/team/tool-deps/appimage-runtime")
+)
+_GH_MIRRORS = [
+    "https://ghproxy.net/https://github.com",
+    "https://gh-proxy.com/https://github.com",
+    "https://github.com",
+]
+
+
+def _patched_download_release_asset(self, asset, path):
+    """优先本地缓存 → 镜像代理 → 直连 GitHub。"""
+    path = Path(path)
+    local = _LOCAL_APPRUN_DIR / asset
+    if local.is_file() and local.stat().st_size > 0:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local, path)
+        logging.info("使用本地 AppRun 资源: %s -> %s", local, path)
+        return
+
+    rel = "AppImageCrafters/AppRun/releases/download/%s/%s" % (
+        self.apprun_version,
+        asset,
+    )
+    last_err = None
+    for base in _GH_MIRRORS:
+        url = "%s/%s" % (base.rstrip("/"), rel)
+        try:
+            logging.info("下载 AppRun 资源: %s", url)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            request.urlretrieve(url, path)
+            if path.is_file() and path.stat().st_size > 0:
+                return
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            logging.warning("下载失败（%s）：%s", url, exc)
+    raise RuntimeError(
+        "无法获取 AppRun 资源 %s；请把 %s 与 AppRun-Release-%s 放到 %s"
+        % (asset, asset, "x86_64", _LOCAL_APPRUN_DIR)
+    ) from last_err
+
+
+_abr.AppRunBinariesResolver._download_release_asset = _patched_download_release_asset
+
+# -----------------------------------------------------------------------------
+# 6) AppImage **runtime** 本地缓存（第二个独立的下载点，2026-11-21 补上）
+#
+#    🔴 踩坑记录：上一轮只给 AppRunBinariesResolver 打了补丁，
+#       但 appimage-builder 还有**另外两处**会从 GitHub 拉
+#       `AppImage/AppImageKit/releases/download/continuous/runtime-<arch>`：
+#         · modules/appimage.py :: AppImage._download_runtime_if_required
+#         · modules/prime/appimage_primer.py :: _get_appimage_kit_runtime
+#       两处都不看 AppRun 的缓存目录 → 打包最后一步仍会卡在 GitHub 直连
+#       （容器内表现为进程长时间无输出、无报错、CPU 空闲）。
+#
+#    修法：同一个本地目录 /opt/team/tool-deps/appimage-runtime/ 里放
+#          runtime-x86_64（944632 B，type2-runtime 8f39b89），
+#          两处下载函数都改成「本地优先 → 镜像 → 直连」。
+# -----------------------------------------------------------------------------
+_LOCAL_RUNTIME_FILE = _LOCAL_APPRUN_DIR / "runtime-x86_64"
+
+
+def _local_runtime_or_download(target_path, arch):
+    """把本地 runtime 拷到 target_path；本地没有才走网络。"""
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if _LOCAL_RUNTIME_FILE.is_file() and _LOCAL_RUNTIME_FILE.stat().st_size > 0:
+        shutil.copy2(_LOCAL_RUNTIME_FILE, target_path)
+        logging.info("使用本地 AppImage runtime: %s -> %s", _LOCAL_RUNTIME_FILE, target_path)
+        return
+
+    rel = "AppImage/AppImageKit/releases/download/continuous/runtime-%s" % arch
+    last_err = None
+    for base in _GH_MIRRORS:
+        url = "%s/%s" % (base.rstrip("/"), rel)
+        try:
+            logging.info("下载 AppImage runtime: %s", url)
+            request.urlretrieve(url, target_path)
+            if target_path.is_file() and target_path.stat().st_size > 0:
+                return
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            logging.warning("下载失败（%s）：%s", url, exc)
+    raise RuntimeError(
+        "无法获取 AppImage runtime；请把 runtime-x86_64 放到 %s" % _LOCAL_APPRUN_DIR
+    ) from last_err
+
+
+from appimagebuilder.modules import appimage as _aib_appimage
+from appimagebuilder.modules.prime import appimage_primer as _aib_primer
+
+
+def _patched_aib_download_runtime(self, runtime_path, runtime_url):
+    _local_runtime_or_download(runtime_path, self.target_arch)
+
+
+_aib_appimage.AppImageCreator._download_runtime_if_required = _patched_aib_download_runtime
+
+
+def _patched_primer_get_runtime(self):
+    _local_runtime_or_download(self.carrier_path, self.bundle_main_arch)
+
+
+_aib_primer.AppImagePrimer._get_appimage_kit_runtime = _patched_primer_get_runtime
+
+
+# -----------------------------------------------------------------------------
+# 7) squashfs 压缩算法：xz → zstd（2026-11-21，与上面的 runtime 配套）
+#
+#    🔴 appimage-builder 上游把 squashfs 写死 `-comp xz`，但它下载的
+#       type2-runtime（8f39b89）**只支持 zlib 与 zstd**，不含 xz。
+#       二者组合出的 AppImage 一执行就报：
+#         "Squashfs image uses xz compression, this version supports only zlib, zstd."
+#         "Failed to open squashfs image"
+#       ⇒ 包能生成、能通过 md5，但**双击完全打不开**。
+#
+#    这个坑极隐蔽：构建退出码 0、产物大小正常、`--appimage-extract` 在
+#    构建机上也失败但被自检跳过（"解包自检无法执行（跳过，不阻断构建）"）。
+#    必须在**目标机或本机重新解包**才能发现。
+#
+#    修法：把 -comp xz 换成 -comp zstd -Xcompression-level 19。
+#    zstd 19 级体积与 xz 接近（实测 32.5MB vs 32.6MB），解压更快。
+# -----------------------------------------------------------------------------
+_patched_primer_make_squashfs_orig = _aib_primer.AppImagePrimer._make_squashfs
+
+
+def _patched_make_squashfs(self, appdir):
+    import pathlib
+    import subprocess
+
+    payload_path = appdir.with_suffix(".squashfs")
+    mksquashfs_bin = _aib_primer.shell.require_executable("mksquashfs")
+    command = [
+        mksquashfs_bin,
+        str(appdir),
+        str(payload_path),
+        "-root-owned",
+        "-noappend",
+        "-reproducible",
+        "-comp",
+        "zstd",
+        "-Xcompression-level",
+        "19",
+    ]
+    self.logger.info("Creating squashfs from AppDir (zstd-19)")
+    self.logger.debug(" ".join(command))
+    subprocess.run(command, check=True)
+    return payload_path
+
+
+_aib_primer.AppImagePrimer._make_squashfs = _patched_make_squashfs
 
 # 调用真正的 appimage-builder 入口。
 from appimagebuilder.__main__ import __main__ as _aib_main

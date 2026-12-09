@@ -39,6 +39,11 @@ class PlayerBackendFactory {
         return MpvBackend();
       case PlayerBackendType.vlc:
         return VlcBackend();
+      case PlayerBackendType.fvp:
+        // 🔴 2026-10-16：fvp 实现（FvpBackend）已从工程彻底删除。
+        //   枚举值刻意**保留**，因为历史存储值可能仍是 "fvp"；走到此处即回退 mpv。
+        //   （另见 UserDataService._resolveStoredBackend 的写入侧/读取侧双保险迁移）
+        return MpvBackend();
     }
   }
 

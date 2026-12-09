@@ -130,6 +130,58 @@ if (Test-Path $destZip) {
     Remove-Item $destZip -Force
 }
 
+# ---------------------------------------------------------------------------
+# 🔴🔴 2026-11-14：**mpv 运行时必须进包**（兜底 + 强校验）。
+#
+#   背景：CMake 的 `CMAKE_INSTALL_PREFIX` 是生成器表达式
+#   `$<TARGET_FILE_DIR:hain_tv>`，在被 include() 的 src/mpv_desktop/CMakeLists.txt
+#   作用域内**未被求值** ⇒ install 把 libmpv-2.dll 与 heinplay_mpv_desktop.dll
+#   装到了 `C:/Program Files/hain_tv/`，而**不是** runner/Release。
+#   ⇒ 打包出的分发包缺 mpv 内核与壳 DLL ⇒ 桌面 mpv 后端完全无法工作。
+#   （本项目历史上因同一根因让 CI 打出的 Windows 包缺内核，见 2026-11-01 日志。）
+#
+#   CMake 侧已改为绝对生成器表达式（见 src/mpv_desktop/CMakeLists.txt），
+#   但此处仍做**兜底补齐 + 打包后强校验**：
+#     · 兜底：从权威来源补齐（third_party / 编译产物 / install 实际落点）
+#     · 校验：分发包里缺任一必需 DLL ⇒ **直接失败**，不再产出坏包。
+# ---------------------------------------------------------------------------
+$mpvRuntimeFiles = @(
+    @{
+        Name = 'libmpv-2.dll'
+        Sources = @(
+            (Join-Path $projectDir 'third_party\mpv-windowsin\libmpv-2.dll'),
+            'C:\Program Files\hain_tv\libmpv-2.dll'
+        )
+    },
+    @{
+        Name = 'heinplay_mpv_desktop.dll'
+        Sources = @(
+            (Join-Path $projectDir 'build\windowsd\Release\heinplay_mpv_desktop.dll'),
+            'C:\Program Files\hain_tv\heinplay_mpv_desktop.dll'
+        )
+    }
+)
+foreach ($item in $mpvRuntimeFiles) {
+    $dest = Join-Path $sourceDir $item.Name
+    if (Test-Path $dest) {
+        Write-Output "mpv 运行时已就位: $($item.Name)"
+        continue
+    }
+    $copied = $false
+    foreach ($src in $item.Sources) {
+        if ($src -and (Test-Path $src)) {
+            Copy-Item -Path $src -Destination $dest -Force
+            Write-Output "已补齐 mpv 运行时: $($item.Name) ← $src"
+            $copied = $true
+            break
+        }
+    }
+    if (-not $copied) {
+        Write-Error "缺少 mpv 运行时 $($item.Name)，Windows 包将无法播放桌面 mpv"
+        exit 1
+    }
+}
+
 # 两个程序集都必须显式加载（Windows PowerShell 5.1 实测，2026-09-19）：
 #   System.IO.Compression.FileSystem → ZipFile / ZipFileExtensions
 #   System.IO.Compression            → ZipArchiveMode / CompressionLevel
@@ -167,6 +219,29 @@ try {
 }
 finally {
     $zipArchive.Dispose()
+}
+
+# 🔴🔴 2026-11-14：分发包**强校验** —— 缺 mpv 内核/壳 DLL 直接失败。
+#   历史上曾交付过缺内核的 Windows 包（CI 打的包），用户侧表现为
+#   「桌面 mpv 完全不可用」，极难自查。
+{
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($destZip)
+    try {
+        $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+        $mustHave = @('libmpv-2.dll', 'heinplay_mpv_desktop.dll', 'hain_tv.exe')
+        $missing = @()
+        foreach ($m in $mustHave) {
+            if ($entryNames -notcontains $m) { $missing += $m }
+        }
+        if ($missing.Count -gt 0) {
+            Write-Error "分发包缺少必需文件: $($missing -join ', ') —— 构建判定失败"
+            exit 1
+        }
+        Write-Output "分发包校验通过（含 libmpv-2.dll / heinplay_mpv_desktop.dll / hain_tv.exe）"
+    }
+    finally {
+        $zip.Dispose()
+    }
 }
 
 Write-Output "已生成: $destZip"

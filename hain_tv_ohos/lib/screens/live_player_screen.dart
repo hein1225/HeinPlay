@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:hain_tv/services/screen_wake_ohos.dart';
+import 'package:hain_tv/services/video_refresh_rate_ohos.dart';
 
 import '../models/live_channel.dart';
 import '../models/live_source_config.dart';
@@ -179,7 +180,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   static const double _kEpgBannerWidth = 56.0;
   static const double _kEpgListWidth = 340.0;
 
-  // 手机版紧凑布局参数
+  // 移动版紧凑布局参数
   static const double _kMobileChannelListMargin = 8.0;
   static const double _kMobileCategoryColumnWidth = 88.0;
   static const double _kMobileChannelItemHeight = 64.0;
@@ -208,6 +209,9 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   @override
   void initState() {
     super.initState();
+    // 🔴🔴 2026-11-30：直播同样是 24/25fps 源在 60Hz 合成下 judder，
+    //   播放期间请求 120Hz（详见 VideoRefreshRateOhos 注释）。
+    VideoRefreshRateOhos.enable();
     _loadChannels();
     _channelListScrollController.addListener(_syncEpgBannerScroll);
     if (DeviceUtils.isTv || DeviceUtils.isDesktop) {
@@ -269,7 +273,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
       // 平台侧正常执行但**永不回消息**，Dart 侧 await 会永久挂起。
       // 此处原先写成 `await setEnabledSystemUIMode(immersiveSticky)` 在前、
       // `await setPreferredOrientations(横屏)` 在后 —— 于是横屏调用永远执行不到，
-      // 表现为「鸿蒙手机版直播不横屏」。安卓引擎该调用会正常回复，故安卓版无此问题。
+      // 表现为「鸿蒙移动版直播不横屏」。安卓引擎该调用会正常回复，故安卓版无此问题。
       //
       // 现在把真正关键的 setPreferredOrientations 放第一位，
       // 系统栏设置改为不阻塞启动（超时/出错都只打印，不影响横屏）。
@@ -1433,7 +1437,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
 
   /// 显示回放快进/快退手势标识。
   ///
-  /// [persistent] 为 true 时（手机版长按）持续显示直至手动隐藏；
+  /// [persistent] 为 true 时（移动版长按）持续显示直至手动隐藏；
   /// 为 false 时（TV/Windows 按键）1 秒后自动隐藏。
   void _showReplayGestureIndicator(bool forward, {bool persistent = false}) {
     _replayGestureTimer?.cancel();
@@ -1468,7 +1472,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     });
   }
 
-  /// 隐藏回放快进/快退手势标识（手机版长按结束时调用）。
+  /// 隐藏回放快进/快退手势标识（移动版长按结束时调用）。
   void _hideReplayGestureIndicator() {
     _replayGestureTimer?.cancel();
     _replayGestureTimer = null;
@@ -1724,6 +1728,8 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     unawaited(_saveCurrentChannel());
     _channelInfoTimer?.cancel();
     _controlsTimer?.cancel();
+    // 退出直播页：恢复 60Hz 合成节奏。
+    VideoRefreshRateOhos.disable();
     _replayGestureTimer?.cancel();
     _replayHoldTimer?.cancel();
     _seamlessTimeoutTimer?.cancel();
@@ -2295,7 +2301,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final hasCatchup = channel.catchupSource != null && channel.catchupSource!.isNotEmpty;
     final isMobile = DeviceUtils.isMobile;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    // 手机版换台信息卡更短更窄，避免遮挡画面。
+    // 移动版换台信息卡更短更窄，避免遮挡画面。
     final cardWidth = isMobile
         ? min(240.0, screenWidth - AppSpacing.md * 2)
         : 520.0;
@@ -2609,7 +2615,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final channelIndices = _groupedChannelIndices[_groups[_selectedGroupIndex]] ?? [];
     final isMobile = DeviceUtils.isMobile;
     // Windows 版也显示右侧节目单条幅（支持鼠标点击），TV 版使用右键展开。
-    // 手机版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
+    // 移动版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
     final showEpgBanner = (!DeviceUtils.isTv || DeviceUtils.isDesktop) &&
         !(isMobile && _showEpgList);
     final showEpgPanel = _showEpgList && (!DeviceUtils.isTv || DeviceUtils.isDesktop);

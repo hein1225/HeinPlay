@@ -904,13 +904,10 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
           horizontal: AppSpacing.md,
           vertical: AppSpacing.xs,
         ),
-        decoration: BoxDecoration(
-          color: selected ? AppColors.primary : AppColors.bgElevated,
-          borderRadius: BorderRadius.circular(AppRadius.full),
-          border: Border.all(
-            color: selected ? AppColors.primary : AppColors.border,
-          ),
-        ),
+        // 【2026-11-30 风格统一】筛选胶囊改用统一玻璃面板装饰（选中态描边主色）。
+        decoration: selected
+            ? AppGlass.panelDecoration(radius: AppRadius.full, selected: true)
+            : AppGlass.panelDecoration(radius: AppRadius.full),
         child: Text(
           label,
           style: TextStyle(
@@ -1036,11 +1033,7 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
           horizontal: AppSpacing.md,
           vertical: AppSpacing.xs,
         ),
-        decoration: BoxDecoration(
-          color: AppColors.bgElevated,
-          borderRadius: BorderRadius.circular(AppRadius.sm),
-          border: Border.all(color: AppColors.border),
-        ),
+        decoration: AppGlass.panelDecoration(radius: AppRadius.full),
         child: Text(
           label,
           style: TextStyle(
@@ -1168,7 +1161,9 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
         bottom: AppSpacing.sm,
       ),
       decoration: BoxDecoration(
-        color: glass.enabled ? Colors.transparent : AppColors.bgSurface,
+        // 【2026-11-30 浅色可视性】栏体底色用 barSurface（浅色下为灰白），
+        // 白色筛选胶囊才与栏体分得开。
+        color: glass.enabled ? Colors.transparent : AppColors.barSurface,
         border: Border(bottom: BorderSide(color: AppColors.border)),
       ),
       child: Column(
@@ -1193,7 +1188,7 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
         ),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: AppColors.bgSurface.withValues(
+            color: AppColors.barSurface.withValues(
               alpha: glass.alphaFor(isLight: isLight),
             ),
           ),

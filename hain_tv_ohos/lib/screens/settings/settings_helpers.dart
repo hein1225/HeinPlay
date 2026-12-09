@@ -37,26 +37,27 @@ void ensureVisibleOnFocus(BuildContext context, bool focused) {
 }
 
 Widget buildSettingsCard({required Widget child}) {
+  // 【2026-11-30 风格统一】与影视播放页一致：半透明玻璃面板 + 细描边 +
+  //   弱投影，圆角 16（不再是 8 的直角卡片）。
   return Container(
     margin: const EdgeInsets.only(bottom: AppSpacing.md),
-    decoration: BoxDecoration(
-      color: AppColors.bgElevated,
-      borderRadius: BorderRadius.circular(AppRadius.md),
-      border: Border.all(color: AppColors.border),
-    ),
+    decoration: AppGlass.panelDecoration(radius: 16),
     child: child,
   );
 }
 
 Widget buildSectionTitle(String title) {
+  // 【2026-11-30 风格统一】分组标题与影视播放页的分区标题一致：
+  //   18px w700 主文字色（不再用 13px 灰字）。
   return Padding(
-    padding: const EdgeInsets.only(left: AppSpacing.md, bottom: AppSpacing.md),
+    padding: const EdgeInsets.only(left: AppSpacing.sm, bottom: AppSpacing.md),
     child: Text(
       title,
       style: TextStyle(
-        fontSize: 13,
-        fontWeight: FontWeight.w600,
-        color: AppColors.textMuted,
+        fontFamily: 'NotoSansSC',
+        fontSize: 18,
+        fontWeight: FontWeight.w700,
+        color: AppColors.textPrimary,
       ),
     ),
   );
@@ -216,9 +217,19 @@ PreferredSizeWidget buildSettingsAppBar({
   required bool isWindows,
 }) {
   return AppBar(
-    backgroundColor: AppColors.bgSurface,
+    // 【2026-11-30 风格统一】AppBar 底色与页面背景一致（不再是一块实色条）。
+    backgroundColor: AppColors.bgApp,
+    surfaceTintColor: Colors.transparent,
     elevation: 0,
-    title: Text(title),
+    title: Text(
+      title,
+      style: TextStyle(
+        fontFamily: 'NotoSansSC',
+        fontSize: 19,
+        fontWeight: FontWeight.w700,
+        color: AppColors.textPrimary,
+      ),
+    ),
     leading: isWindows
         ? IconButton(
             icon: const Icon(Icons.arrow_back),

@@ -19,6 +19,10 @@ class ExoPlayerBackend implements VideoPlayerBackend {
   @override
   bool get requiresEagerMount => false;
 
+  /// 🔍 调试浮层播放参数（转发到 video_player 的 VideoPlayerValue）。
+  @override
+  Map<String, String>? get debugPlaybackInfo => _impl.debugPlaybackInfo;
+
   @override
   BoxFit get fit => _impl.fit;
   @override
@@ -55,10 +59,10 @@ class ExoPlayerBackend implements VideoPlayerBackend {
       startAt: startAt,
       headers: headers,
       proxyMode: proxyMode,
-      // 不把 exo 参数透传给 impl：impl 里的缓冲应用走的是历史 fvp 专有的
-      // setBufferRange（该后端已移除），ExoPlayer 的缓冲已在上面经 MethodChannel
-      // 下发到原生，重复透传只会在 Android 上误用旧 API。
-      // 该「谁传谁负责」的约定保证了 Android 选各后端时缓冲设置照常生效。
+      // 不把 exo 参数透传给 impl：impl 里的缓冲应用走的是 fvp 专有的
+      // setBufferRange（fvp 后端才需要），ExoPlayer 的缓冲已在上面经 MethodChannel
+      // 下发到原生，重复透传只会在 Android 上误用 fvp API。
+      // 该「谁传谁负责」的约定同时保证了 Android 选 fvp 后端时缓冲设置照常生效。
       isLive: isLive,
       formatHint: formatHint,
     );

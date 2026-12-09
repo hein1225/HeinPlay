@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/scheduler.dart';
+
 import 'app_logger.dart';
 
 /// 桌面端（Windows / Linux）卡死诊断心跳。
@@ -50,14 +52,30 @@ class DesktopHeartbeat {
     _started = true;
 
     // HB-UI：主 isolate 心跳（同步落盘）。
+    //
+    // 🔴 2026-11-21：**记录心跳的「延迟」**。
+    //   Timer.periodic 的回调被**同步阻塞**时不会跳过，而是推迟到阻塞结束后
+    //   才执行 ⇒ 「实际执行时刻 - 计划时刻」= 主 isolate 被阻塞的时长。
+    //   之前心跳只写 tick 号，**看不出卡顿**（本轮排查「起播假死」时，
+    //   正是靠 tick=1 比计划时间晚 2 秒才确认主 isolate 被冻结）。
+    //   现在把延迟一并落盘：>300ms 即视为一次可察觉的冻结。
+    var nextDue = DateTime.now().add(const Duration(seconds: 10));
     Timer.periodic(const Duration(seconds: 10), (_) {
       _tick++;
-      AppLogger.logSync('HB-UI', 'tick=$_tick');
+      final now = DateTime.now();
+      final lagMs = now.difference(nextDue).inMilliseconds;
+      nextDue = now.add(const Duration(seconds: 10));
+      if (lagMs > 300) {
+        AppLogger.logSync('HB-UI', 'tick=$_tick 延迟=${lagMs}ms（主 isolate 曾冻结）');
+      } else {
+        AppLogger.logSync('HB-UI', 'tick=$_tick');
+      }
     });
 
     // HB-ISO：独立 isolate 心跳（写独立文件，不依赖主 isolate）。
     final hbDir = _heartbeatDir();
     if (hbDir == null) return;
+    _installFrameTimingWatch();
     try {
       Isolate.spawn(
         _isolateEntry,
@@ -67,6 +85,34 @@ class DesktopHeartbeat {
       );
     } catch (e) {
       AppLogger.logSync('HB-ISO', '启动失败: $e');
+    }
+  }
+
+  /// 🔴 2026-11-21：**卡帧探针**。
+  ///
+  /// Flutter 的 `SchedulerBinding.addTimingsCallback` 每帧给出 build / raster
+  /// 耗时。UI 冻结时，build 耗时会飙升（主 isolate 被同步任务占住 ⇒ 下一帧
+  /// 才能开始布局）。这里把 **>100ms 的帧**落盘（节流：每帧最多一条），
+  /// 这样「起播假死」发生时，日志里能直接看到是**哪一帧**开始卡的、
+  /// 卡了多久 —— 与 HB-UI 的心跳延迟互为印证。
+  ///
+  /// 用异步落盘（[AppLogger.log]）而非同步写盘，避免探针本身加剧卡顿。
+  static void _installFrameTimingWatch() {
+    try {
+      SchedulerBinding.instance.addTimingsCallback((timings) {
+        for (final t in timings) {
+          final buildMs = t.buildDuration.inMilliseconds;
+          final rasterMs = t.rasterDuration.inMilliseconds;
+          if (buildMs > 100 || rasterMs > 100) {
+            AppLogger.log(
+              'HB-FRAME',
+              '卡帧 build=${buildMs}ms raster=${rasterMs}ms',
+            );
+          }
+        }
+      });
+    } catch (e) {
+      AppLogger.logSync('HB-FRAME', '卡帧探针安装失败: $e');
     }
   }
 

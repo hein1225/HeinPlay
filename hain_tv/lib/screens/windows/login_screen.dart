@@ -311,7 +311,8 @@ class _LoginScreenState extends State<LoginScreen> {
         ),
         const SizedBox(height: AppSpacing.xs),
         Text(
-          DeviceUtils.isComputer ? '电脑版' : 'TV 版',
+          // 🔴 2026-12-09：用户要求桌面版（Windows / Linux）副标题显示「桌面版」。
+          DeviceUtils.isComputer ? '桌面版' : 'TV 版',
           style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
         ),
       ],

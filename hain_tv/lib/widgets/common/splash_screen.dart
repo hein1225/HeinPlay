@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/app_bootstrap.dart';
+import '../../services/app_mode_service.dart';
 import '../../services/app_info_service.dart';
 import '../../utils/app_logger.dart';
 import '../../services/bangumi_service.dart';
@@ -25,7 +26,7 @@ enum SplashTarget {
   /// Linux 桌面版。
   linux,
 
-  /// 手机版（竖屏与横屏平板）。
+  /// 移动版（竖屏与横屏平板）。
   mobile,
 }
 
@@ -126,27 +127,43 @@ class _SplashScreenState extends State<SplashScreen>
 
   Future<void> _initializeApp() async {
     try {
+      // 🔴 2026-11-10：载入页每一步都记日志 + 都兜硬超时。
+      //   背景：Windows 端实测启动后**永久停在载入页**（心跳正常、主 isolate 存活，
+      //   但既不进首页也不报错）。逐段审计后发现第 8/9 步（Bangumi 代理设置、
+      //   登录态判定）**完全没有超时保护**，其中任何一次网络请求挂住都会让
+      //   splash 串行 await 永久卡死 ⇒ 应用表现为「打不开」。
+      //   这里给每一步都加超时 + 落日志，任何一步卡住都能在日志里定位。
+      const stepTimeout = Duration(seconds: 12);
+      void step(String name) =>
+          AppLogger.log('Splash', '步骤完成 $name (${DateTime.now()})');
+
       // 1. 应用信息 / 平台 / 版本。
       await AppInfoService.init();
       _setProgress(0.12);
+      step('1 AppInfo');
 
       // 2. 文件日志初始化。
       await AppLogger.initialize();
       _setProgress(0.24);
+      step('2 Logger');
 
       // 3. 版本迁移与缓存清理。
       await VersionMigrationService.migrate();
       _setProgress(0.40);
+      step('3 Migrate');
 
       // 4. 旧账号模型迁移。
       await UserDataService.migrateLegacyAccount();
       _setProgress(0.52);
+      step('4 Account');
 
-      // 4.5 播放后端升级迁移（历史 fvp -> mpv）：必须早于任何播放页读取后端，
-      // 否则老用户会带着 prefs 里的历史后端名进入一个已移除该后端的版本。
+      // 4.5 播放后端升级迁移（fvp -> mpv）：必须早于任何播放页读取后端，
+      // 否则老用户会带着 prefs 里的 "fvp" 进入一个没有 fvp 的版本。
       // （migrateLegacyAccount 内部已调用一次，此处显式再调，保证即使
       //  账号迁移被重构也不会漏掉；该迁移函数本身幂等。）
-      await UserDataService.migratePlayerBackendToMpv();
+      await UserDataService.migratePlayerBackendToMpv()
+          .timeout(stepTimeout, onTimeout: () {});
+      step('4.5 BackendMigrate');
 
       // 5. 服务器测速 / 连接确认（如果用户开启自动选优）。
       final autoSelectLowLatency =
@@ -174,26 +191,49 @@ class _SplashScreenState extends State<SplashScreen>
         }
       }
       _setProgress(0.60);
+      step('5 测速');
 
       // 6. 重置首页首次进入标记，使本次启动视为“首次进入”并触发服务器同步。
-      await UserDataService.resetHomeFirstEntryCompleted();
+      await UserDataService.resetHomeFirstEntryCompleted()
+          .timeout(stepTimeout, onTimeout: () {});
       _setProgress(0.70);
+      step('6 FirstEntry');
 
       // 7. 预加载首页数据（豆瓣热门、继续观看、首次进入时同步服务器记录/收藏），
       //    让进入首页时直接展示内容，不再出现单独加载圈。
-      //    双保险超时：preload 内部已对同步/拉取各加 ~10s 硬超时，这里再兜底一层，
+      //    双保险超时：preload 内部已对同步/拉取各加 ~10s 硬超时，这里再兜一层，
       //    确保任何极端情况下 SplashScreen 都不会因首页数据而卡死、进不了首页。
       await HomeDataPreload.preload()
           .timeout(const Duration(seconds: 15), onTimeout: () => false);
       _setProgress(0.90);
+      step('7 Preload');
 
       // 8. Bangumi 代理设置加载。
-      await BangumiService.loadProxySettings().catchError((_) {});
+      // 🔴 2026-11-10：加硬超时 —— 这里原先只有 catchError（只兜异常，不兜
+      //   「永不返回」的请求），网络挂住就会把整个载入页卡死。
+      await BangumiService.loadProxySettings()
+          .timeout(stepTimeout, onTimeout: () {})
+          .catchError((_) {});
       _setProgress(0.96);
+      step('8 Bangumi');
 
       // 9. 登录状态判定。
-      final loggedIn = await UserDataService.isLoggedIn();
+      // 🔴 2026-11-10：加硬超时（同上：登录态判定也会走网络）。
+      final loggedIn = await UserDataService.isLoggedIn()
+          .timeout(stepTimeout, onTimeout: () => false);
+      // 🔴🔴🔴 2026-12-04：**必须把登录态同步到 [AppModeService]**。
+      //
+      // 【为什么】移动端首页 / 分类页 / 搜索页 / 底部导航的「游客态 vs 服务器态」
+      //   判定统一读 `AppModeService.instance.isGuest`，而它的**初始值是 true（游客）**
+      //   —— 只有显式 refresh/setGuest 才会纠正。
+      //   本工程原先没有这个调用 ⇒ 永远停在游客态 ⇒
+      //     · 首页不展示豆瓣热门等栏目（`if (!_guest)` 才渲染）；
+      //     · 首页「继续播放」不展示海报（`posterUrl: (!_guest && …) ? … : null`）；
+      //     · 分类页不展示影视分类。
+      //   ⇒ 表现就是「首页和分类页没有豆瓣数据、继续播放没有海报」。
+      AppModeService.instance.setGuest(!loggedIn);
       _setProgress(1.0);
+      step('9 Login(${loggedIn ? 'in' : 'out'})');
 
       // 等待进度条动画到达 1.0，给用户“已加载完成”的视觉反馈。
       await Future.delayed(const Duration(milliseconds: 300));
@@ -206,8 +246,10 @@ class _SplashScreenState extends State<SplashScreen>
       // 直接落到 /home 或 /login，而不会重新显示载入页、也不会重复初始化。
       AppBootstrap.markCompleted(route);
 
+      AppLogger.log('Splash', '跳转 $route');
       Navigator.of(context).pushReplacementNamed(route);
     } catch (e, s) {
+      AppLogger.log('Splash', '载入页初始化失败: $e\n$s');
       debugPrint('载入页初始化失败: $e\n$s');
       if (mounted) {
         setState(() {

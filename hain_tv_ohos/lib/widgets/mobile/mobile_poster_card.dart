@@ -91,11 +91,11 @@ class _MobilePosterCardState extends State<MobilePosterCard> {
       ),
       child: Text(
         label != null ? '$label $rate' : rate,
-        style: const TextStyle(
+        style: TextStyle(
           fontFamily: 'NotoSansSC',
           fontSize: 10,
           fontWeight: FontWeight.w700,
-          color: Colors.white,
+          color: AppColors.ratingTextColor(rate),
         ),
       ),
     );

@@ -178,7 +178,7 @@ void main() {
       // （见下一组断言）。此处保留断言，是因为 loadfile 少占一个参数位更稳，
       // 且 start 经 property 下发语义更明确（file-local option）。
       //
-      // 【历史误判，勿再重复】曾据「同批 hain_tv 手机版/TV 版 err=-4 均为 0」
+      // 【历史误判，勿再重复】曾据「同批 hain_tv 移动版/TV 版 err=-4 均为 0」
       // 推断差异来自 legacy 多传的 "-1"。该推断不成立 —— 真正的差异是
       // legacy 有 `vf remove` 而主工程没有；且 err=-4 的时间戳**早于**同一次
       // open 的 `open url=` 日志 1ms，即它发生在 loadfile **之前**。

@@ -37,7 +37,7 @@ void main() async {
   PaintingBinding.instance.imageCache
     ..maximumSizeBytes = 256 << 20
     ..maximumSize = 2000;
-  // 鸿蒙手机版显式标记为非 TV 模式，避免被误判为 TV。
+  // 鸿蒙移动版显式标记为非 TV 模式，避免被误判为 TV。
   DeviceUtils.isTvOverride = false;
 
   // 与安卓版 main.dart 对齐：在 runApp 之前完成应用信息与文件日志初始化。
@@ -64,7 +64,7 @@ void main() async {
   //
   // 鸿蒙（OHOS）没有 Android 运行时，ExoPlayer / VLC 均不可用；
   // 现仅保留 mpv（默认）与系统原生 avplayer（兜底）。
-  // 鸿蒙手机版复用 MobileApp（竖屏触屏布局），不引入桌面专属的 window_manager /
+  // 鸿蒙移动版复用 MobileApp（竖屏触屏布局），不引入桌面专属的 window_manager /
   // 便携存储 / win32 等依赖。
   runApp(const MobileApp());
 }

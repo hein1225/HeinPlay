@@ -8,6 +8,7 @@ import 'package:hain_tv/services/app_info_service.dart';
 import 'package:hain_tv/services/app_mode_service.dart';
 import 'package:hain_tv/services/cache_service.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
+import 'package:hain_tv/services/log_export_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
 import 'package:hain_tv/utils/app_logger.dart';
 import 'package:hain_tv/theme.dart';
@@ -24,10 +25,14 @@ class OtherSettingsPage extends StatefulWidget {
 class _OtherSettingsPageState extends State<OtherSettingsPage> {
   bool _windowsFullscreenAlwaysOnTop = false;
   bool _logEnabled = false;
+  /// 「播放调试信息」浮层开关（与 TV / 安卓移动版同口径，默认关闭）。
+  bool _playerDebugInfo = false;
   String _logPath = '';
   HttpServer? _logServer;
   String? _logDownloadUrl;
   String _appVersion = '';
+  /// 导出中，防重复点击（系统选择器拉起后按钮仍可点）。
+  bool _exporting = false;
 
   @override
   void initState() {
@@ -45,6 +50,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
     final windowsFullscreenAlwaysOnTop =
         await UserDataService.getWindowsFullscreenAlwaysOnTop();
     final logEnabled = await UserDataService.getLogEnabled();
+    final playerDebugInfo = await UserDataService.getPlayerDebugInfo();
     String logPath = '';
     if (logEnabled) {
       await AppLogger.initialize();
@@ -55,6 +61,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
     setState(() {
       _windowsFullscreenAlwaysOnTop = windowsFullscreenAlwaysOnTop;
       _logEnabled = logEnabled;
+      _playerDebugInfo = playerDebugInfo;
       _logPath = logPath;
       _appVersion = appVersion;
     });
@@ -66,6 +73,12 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
   Future<void> _setWindowsFullscreenAlwaysOnTop(bool value) async {
     await UserDataService.setWindowsFullscreenAlwaysOnTop(value);
     setState(() => _windowsFullscreenAlwaysOnTop = value);
+  }
+
+  Future<void> _setPlayerDebugInfo(bool value) async {
+    await UserDataService.savePlayerDebugInfo(value);
+    if (!mounted) return;
+    setState(() => _playerDebugInfo = value);
   }
 
   Future<void> _setLogEnabled(bool value) async {
@@ -83,6 +96,40 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
       if (!value) {
         showSettingsSnackBar(context, '日志已关闭');
       }
+    }
+  }
+
+  /// 导出日志到用户选定的文件夹（鸿蒙专属）。
+  ///
+  /// 日志本身写在 `getExternalStorageDirectory()/app_logs/`，鸿蒙文件管理器
+  /// 不给三方应用直接写入**其它**目录的权限，因此走系统
+  /// `DocumentViewPicker.save()`：用户自己挑「下载 / 文档 / 自建目录」，
+  /// 原生侧再把日志复制到该 URI。取消选择不算失败，不弹红条。
+  Future<void> _exportLog() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      // 先把内存里排队待写的日志刷进文件，否则导出的内容会缺最后几行。
+      await AppLogger.flush();
+      final srcPath = AppLogger.logFilePath;
+      final result = await LogExportService.export(srcPath: srcPath);
+      if (!mounted) return;
+      if (result.ok) {
+        showSettingsSnackBar(
+          context,
+          '日志已导出，可在文件管理器的目标文件夹中找到',
+          duration: const Duration(seconds: 3),
+        );
+      } else if (!result.cancelled) {
+        showSettingsSnackBar(
+          context,
+          result.message,
+          backgroundColor: AppColors.error,
+          duration: const Duration(seconds: 3),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
@@ -216,6 +263,16 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
             ),
             const SizedBox(height: AppSpacing.lg),
           ],
+          // 🔍「播放调试信息」浮层（鸿蒙移动版已实现；与 TV / 安卓移动版同口径）
+          buildSwitchTile(
+            context: context,
+            title: '播放调试信息',
+            subtitle: '播放时在画面右上角显示网络参数（分片请求数/回源次数/预取命中/速率），'
+                '用于排查播放问题；默认关闭',
+            value: _playerDebugInfo,
+            onChanged: _setPlayerDebugInfo,
+          ),
+          const SizedBox(height: AppSpacing.lg),
           buildSectionTitle('日志与调试'),
           _buildLogCard(),
           if (DeviceUtils.isComputer) ...[
@@ -277,6 +334,26 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
                       color: AppColors.textMuted,
                     ),
                   ),
+                  // 鸿蒙手机：日志在应用外部目录，系统文件管理器不给三方应用
+                  // 写入其它目录的权限，故提供「导出到其它文件夹」入口——
+                  // 弹系统保存选择器，用户自己挑下载/文档/自建目录。
+                  if (LogExportService.isSupported) ...[
+                    const SizedBox(height: AppSpacing.sm),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _exporting ? null : _exportLog,
+                        icon: _exporting
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.save_alt, size: 18),
+                        label: Text(_exporting ? '正在导出…' : '导出到其它文件夹'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

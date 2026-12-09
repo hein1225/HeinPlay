@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 
 import 'm3u8_ad_filter.dart';
@@ -453,6 +454,11 @@ class LocalM3u8Proxy {
         _log('Prime: 预热失败 status=${resp.statusCode} $cdnUrl');
         return null;
       }
+      // ⚠️ 2026-12-03：预热缓存**不剥**伪装前缀。
+      //   预热同时服务「明文分片」与「AES 密文分片」两条路径，而密文剥离
+      //   无从判断（不应在密文上找 TS 栅格）。剥离统一由
+      //   `_proxySegment` 的分片出口按内容判定后执行 —— 只有那里确切知道
+      //   手里是明文还是密文。
       return resp.bodyBytes;
     } catch (e) {
       _log('Prime: 预热异常 $cdnUrl: $e');
@@ -513,7 +519,11 @@ class LocalM3u8Proxy {
         continue;
       }
       if (t.startsWith('#')) continue;
-      if (t.contains('/segment?url=')) {
+      // 🔴 2026-12-03：主形态改为 `/s/<base64url>.ts`，判据必须同时认新旧，
+      //   否则重写生效后分片表收集为空 ⇒ 预热/预取整源失效。
+      final isProxySeg = (t.contains('/s/') && t.endsWith('.ts')) ||
+          t.contains('/segment?url=');
+      if (isProxySeg) {
         final cdn = _realUrlOfProxySegment(t);
         if (cdn != null) {
           urls.add(cdn);
@@ -539,6 +549,11 @@ class LocalM3u8Proxy {
 
   /// 把 `$baseUrl/segment?url=<encoded CDN>` 还原为原始 CDN 绝对地址。
   static String? _realUrlOfProxySegment(String line) {
+    // 🔴 2026-12-03：先按统一入口解析（`/s/<b64>.ts` 主形态 + 两种旧形态）。
+    if (line.contains('/s/') || line.contains('/segment')) {
+      final v = extractCdnUrlFromProxyUrl(line);
+      if (v.isNotEmpty) return v;
+    }
     final idx = line.indexOf('url=');
     if (idx < 0) return line.startsWith('http') ? line : null;
     var v = line.substring(idx + 4);
@@ -942,6 +957,10 @@ class LocalM3u8Proxy {
     String extra = '',
   }) async {
     // 🔴 关键一步：在**明文整段**上做 PTS 归一化
+    //
+    // ⚠️ 2026-12-03：**AES/明文出口刻意不做「伪装容器前缀剥离」**。
+    //   原因同主工程：剥离会让明文变短，而播放器 Range 是按 HEAD 声明的
+    //   Content-Length 算的 ⇒ 坐标必然错位。剥离统一放在分片取回处。
     var payload = plain;
     final delta = await _deltaFor(targetUrl, plain);
     if (delta != 0) {
@@ -1108,7 +1127,10 @@ class LocalM3u8Proxy {
 
       if (path == '/playlist.m3u8') {
         await _servePlaylist(request, isHead: method == 'HEAD');
-      } else if (path == '/segment') {
+      } else if (path.startsWith('/s/') ||
+          path == '/segment' ||
+          path == '/segment.ts') {
+        // 🔴 2026-12-03：`/s/<base64url>.ts` 是主路径（见 [encodeBase64Url]）。
         await _proxySegment(request, isHead: method == 'HEAD');
       } else {
         request.response
@@ -1165,8 +1187,13 @@ class LocalM3u8Proxy {
   }
 
   Future<void> _proxySegment(HttpRequest request, {bool isHead = false}) async {
-    final urlParam = request.uri.queryParameters['url'];
-    if (urlParam == null || urlParam.isEmpty) {
+    // 🔴 2026-12-03：优先从 `/s/<base64url>.ts` 路径解出 CDN 地址（主形态）；
+    //   旧形态 `/segment?url=` 仍兼容。
+    var urlParam = extractCdnUrlFromProxyUrl('${request.requestedUri}');
+    if (urlParam.isEmpty) {
+      urlParam = request.uri.queryParameters['url'] ?? '';
+    }
+    if (urlParam.isEmpty) {
       request.response
         ..statusCode = HttpStatus.badRequest
         ..write('Missing url')
@@ -1179,13 +1206,28 @@ class LocalM3u8Proxy {
 
     // 🔴🔴 2026-10-12 移植鸿蒙方案：AES-128 分片走「代理解密」专用路径。
     //
-    // 由 `rewriteToLocalProxy` 在分片 URL 上注入 `&decrypt=aes128&key=&iv=`。
+    // 由 `rewriteToLocalProxy` 把解密参数写进**路径**：
+    //   新形态 `/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`（主）
+    //   旧形态 `?decrypt=aes128&key=&iv=`（仍兼容，但已不再生成）
+    //   原因：query 会破坏 ffmpeg `av_match_ext` 取到的扩展名（见 `_proxyAesUrl`）。
     // 代理取 key → 解密整段 → 在**明文**上归一化 PTS → 把**明文**吐给播放器。
     //
     // 【为什么必须这样】PTS 编码在密文内部。若只解密来「读」而把密文原样转发，
     //   则改字节这一步必然失败（在密文上读 PTS 恒 null）——
     //   这正是我上一轮的实测日志 `reason=no-pts-before before=nullms` ×50，
     //   50/50 全部回退、零次平移成功。鸿蒙的解法是让播放器根本不接触密文。
+    final pathKey =
+        extractDecryptParamsFromProxyPath('${request.requestedUri}');
+    if (pathKey.$1 != null && pathKey.$2 != null) {
+      await _proxyDecryptedSegment(
+        request,
+        isHead: isHead,
+        targetUrl: targetUrl,
+        keyUri: pathKey.$1!,
+        iv: _hexToBytes(pathKey.$2!),
+      );
+      return;
+    }
     final decryptParam = request.uri.queryParameters['decrypt'];
     final keyParam = request.uri.queryParameters['key'];
     final ivParam = request.uri.queryParameters['iv'];
@@ -1327,6 +1369,48 @@ class LocalM3u8Proxy {
             await out.close();
             return;
           }
+          // 🔴🔴🔴 2026-12-03：**伪装容器分片**（图片扩展名里塞 TS 栅格）。
+          //
+          //   【真机实锤：Windows 2026-12-03 日志，源 play.ly166.com:65】
+          //     分片 URL 是 `indexXXX.png`、上游 `content-type: image/png`，
+          //     实际内容 = 181 字节完整 PNG（IEND 结束）+ 188 对齐 TS 栅格。
+          //     mpv 的 ffmpeg hls demuxer **按内容探测**选 demuxer ⇒ 判成 PNG
+          //     ⇒ 用 png 解码器解 TS ⇒ `treating it as fatal error`
+          //     ⇒ mpv 把 position 写成 duration、`eof-reached` 置位
+          //     ⇒ 报 `dur=95444038`（≈2^33/90000，MPEG-TS 33 位 PTS 回绕周期）
+          //     ⇒ 用户所见「总时长不对、无法快进」。
+          //     同一源 vlc 后端正常（VLC 不做内容探测）。
+          //
+          //   【为什么必须放在这里】`_looksLikeTsSegment` 只认 `.ts/.m2ts/.mts`
+          //     后缀，`.png` 直接判 false ⇒ 走下面的流式转发 ⇒ 带 PNG 头的字节
+          //     原样吐给播放器 ⇒ 必炸。故必须补一条「图片后缀 ⇒ 缓冲 + 剥离」。
+          //     不能改成「所有分片都缓冲」：那会把当前零开销的流式路径也变成
+          //     整段缓冲，属净负面改动。
+          final maybeDisguised = _looksLikeImageSegment(targetUrl);
+          if (maybeDisguised) {
+            final body = await streamed.stream.toBytes();
+            final stripped = stripDisguisedContainerPrefix(body);
+            if (stripped.length != body.length) {
+              _log('Proxy: 剥掉伪装容器前缀 ${body.length} → '
+                  '${stripped.length} bytes（PNG/JPEG 头 + TS 负载） $targetUrl');
+              out.headers.contentType = ContentType('video', 'mp2t');
+            }
+            // 剥完是纯 TS ⇒ 与 `.ts` 分片走同一套 PTS 归一化，否则这类源
+            // 仍然只有「fake ts 后缀」的分片被平移、图片后缀的不被平移，
+            // 时间轴会一半归一化一半不平移（比完全不平移更糟）。
+            var payload = stripped;
+            if (_ptsNormalize && _segMeta.isNotEmpty) {
+              final delta = await _deltaFor(targetUrl, stripped);
+              if (delta != 0) {
+                payload = await _applyPtsShift(targetUrl, stripped, delta);
+                out.headers.set('X-Pts-Shift', delta.toString());
+              }
+            }
+            out.headers.set('Content-Length', payload.length.toString());
+            out.add(payload);
+            await out.close();
+            return;
+          }
           // 非 TS 或未启用归一化：保持流式转发（历史行为）。
           final len = streamed.contentLength;
           if (len != null) out.headers.set('Content-Length', len.toString());
@@ -1375,6 +1459,26 @@ class LocalM3u8Proxy {
         path.endsWith('.m2ts') ||
         path.endsWith('.mts') ||
         path.contains('/ts/');
+  }
+
+  /// 🔴🔴 2026-12-03：判断分片 URL 是否是**图片扩展名的伪装分片**。
+  ///
+  /// 部分源（实测 `play.ly166.com:65`）把 TS 栅格塞在 `.png` 文件里：
+  /// 前 181 字节是完整 PNG，其后是 188 对齐的 TS 包。ffmpeg 的 hls demuxer
+  /// 按内容探测会判成 PNG ⇒ mpv 用 png 解码器解 TS ⇒ 时长爆成 PTS 回绕周期。
+  ///
+  /// ⚠️ 只做**保守判定**：仅后缀为常见图片格式时返回 true。
+  ///   真正的剥离由 [stripDisguisedContainerPrefix] 做内容级校验
+  ///   （必须有合法 TS 栅格才剥，否则原样返回），故此处的宽判不会误伤真图片。
+  static bool _looksLikeImageSegment(String url) {
+    final u = url.toLowerCase();
+    final path = u.split('?').first;
+    return path.endsWith('.png') ||
+        path.endsWith('.jpg') ||
+        path.endsWith('.jpeg') ||
+        path.endsWith('.gif') ||
+        path.endsWith('.webp') ||
+        path.endsWith('.bmp');
   }
 
   static bool _isM3u8ContentType(String? contentType) {
@@ -1548,15 +1652,23 @@ class LocalM3u8Proxy {
       if (trimmed.isNotEmpty &&
           !trimmed.startsWith('#') &&
           !trimmed.startsWith('data:')) {
-        var proxySeg = _proxyUrl(proxyBaseUrl, trimmed);
-        // 当前分片处于 AES-128 加密区间 → 注入解密参数
+        // 🔴🔴🔴 2026-12-04：解密参数必须**进路径**（`_proxyAesUrl`），
+        //   绝不能拼在 query 里 —— query 会让 ffmpeg 的 `av_match_ext` 取到
+        //   `"ts&decrypt=aes128&…"` 这种扩展名 ⇒ mpegts demuxer 匹配不上 ⇒ 播不了。
+        final String proxySeg;
         if (activeAesKeyUri != null) {
           final ivHex = activeAesIv != null
               ? _bytesToHex(activeAesIv)
               : _bytesToHex(_ivFromSeq(mediaSequence + segEmitIndex));
-          proxySeg +=
-              '&decrypt=aes128&key=${Uri.encodeComponent(activeAesKeyUri)}&iv=$ivHex';
+          proxySeg = _proxyAesUrl(
+            proxyBaseUrl,
+            trimmed,
+            activeAesKeyUri,
+            ivHex,
+          );
           segEmitIndex++;
+        } else {
+          proxySeg = _proxyUrl(proxyBaseUrl, trimmed);
         }
         result.add(proxySeg);
         continue;
@@ -1601,13 +1713,128 @@ class LocalM3u8Proxy {
     });
   }
 
+  /// 🔴🔴🔴 2026-12-03：base64url 编码（RFC 4648 §5，去掉 `=` padding）。
+  ///
+  /// 【为什么必须用它 —— 「总时长仍然不对」的真凶】
+  ///   ffmpeg 选 demuxer 靠 `av_match_ext()`（libavformat/format.c）：
+  ///       ext = strrchr(filename, '.');   // ★ 整条字符串的**最后一个字面点**
+  ///   `strrchr` **不做 URL 解析**；`hls.c` 的 `read_data()` 正是拿分片 URL
+  ///   这么调 `av_probe_input_buffer`。
+  ///   ⇒ 旧 URL `…/segment?url=https%3A%2F%2F…%2FindexXXX.png` 的最后一个点
+  ///     在 query 里的 `.png` ⇒ ext = "png" ⇒ image2 demuxer
+  ///     ⇒ **把干净的 TS 又按 PNG 解**。
+  ///   2026-12-03 实证：剥离伪装前缀后字节已是 188 对齐纯 TS、
+  ///   `lavf` 报错消失，**但 `dur` 仍一字不差 = 95444038**
+  ///   ⇒ duration 不由内容决定，而由 demuxer 选择决定。
+  ///
+  ///   ⚠️ 两个已验证无效的改法：① `/segment`→`/segment.ts`（点仍在 query）；
+  ///      ② `/s.ts?u=<b64>`（ext 变成 `"ts?u=…"`）。
+  ///   ⇒ **扩展名必须在整条 URL 最末尾，中途不能有字面点**。
+  ///   base64url 字符集 `A-Za-z0-9-_` 无点 ⇒ `/s/<b64>.ts` 稳定命中 mpegts。
+  static String encodeBase64Url(String plain) {
+    final b64 = base64Url.encode(utf8.encode(plain));
+    return b64.replaceAll('=', '');
+  }
+
+  /// base64url 解码（容忍缺失 padding；非法输入返回空串）。
+  static String decodeBase64Url(String encoded) {
+    if (encoded.isEmpty) return '';
+    try {
+      var s = encoded.replaceAll('-', '+').replaceAll('_', '/');
+      while (s.length % 4 != 0) {
+        s += '=';
+      }
+      return utf8.decode(base64.decode(s), allowMalformed: true);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 🔴 2026-12-04：从代理分片路径解出 AES 解密参数（key URI + IV）。
+  ///
+  /// 新形态：`/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+  ///   ⇒ (原始 key URI, 十六进制 IV)；不匹配返回 (null, null)。
+  static (String?, String?) extractDecryptParamsFromProxyPath(String proxyUrl) {
+    try {
+      final path = Uri.parse(proxyUrl).path;
+      final m = RegExp(
+        r'^/s/[A-Za-z0-9_-]+/d/([A-Za-z0-9_-]+)/([0-9a-fA-F]+)\.ts$',
+      ).firstMatch(path);
+      if (m == null) return (null, null);
+      final keyUri = decodeBase64Url(m.group(1)!);
+      if (keyUri.isEmpty) return (null, null);
+      return (keyUri, m.group(2)!);
+    } catch (_) {
+      return (null, null);
+    }
+  }
+
+  /// 从代理分片 URL 解出 CDN 原始地址（纯函数；主/兼容形态都认）。
+  static String extractCdnUrlFromProxyUrl(String proxyUrl) {
+    try {
+      final uri = Uri.parse(proxyUrl);
+      final path = uri.path;
+      // 🔴🔴🔴 2026-12-04：AES 形态 `/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+      //   与普通形态 `/s/<cdnB64>.ts` 都要认（解密参数已从 query 搬进路径）。
+      final m =
+          RegExp(r'^/s/([A-Za-z0-9_-]+)(?:/d/[A-Za-z0-9_-]+/[0-9a-fA-F]+)?\.ts$')
+              .firstMatch(path);
+      if (m != null) {
+        final d = decodeBase64Url(m.group(1)!);
+        if (d.isNotEmpty) return d;
+      }
+      final u = uri.queryParameters['u'];
+      if (u != null && u.isNotEmpty) {
+        final d = decodeBase64Url(u);
+        if (d.isNotEmpty) return d;
+      }
+      final legacy = uri.queryParameters['url'];
+      if (legacy != null && legacy.isNotEmpty) return legacy;
+      return '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static String _proxyUrl(String proxyBaseUrl, String originalUrl) {
     if (originalUrl.startsWith('http://') ||
         originalUrl.startsWith('https://')) {
-      return '$proxyBaseUrl/segment?url=${Uri.encodeComponent(originalUrl)}';
+      // 🔴 2026-12-03：主形态 `/s/<base64url>.ts`（扩展名必须在最末尾）。
+      return '$proxyBaseUrl/s/${encodeBase64Url(originalUrl)}.ts';
     }
     return originalUrl;
   }
+
+  /// 🔴🔴🔴 2026-12-04：AES-128 分片 URL（解密参数**进路径**，不进 query）。
+  ///
+  /// 【为什么必须搬进路径】
+  ///   ffmpeg 选 demuxer 靠 `av_match_ext()`：`ext = strrchr(filename, '.')`，
+  ///   取整条字符串**最后一个字面点**，不做 URL 解析。
+  ///   旧形态 `/s/<b64>.ts&decrypt=aes128&key=…&iv=…`
+  ///   ⇒ 最后一个点在 `.ts&decrypt…` 之前 ⇒ ext = "ts&decrypt=aes128&key=…"
+  ///   ⇒ **匹配不到 mpegts** ⇒ mpv 播 AES 源必然失败（与鸿蒙 2026-12-04 同构缺陷）。
+  ///   而 ffmpeg 的 hls demuxer 会把分片 URL 原样交给 `av_probe_input_buffer`，
+  ///   所以扩展名必须是整条 URL 的最后一段。
+  ///
+  /// 新形态：`/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+  ///   · cdnB64 / keyB64 用 base64url（无点）⇒ 路径中无字面点
+  ///   · 末尾固定 `.ts` ⇒ ext = "ts" ⇒ 稳定命中 mpegts
+  ///   · keyB64 解出原始 key URI，代理侧据此取 key 并解密
+  static String _proxyAesUrl(
+    String proxyBaseUrl,
+    String originalUrl,
+    String keyUri,
+    String ivHex,
+  ) {
+    return '$proxyBaseUrl/s/${encodeBase64Url(originalUrl)}'
+        '/d/${encodeBase64Url(keyUri)}/$ivHex.ts';
+  }
+
+  // ---- 测试入口（仅测试可见） ----
+
+  @visibleForTesting
+  static String proxyUrlForTest(String proxyBaseUrl, String originalUrl) =>
+      _proxyUrl(proxyBaseUrl, originalUrl);
 
   /// 十六进制串 → 字节。奇数长度按左补 0 处理（宽容但不会越界）。
   static Uint8List _hexToBytes(String hex) {

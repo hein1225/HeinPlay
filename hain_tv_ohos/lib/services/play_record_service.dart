@@ -535,6 +535,27 @@ class PlayRecordService {
   }
 
   /// 并发为所有记录匹配豆瓣海报，单条超时 6 秒，避免阻塞 UI。
+  ///
+  /// 🔴🔴 2026-12-01：**整体预算封顶**（3 秒），避免拖慢启动。
+  ///
+  /// 【真机实锤：hilog 2026-12-01 12:34（真机 20:32~20:34）】
+  ///   日志出现两次 `通过标题搜索豆瓣海报失败: TimeoutException after 0:00:05`。
+  ///   该调用位于**播放记录加载链路**上（[_loadMergedRecords] → 本方法），
+  ///   而播放记录是启动后第一批要显示的数据 ⇒ 豆瓣海报一慢，启动就跟着慢。
+  ///
+  /// 【为什么原来会慢到 5 秒】
+  ///   两条路径都可能慢：
+  ///   ① 走 `doubanId` 查详情 —— 5s 超时；
+  ///   ② 无 doubanId 时**按标题搜索** —— 又一次 5s 超时。
+  ///   而 `_enrichAllWithDoubanPosters` 里每条记录各自 6s，
+  ///   记录多时整体等待随之放大（`Future.wait` 等的是**最慢**那条）。
+  ///
+  /// 【修法】
+  ///   · 单条超时从 6s 降到 4s；
+  ///   · 整批再套一个 **3 秒**的总预算 ⇒ 无论多少条记录，
+  ///     播放记录最多等 3 秒，绝不会因为豆瓣而卡住启动；
+  ///   · 预算耗尽时**返回原记录**（保留原海报），
+  ///     豆瓣匹配退化为「锦上添花」而不是「必须等」。
   static Future<List<models.PlayRecord>> _enrichAllWithDoubanPosters(
     List<models.PlayRecord> records,
   ) async {
@@ -546,12 +567,18 @@ class PlayRecordService {
       try {
         return await _enrichWithDoubanPoster(
           record,
-        ).timeout(const Duration(seconds: 6));
+        ).timeout(const Duration(seconds: 4));
       } catch (e) {
         return record;
       }
     }).toList();
-    return await Future.wait(futures);
+    try {
+      return await Future.wait(futures).timeout(const Duration(seconds: 3));
+    } catch (e) {
+      // 整体预算耗尽 ⇒ 直接返回**原始记录**（原海报已在 record.cover 里）。
+      debugPrint('豆瓣海报批量匹配超时（3s 预算），返回原始记录: $e');
+      return records;
+    }
   }
 
   /// 删除多条播放记录（本地 + 远程）。

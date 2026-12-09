@@ -358,7 +358,7 @@ HAP 内主要原生库（实测 `unzip -l`）：
 
 ### 待补齐的权限（问题 4 详情）
 
-安卓手机版声明的权限：
+安卓移动版声明的权限：
 
 ```
 INTERNET / ACCESS_NETWORK_STATE / REQUEST_INSTALL_PACKAGES
@@ -420,7 +420,7 @@ flutter build hap --debug -t lib/main_ohos.dart
 | `scripts/env_ohos_linux.sh` | 载入可写工具链 + 全部环境变量与补丁 |
 | `scripts/gen_ohos_signature.sh` | 一键生成 Linux 可用的签名材料 |
 | `scripts/gen_sign_material.js` | 生成 hvigor 口令加密材料（算法实现） |
-| `scripts/sync_ohos_icons.sh` | 从安卓手机版同步图标到鸿蒙工程 |
+| `scripts/sync_ohos_icons.sh` | 从安卓移动版同步图标到鸿蒙工程 |
 | `ohos/build-profile.json5` | 签名配置（已改为工程内相对路径） |
 | `ohos/entry/src/main/module.json5` | 设备类型、权限、Ability 声明 |
 | `ohos/signature/` | 签名材料（含调试私钥，勿提交到公开仓库） |

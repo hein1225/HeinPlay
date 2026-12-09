@@ -98,7 +98,14 @@ unset _fvp_bp
 # 并在 oh-package.json5 声明 file: 依赖。同理 fvp 补丁，必须脚本化 ——
 # pub-cache 内的改动会因 `flutter pub get` / 清缓存而丢失。
 SB_PLUGIN="$PUB_CACHE/hosted/pub.flutter-io.cn/screen_brightness_ohos-2.1.4/ohos"
-if [ -d "$SB_PLUGIN" ]; then
+# 🔴 2026-12-02：插件也可能落在**默认 PUB_CACHE**（/root/.pub-cache）——
+#   `flutter pub get` 有时会用系统默认缓存而非 team 缓存（本次构建即如此），
+#   ⇒ 两个位置都要打补丁，否则 ArkTS 编译报 10505001。
+for SB_PLUGIN in \
+  "$PUB_CACHE/hosted/pub.flutter-io.cn/screen_brightness_ohos-2.1.4/ohos" \
+  "$HOME/../.pub-cache/hosted/pub.dev/screen_brightness_ohos-2.1.4/ohos" \
+  "/root/.pub-cache/hosted/pub.dev/screen_brightness_ohos-2.1.4/ohos" ; do
+  [ -d "$SB_PLUGIN" ] || continue
   # flutter_ohos 的 HAR 源：用工程 oh_modules 里 ohpm 已装好的那份。
   _fo_src=""
   for _d in "$HEINPLAY_WS"/hain_tv_ohos/ohos/oh_modules/.ohpm/@ohos+flutter_ohos@*/oh_modules/@ohos/flutter_ohos; do
@@ -106,14 +113,20 @@ if [ -d "$SB_PLUGIN" ]; then
   done
   if [ -n "$_fo_src" ]; then
     mkdir -p "$SB_PLUGIN/oh_modules/@ohos" 2>/dev/null || true
-    ln -sfn "$_fo_src" "$SB_PLUGIN/oh_modules/@ohos/flutter_ohos" 2>/dev/null || true
+    # 🔴 2026-12-02：必须用**复制**而不是软链。
+    #   软链 + `file:./oh_modules/...` 依赖声明 ⇒ ohpm install 报
+    #   `00625004 SymLink Dir Failed / 00613001 Symlink Path Error:
+    #    path is the same as the source path`（源与目标同一路径）。
+    #   复制一份实体目录给插件，ohpm 与 ArkTS 编译器都能正常解析。
+    rm -rf "$SB_PLUGIN/oh_modules/@ohos/flutter_ohos" 2>/dev/null || true
+    cp -r "$_fo_src" "$SB_PLUGIN/oh_modules/@ohos/flutter_ohos" 2>/dev/null || true
     # 声明依赖（若尚未声明）
     if ! grep -q '@ohos/flutter_ohos' "$SB_PLUGIN/oh-package.json5" 2>/dev/null; then
       sed -i 's#"dependencies": {}#"dependencies": {\n    "@ohos/flutter_ohos": "file:./oh_modules/@ohos/flutter_ohos"\n  }#' \
         "$SB_PLUGIN/oh-package.json5" 2>/dev/null || true
     fi
   fi
-fi
+done
 unset SB_PLUGIN _fo_src _d
 
 mkdir -p "$HOME" "$OHPM_HOME" "$HVIGOR_HOME" 2>/dev/null || true

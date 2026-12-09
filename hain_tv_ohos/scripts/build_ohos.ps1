@@ -3,7 +3,7 @@
 # 鸿蒙（HarmonyOS NEXT）独立构建脚本（目标：HAP 安装包）
 # ============================================================================
 # 工程：hain_tv_ohos\ —— 仓库根下与主工程 hain_tv\ 平级的独立 Flutter 工程，
-#       唯一用途是构建鸿蒙 HAP（手机版形态，播放后端 fvp-only）。
+#       唯一用途是构建鸿蒙 HAP（移动版形态，播放后端 fvp-only）。
 #
 # 为什么必须独立：
 #   鸿蒙需要**专用 Flutter SDK**（OpenHarmony 移植版 flutter_flutter，官方 Flutter

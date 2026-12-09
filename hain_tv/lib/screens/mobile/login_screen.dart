@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:hain_tv/services/app_mode_service.dart';
 import 'package:hain_tv/services/home_data_preload.dart';
 import 'package:hain_tv/services/lunatv_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/common/tech_loading_indicator.dart';
-import 'package:hain_tv/widgets/common/hidden_scrollbar.dart';
 
 class MobileLoginScreen extends StatefulWidget {
   const MobileLoginScreen({super.key});
@@ -99,6 +99,9 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
       // 登录页入口不经过 SplashScreen，首页“首次进入”标记不会被重置；
       // 此处主动从服务器同步播放记录与收藏夹到本地缓存，并据此处理标记，
       // 确保登录后首页能加载“继续观看/播放记录/收藏夹”。
+      // 切到服务器态：首页/分类页据此刷新出海报与影视分类。
+      // 🔴 2026-10-31 上架整改（登录页已不再是进入应用的必经之路，仅供主动登录）。
+      await AppModeService.instance.refresh();
       final synced = await HomeDataPreload.syncAllUserData();
       // 清除可能残留的上一次预加载数据，避免首页直接消费旧账号/旧会话快照；
       // 无残留时首页会走自身 _loadData 兜底，用当前账号的本地缓存渲染。
@@ -141,45 +144,69 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
                 ),
               ),
             ),
-            Center(
-              child: HiddenScrollbar(
-                child: SingleChildScrollView(
-                padding: const EdgeInsets.all(AppSpacing.xl),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildLogo(),
-                      const SizedBox(height: AppSpacing.xl),
-                      _buildForm(),
-                      const SizedBox(height: AppSpacing.lg),
-                      _buildLoginButton(),
-                      if (_error != null) ...[
-                        const SizedBox(height: AppSpacing.md),
-                        Text(
-                          _error!,
-                          style: TextStyle(
-                            color: AppColors.primary,
-                            fontSize: 14,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                      const SizedBox(height: AppSpacing.lg),
-                      Text(
-                        '后续可在“我的-设置”中补充或修改服务器地址。',
-                        style: TextStyle(
-                          color: AppColors.textMuted,
-                          fontSize: 13,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
+            // 🔴 2026-12-03：移动版登录页显示修正。
+            //
+            // 原实现 `Center > SingleChildScrollView`：内容比视口高时（横屏、
+            // 键盘弹出、鸿蒙小折叠屏）顶部会被裁掉，且 `Center` 不随滚动上移，
+            // 表现为「Logo 被状态栏压住 / 输入框点不到」。
+            //
+            // 改为 LayoutBuilder + 最小高度约束 + 可滚动：
+            //   · 内容能放下时 → 垂直/水平居中（保持原视觉）
+            //   · 内容放不下时 → 从顶部开始滚动到任意一项，不再裁切
+            // 底部额外留出键盘高度（viewInsets），避免密码框被软键盘盖住。
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final insets = MediaQuery.viewInsetsOf(context).bottom;
+                return SingleChildScrollView(
+                  padding: EdgeInsets.only(
+                    left: AppSpacing.xl,
+                    right: AppSpacing.xl,
+                    top: AppSpacing.xl,
+                    bottom: AppSpacing.xl + insets,
                   ),
-                ),
-                ),
-              ),
+                  child: ConstrainedBox(
+                    // 减掉上下 padding，让「能放下时」仍然精准居中
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight - AppSpacing.xl * 2,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 420),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildLogo(),
+                            const SizedBox(height: AppSpacing.xl),
+                            _buildForm(),
+                            const SizedBox(height: AppSpacing.lg),
+                            _buildLoginButton(),
+                            if (_error != null) ...[
+                              const SizedBox(height: AppSpacing.md),
+                              Text(
+                                _error!,
+                                style: TextStyle(
+                                  color: AppColors.primary,
+                                  fontSize: 14,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                            const SizedBox(height: AppSpacing.lg),
+                            Text(
+                              '后续可在“我的-设置”中补充或修改服务器地址。',
+                              style: TextStyle(
+                                color: AppColors.textMuted,
+                                fontSize: 13,
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -214,7 +241,9 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
         ),
         const SizedBox(height: AppSpacing.xs),
         Text(
-          '手机版',
+          // 🔴 2026-12-09：登录页副标题为「移动版」
+          //   （2026-12-08 曾误改为「移动版」，用户纠正回「移动版」）。
+          '移动版',
           style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
         ),
       ],
@@ -252,7 +281,7 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
         _buildInputField(
           controller: _usernameController,
           label: '用户名',
-          hint: 'LunaTV 登录用户名',
+          hint: '用户名',
           icon: Icons.person_outline,
           textInputAction: TextInputAction.next,
         ),
@@ -260,7 +289,7 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
         _buildInputField(
           controller: _passwordController,
           label: '密码',
-          hint: 'LunaTV 登录密码',
+          hint: '密码',
           icon: Icons.lock_outline,
           obscureText: _obscurePassword,
           textInputAction: TextInputAction.done,

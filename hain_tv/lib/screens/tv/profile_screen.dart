@@ -400,7 +400,7 @@ class ProfileScreenState extends State<ProfileScreen> {
           ),
           const SizedBox(height: AppSpacing.sm),
           Text(
-            '海因影视是一款基于 Flutter 开发的跨平台影视应用，TV 版支持多源播放、豆瓣数据展示等功能。手机版与 Windows 版本可前往下方开源仓库下载。',
+            '海因影视是一款基于 Flutter 开发的跨平台影视应用，共 5 个版本：鸿蒙移动版、安卓移动版、安卓 TV 版、安卓 TVLegacy 版、桌面版（Windows / Linux）。各版本均支持多源播放与豆瓣数据展示，可前往下方开源仓库下载。',
             style: TextStyle(
               fontSize: 13,
               color: AppColors.textSecondary,

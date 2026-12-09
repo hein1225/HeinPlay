@@ -14,8 +14,8 @@ const _defaultUserAgent =
     ' (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
 
 /// 缓冲窗口的适用判据：本文件服务的后端是 ExoPlayer（Android）。
-/// 🔴 2026-10-16：历史 fvp 后端已全平台摘除，原先的双路径判据（老后端走
-/// setBufferRange、ExoPlayer 走 ExoPlayerBufferConfig）随之失效，现仅由 ExoPlayerBufferConfig
+/// 🔴 2026-10-16：fvp 已全平台摘除，原先「fvp 走 setBufferRange、ExoPlayer 走
+/// ExoPlayerBufferConfig」的双路径判据随之失效，现仅由 ExoPlayerBufferConfig
 /// 经 MethodChannel 下发。mpv 后端的缓冲档位由 MpvBackend 换算成 cacheSecs 下发。
 
 Map<String, String> _refererFor(String url) {
@@ -45,7 +45,7 @@ bool _isLocalProxyUrl(String url) {
 ///
 /// 仅 ExoPlayer 后端（Android 的 video_player_android）会由原生插件剥离
 /// x-heinplay-proxy-url 并解析为 OkHttp 代理，因此该平台需保留；
-/// 其余平台或后端（如 vlc）不解析该键，丢弃避免泄漏到上游请求。
+/// 其余平台或后端（fvp/libmdk、vlc）不解析该键，丢弃避免泄漏到上游请求。
 Map<String, String>? stripInternalRequestHeaders(
   Map<String, String>? headers, {
   bool force = false,
@@ -80,9 +80,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
   // —— 续播 seek 自愈 ——
   //
-  // 🔴 2026-10-16：历史 fvp 后端摘除后本文件只服务 ExoPlayer。
-  //   原先用于区分后端的模式标志已删除 —— 它存在的前提是
-  //   「同一控制器要区分两种后端」，而现在只剩一种后端了。
+  // 🔴 2026-10-16：fvp 摘除后本文件只服务 ExoPlayer。
+  //   原 `_fvpMode` 标志（由调用方传 isFvpBackend 决定）已删除 —— 它存在的前提是
+  //   「同一控制器要区分 fvp / ExoPlayer 两种后端」，而现在不存在 fvp 后端了。
   //   原先「仅 fvp 走自愈、ExoPlayer seek 可靠不走」的分流，随之简化为：
   //   自愈逻辑保留（它对任何后端的「时钟在跑但读取线程冻结」都是有效的兜底），
   //   但不再需要后端判据 —— 由 _resumeTarget 是否存在自然门控。
@@ -97,7 +97,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
   // _resumeSeekDeadline：「续播定位自愈」的**有效期截止时间**。
   //
-  // 🔴 2026-09-28 修复「偶发播放记录定位失败」（鸿蒙版实证，本工程同源缺陷）。
+  // 🔴 2026-09-28 修复「fvp 偶发播放记录定位失败」（鸿蒙版实证，本工程同源缺陷）。
   //
   // 原实现里 _resumeTarget 只在 open() 赋值、仅在「回退片头」时清空，
   // 于是整个播放期间它都非 null，stall 自愈判定会一直拿着**起播点**做校验。
@@ -108,14 +108,14 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   //     12:18:31 seek target=695859ms          （用户快退）
   //     12:18:34 seek target=649320ms          （用户再快退）
   //              进度 position=649320ms buffered=651199ms   ← 正常播放中
-  //     ⚠️ AVP_DECODE_STALL: position 卡在 649320ms 已≥2s 无推进
+  //     ⚠️ FVP_DECODE_STALL: position 卡在 649320ms 已≥2s 无推进
   //     [STALL-RECOVER] 续播定位疑似失败，重试 seek(743000ms) 第 1/3 次
   //                                    ↑ 跳回起播点 743s
   //     随后第 2/3、3/3 次，重试耗尽后上抛 onUnrecoverableStall → 重建播放器。
   //
-  // 该缺陷与平台无关，只取决于「缓冲预读是否偏弱」：
+  // 该缺陷与平台无关，只取决于「是否用 fvp 后端 + 缓冲预读是否偏弱」：
   // ExoPlayer 预读充足、buffered 长期领先 position，故安卓默认后端很少触发；
-  // 预读偏弱的后端同样会中招。故与鸿蒙版同步修复。
+  // 一旦用户切到 fvp 后端，本工程同样会中招。故与鸿蒙版同步修复。
   //
   // 处置：给自愈加明确有效期。真需要自愈的场景是「起播定位后读取线程没跳段」，
   // 必然在起播后很短时间内暴露；窗口内仍救不回来就说明不是该机制能处理的问题，
@@ -133,6 +133,33 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
   bool _unrecoverableSignaled = false;
 
   VideoPlayerController? get controller => _controller;
+
+  /// 🔍 调试浮层用的播放参数（ExoPlayer / video_player 侧）。
+  ///
+  /// video_player 的 [VideoPlayerValue] 提供：分辨率(size) / 总时长 /
+  /// 播放位置 / 已缓冲位置 / 是否播放中 / 宽高比。帧率与编码拿不到（插件未暴露），
+  /// 那部分留给 MPV 后端的 getProperties。
+  @override
+  Map<String, String>? get debugPlaybackInfo {
+    final v = _controller?.value;
+    if (v == null) return null;
+    final out = <String, String>{};
+    final size = v.size;
+    if (size.width > 0 && size.height > 0) {
+      out['分辨率'] = '${size.width} x ${size.height}';
+    }
+    if (v.duration > Duration.zero) {
+      out['总时长'] = '${(v.duration.inMilliseconds / 1000).toStringAsFixed(1)}s';
+    }
+    out['播放位置'] = '${(v.position.inMilliseconds / 1000).toStringAsFixed(1)}s';
+    final buffered = v.buffered;
+    if (buffered.isNotEmpty) {
+      final end = buffered.last.end;
+      out['缓冲位置'] = '${(end.inMilliseconds / 1000).toStringAsFixed(1)}s';
+    }
+    out['播放中'] = v.isPlaying ? '是' : '否';
+    return out;
+  }
 
   /// video_player 走 Flutter 纹理，view 由插件内部管理，
   /// 不依赖播放页先 build 视频层，故无需提前挂载。
@@ -258,7 +285,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           '=> needsProxy=$needsProxy finalUrl=${finalUrl.length > 160 ? "${finalUrl.substring(0, 160)}..." : finalUrl}',
     );
 
-    // 直播流优先使用低延迟缓冲配置；实际缓冲配置由后端包装类（ExoPlayerBackend / MpvBackend）在调用 open 前设置。
+    // 直播流优先使用低延迟缓冲配置；实际缓冲配置由后端包装类（ExoPlayerBackend / FvpBackend）在调用 open 前设置。
 
     final lowerFinalUrl = finalUrl.toLowerCase();
     final isNetwork =
@@ -332,9 +359,9 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
     Future<void> doOpen() async {
       // viewType 选择规则（真机实测结论，勿再改动）：
-      // - Windows / Linux：**必须** textureView —— platformView 会导致
+      // - Windows / Linux：fvp/libmdk **必须** textureView —— platformView 会导致
       //   初始化失败或无法发起网络请求。
-      // - Android：一律 platformView。曾传 preferTextureView=true 试让 Android
+      // - Android：一律 platformView。曾传 preferTextureView=true 试让 Android 的 fvp
       //   也走 textureView，实测**每次都卡死**：initialize 假成功（报「完成」）后只建
       //   2 个 EGL context + AAudio 通路，随后无任何 MediaCodec/CCodec 解码器活动、
       //   无分片请求，画面永久黑屏。同一条 HLS 下 ExoPlayer（platformView）能正常
@@ -363,19 +390,19 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
       _controller!.addListener(_onControllerValueChanged);
 
-      // 🔴 2026-10-16：原「解码器强制」块已删除（fvpVideoDecoders 参数随之移除）。
+      // 🔴 2026-10-16：原「fvp 解码器强制」块已删除（fvpVideoDecoders 参数随之移除）。
       //   ExoPlayer 的解码器选择由原生侧按用户「硬件解码」开关决定，不在此干预。
 
       // 分段耗时日志：直播首次进入偶发长时间无画面，需要区分卡在「创建 controller」
       // 「initialize（原生 prepare / DNS / TLS 握手）」还是后续步骤。仅 debugPrint
       // 会被节流丢弃，这里用落盘日志。
 
-      // ⚠️ 2026-09-24 23:2x 回退：曾在此处用 prepare(position:) 把续播点下发给
-      // 旧内核（避免 post-init seek 的读取器死寂）。实测**反而更糟**：内核收到
+      // ⚠️ 2026-09-24 23:2x 回退：曾在此处对 fvp 用 prepare(position:) 把续播点下发给
+      // libmdk（避免 post-init seek 的读取器死寂）。实测**反而更糟**：libmdk 收到
       // prepare(续播点) 后并不跳段，而是从第 0 片**顺序下载**到续播点（日志实证 init 期间
       // 依次请求播放列表第 1/2/3…片），导致 initialize 耗时 14-32s（安卓侧虽 init 快但
       // 定位无效），超过 openTimeout(15s) → 误报「播放失败，即将进行自动换源」、起播显著
-      // 变慢、Windows 全线播不了。故改回「prepare(0) + initialize 后 seek 续播点」。
+      // 变慢、Windows 全线播不了。fvp 仍改回「prepare(0) + initialize 后 seek 续播点」。
       WindowsLogger.log(
         'VideoPlayerBackendImpl',
         'controller 就绪，开始 initialize：format=$effectiveFormatHint '
@@ -402,15 +429,15 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
             '，首帧就绪 size=${_controller!.value.size}',
       );
 
-      // 🔴 2026-10-16：原「缓冲窗口下发（setBufferRange）」整段已删除。
-      //   该扩展仅旧内核控制器提供，fvp 摘除后不再有调用对象。
+      // 🔴 2026-10-16：原「fvp 缓冲窗口下发（setBufferRange）」整段已删除。
+      //   该扩展仅 fvp/libmdk 控制器提供，fvp 摘除后不再有调用对象。
       //   「缓冲模式」档位现由各后端各自的通道承担：
       //     · ExoPlayer → ExoPlayerBufferConfig 经 MethodChannel 下发给原生
       //     · mpv       → MpvBackend 换算成 cacheSecs 经 open 下发
       //     · VLC       → vlcCachingMs
 
-      // 🔴 2026-10-16：原「Windows 补设 MDK http-header 属性」块已删除。
-      //   `setProperty` 是旧内核的扩展方法，不属于
+      // 🔴 2026-10-16：原「Windows fvp 补设 MDK http-header 属性」块已删除。
+      //   `setProperty` 是 fvp 的 FVPControllerExtensions 扩展方法，不属于
       //   VideoPlayerController 原生 API —— fvp 摘除后该方法不存在（编译期报错）。
       //   它原本是为绕过 mdkio 不继承子请求 header 的缺陷而设的双保险；
       //   mpv 后端不存在该缺陷（原生按 http-header-fields 处理子请求），
@@ -547,10 +574,10 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
         _lastProgressLog = now;
         final buf = value.buffered;
         final buffered = buf.isNotEmpty ? buf.last.end : Duration.zero;
-        // [PLAY-DIAG] bufN = value.buffered 的条目数，是区分两种「buffered 恒等于
-        // position」的关键：bufN>0 表示播放器确实上报了缓冲事件、但队列时长为 0
-        // （读取线程未预取）；bufN==0 表示从未上报过缓冲事件（则缓冲条天然
-        // 画不出来，与读取无关）。isBuffering 反映内核自己是否在等数据。
+        // [FVP-DIAG] bufN = value.buffered 的条目数，是区分两种「buffered 恒等于
+        // position」的关键：bufN>0 表示 fvp 确实上报了缓冲事件、但队列时长为 0
+        // （读取线程未预取）；bufN==0 表示从未上报过缓冲事件（则缓冲条在 fvp 上
+        // 天然画不出来，与读取无关）。isBuffering 反映 mdk 自己是否在等数据。
         WindowsLogger.log(
           'VideoPlayerBackendImpl',
           '进度 playing=${value.isPlaying} buffering=${value.isBuffering} '
@@ -574,19 +601,19 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
               : Duration.zero;
           WindowsLogger.log(
             'VideoPlayerBackendImpl',
-            '⚠️ AVP_DECODE_STALL: 播放中 position 卡在 '
+            '⚠️ FVP_DECODE_STALL: 播放中 position 卡在 '
                 '${value.position.inMilliseconds}ms 已≥2s 无推进; '
                 'buffered=${buffered.inMilliseconds}ms size=${value.size} '
                 'duration=${value.duration.inMilliseconds}ms '
                 '=> 若 buffered 在涨=解码卡住, 若 buffered 也不动=网络/源卡住',
           );
-          // —— 续播定位失败自愈（2026-09-24）：时钟在续播点但读取线程未跳段 →
-          // 永久冻结。此时 position/buffered 可能谎报为时钟值，无法靠 bufferedEnd 判定，
+          // —— fvp 续播定位失败自愈（2026-09-24）：时钟在续播点但读取线程未跳段 →
+          // 永久冻结。fvp 会谎报 position/buffered 为时钟值，无法靠 bufferedEnd 判定，
           // 故在此「playing 但 position 持续不推进且非网络缓冲等待」时主动回退：
-          // 先重试 seek 目标段（抖动以绕过 seek no-op）；重试耗尽后回退从片头
+          // 先重试 seek 目标段（抖动以绕过 libmdk seek no-op）；重试耗尽后回退从片头
           // 播放（远比永久冻结可接受）。4s 冷却 + 次数上限避免正常网络缓冲抖动误触发。
-          // 续播卡死时往往 isBuffering==true（假缓冲：读取线程卡在某段，
-          // 内核自认为在等数据），用 !isBuffering 会把这类卡死永久排除，
+          // fvp 续播卡死时往往 isBuffering==true（假缓冲：读取线程卡在某段，
+          // libmdk 自认为在等数据），用 !isBuffering 会把这类卡死永久排除，
           // 导致自愈从不触发。改用「buffered 是否领先 position」区分：
           // 真网络缓冲时 buffered 会明显领先 position；卡死时 buffered≈position（不领先）。
           final _bufferedEnd = value.buffered.isNotEmpty
@@ -595,7 +622,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           final _noForwardBuffer =
               _bufferedEnd <= value.position + const Duration(milliseconds: 1000);
 
-          // 🔴 2026-09-28 修复「偶发播放记录定位失败」（详见 _resumeSeekDeadline 注释）：
+          // 🔴 2026-09-28 修复「fvp 偶发播放记录定位失败」（详见 _resumeSeekDeadline 注释）：
           // 原判据会让自愈在整个播放期持续生效 —— 用户手动 seek 到别处后，
           // 只要 position 有 2 秒没推进，就会被判成「续播定位失败」并 seek 回起播点。
           // 这里补两道闸：
@@ -627,7 +654,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
             _stallRecoveries++;
             _lastStallRecoverAt = now;
             if (_stallRecoveries <= _maxStallRecoveries) {
-              // 抖动目标，绕过「已在目标位置」的 seek no-op，强制读取线程重跳。
+              // 抖动目标，绕过 libmdk「已在目标位置」的 seek no-op，强制读取线程重跳。
               final jittered = _stallRecoveries.isOdd
                   ? _resumeTarget!
                   : _resumeTarget! + const Duration(milliseconds: 500);
@@ -638,15 +665,15 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
               );
               seek(jittered); // fire-and-forget，下次 stall 判定验证是否生效
             } else {
-              // 重试耗尽且 App 层任何 seek（续播点/片头）都是 no-op（读取线程真死）：
-              // 上抛由播放页原地重建后端（仍从续播点），而非切 ExoPlayer。重建等于
-              // 再给内核一次「prepare(position:) 从续播点打开」的机会，绕开读取器死寂
+              // 重试耗尽且 App 层任何 seek（续播点/片头）都是 no-op（fvp reader 真死）：
+              // 上抛由播放页原地重建 fvp 后端（仍从续播点），而非切 ExoPlayer。重建等于
+              // 再给 libmdk 一次「prepare(position:) 从续播点打开」的机会，绕开读取器死寂
               // 竞态；若仍卡死，重建有次数上限，超限则回退片头避免永久冻结。
               if (!_unrecoverableSignaled && onUnrecoverableStall != null) {
                 _unrecoverableSignaled = true;
                 WindowsLogger.log(
                   'VideoPlayerBackendImpl',
-                  '[STALL-RECOVER] 续播重试耗尽且 reader 真死，上抛重建后端 '
+                  '[STALL-RECOVER] fvp 续播重试耗尽且 reader 真死，上抛重建 fvp 后端 '
                   '(target=${_resumeTarget!.inMilliseconds}ms)',
                 );
                 onUnrecoverableStall!();
@@ -682,7 +709,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
 
   @override
   Future<void> seek(Duration position) async {
-    // —— 诊断埋点（[PLAY-DIAG]，用于定位「seek 后读取线程不预取」）——
+    // —— 诊断埋点（[FVP-DIAG]，用于定位「seek 后读取线程不预取」）——
     final before = _controller?.value.position ?? Duration.zero;
     final t0 = DateTime.now();
     await _controller?.seekTo(position);
@@ -690,7 +717,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     final buf = _controller?.value.buffered ?? const [];
     WindowsLogger.log(
       'VideoPlayerBackendImpl',
-      '[PLAY-DIAG] seek target=${position.inMilliseconds}ms '
+      '[FVP-DIAG] seek target=${position.inMilliseconds}ms '
           'before=${before.inMilliseconds}ms after=${after.inMilliseconds}ms '
           'elapsed=${DateTime.now().difference(t0).inMilliseconds}ms '
           'bufN=${buf.length}'
@@ -736,7 +763,7 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     if (controller == null) return;
     controller.removeListener(_onControllerValueChanged);
     try {
-      // 桌面端在纹理仍处于高频渲染状态时销毁原生播放器，
+      // Windows FVP/libmdk 在纹理仍处于高频渲染状态时销毁原生播放器，
       // 释放纹理/停止渲染线程会等待渲染协同一方，直播流（持续推帧）或
       // 点播刚退出全屏（窗口 surface 刚重建）时极易死锁导致退出卡死。
       // 先暂停停止渲染，让渲染线程空闲后再销毁，规避该竞态。
@@ -753,8 +780,8 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
     }
     try {
       WindowsLogger.log('VideoPlayerBackendImpl', 'dispose: dispose 前');
-      // ⚠️ controller.dispose() 必须加超时兜底（旧内核全平台退出卡死的通病点，
-      // 2026-09-22 定案）：原生 stop 会等待读取/解码/渲染线程退出，
+      // ⚠️ controller.dispose() 必须加超时兜底（fvp 全平台退出卡死的通病点，
+      // 2026-09-22 定案）：libmdk 原生 stop 会等待读取/解码/渲染线程退出，
       // 当读取线程卡在饿死状态（缓冲失效期的高发态，如 seek 后 reader 不预取、
       // 网络阻塞读）时，原生销毁永不返回，上面的 try/catch 拦不住「不返回」，
       // 退出流程就永远停在这里 → 退出卡死。超时后放弃等待，保证 UI 退出不被

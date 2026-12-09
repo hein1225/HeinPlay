@@ -1,6 +1,6 @@
 # 海因影视（hain_tv）鸿蒙（HarmonyOS / OpenHarmony）移植教程
 
-> 目标：在现有 Flutter 工程基础上，产出手机版 `.hap`，**视频层只保留 fvp（libmdk）一个播放器**。
+> 目标：在现有 Flutter 工程基础上，产出移动版 `.hap`，**视频层只保留 fvp（libmdk）一个播放器**。
 > 适用 Flutter 分支：OpenHarmony TPC / CPF-Flutter 的 `flutter_flutter`。
 > **版本选择（重要）**：生产用 **`3.27.4-ohos`**（分支 `oh-3.27.0-release`，最新 1.0.3，基于上游 3.27.4，稳定）；`oh-3.35.7-dev` 只是**技术预览/学习分支，不建议用于生产**。仓库已从 openharmony-tpc 迁移到 CPF-Flutter 组织（旧地址仍可访问，新地址 `https://atomgit.com/openharmony-tpc/flutter_flutter` 或 CPF-Flutter/flutter_flutter）。
 > 本机现状：只有 Google 官方 Flutter 3.47.0，**没有**鸿蒙工具链，无法在此机器直接产出 `.hap`。
@@ -207,4 +207,4 @@ flutter build hap --target-platform ohos-arm64 --release -t lib/main_ohos.dart
 1. **本机无法出包**：当前机器只有官方 Flutter，缺 DevEco + SDK，需你在本机按第 2 节装好工具链后执行第 3–5 节。
 2. **ExoPlayer / VLC 在鸿蒙彻底不可用**：符合「只留 fvp」的需求，但意味着安卓专属的系统媒体通知 / 画中画等特性在鸿蒙端没有。
 3. **两个本地插件副本需补 ohos 桩**（第 4.3 节），否则 `flutter build hap` 会在插件解析阶段失败。这一步需要鸿蒙 SDK 才能真正编译/调试桩代码。
-4. **播放器内手势/控件**：手机版竖屏控件沿用 `MobileApp`，鸿蒙是触屏形态，体验与安卓手机版一致。
+4. **播放器内手势/控件**：移动版竖屏控件沿用 `MobileApp`，鸿蒙是触屏形态，体验与安卓移动版一致。

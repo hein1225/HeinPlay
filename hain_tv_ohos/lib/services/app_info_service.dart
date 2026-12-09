@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:win32/win32.dart';
 
@@ -10,7 +11,25 @@ import 'package:win32/win32.dart';
 class AppInfoService {
   /// 兜底版本号，与 pubspec.yaml 的 version 主版本保持一致。
   /// 当 package_info_plus 与 Windows EXE 均读取失败时，至少保证 UI 能显示版本。
-  static const String _fallbackVersion = '1.4.1';
+  static const String _fallbackVersion = '1.4.2';
+
+  /// 🔴🔴🔴 2026-12-02：**构建标识（BUILD_TAG）**。
+  ///
+  /// 【为什么必须有】2026-12-02 的排查卡了很久：同一个版本号 `1.4.1` 下先后
+  /// 交付了多个包（09:03、10:20…），**真机日志无法区分装的是哪一个**，
+  /// 导致「包里明明有新代码、运行时却打出旧代码路径」的矛盾无法收敛。
+  ///
+  /// 【它是什么】一个**编译期常量**，由构建脚本用 `--dart-define` 注入，
+  /// 形如 `2026-12-02T16:20`（构建时刻）。启动时打一条日志 ⇒
+  /// **看日志第一行就知道真机装的是哪一版**，从此不再靠版本号猜。
+  ///
+  /// 【不影响版本号】`pubspec.yaml` 的 `version:` 与 `app.json5` 的
+  /// versionCode/versionName **一律不动**（版本号由用户决定）。
+  /// 未注入时为空串（本地 `flutter run` / 未带 define 的构建）。
+  static const String buildTag = String.fromEnvironment('BUILD_TAG');
+
+  /// 构建标识的可读形式（未注入时返回「dev」）。
+  static String get buildTagLabel => buildTag.isEmpty ? 'dev' : buildTag;
 
   static String _version = '';
   static String _rawVersion = '';
@@ -52,11 +71,27 @@ class AppInfoService {
         debugPrint('AppInfoService: Windows EXE 版本=$rawVersion');
       }
       if (rawVersion == null || rawVersion.isEmpty) {
-        final info = await PackageInfo.fromPlatform();
-        rawVersion = info.version;
-        debugPrint(
-          'AppInfoService: PackageInfo version=${info.version}, buildNumber=${info.buildNumber}',
-        );
+        // 🔴🔴 2026-12-01：**鸿蒙优先走原生通道**读版本号。
+        //
+        // 【为什么】`package_info_plus` 在鸿蒙上**没有原生实现**
+        //   （其 plugin.platforms 不含 ohos）⇒ `PackageInfo.fromPlatform()`
+        //   抛 `MissingPluginException`（真机 hilog 2026-12-01 12:34 实锤：
+        //   `AppInfoService 初始化失败: MissingPluginException(No implementation
+        //   found for method getAll on channel plugins.flutter.io/package_info)`）
+        //   ⇒ 版本号只能落到兜底常量 ⇒ 改版本号后鸿蒙包显示的仍是旧版本。
+        //
+        // 【原生通道】`hain_tv/app_info` → EntryAbility.ets 用 bundleManager
+        //   读当前包的 versionName / versionCode。
+        rawVersion = await _readOhosVersion();
+        if (rawVersion == null || rawVersion.isEmpty) {
+          final info = await PackageInfo.fromPlatform();
+          rawVersion = info.version;
+          debugPrint(
+            'AppInfoService: PackageInfo version=${info.version}, buildNumber=${info.buildNumber}',
+          );
+        } else {
+          debugPrint('AppInfoService: 原生通道读到版本=$rawVersion');
+        }
       }
       _rawVersion = rawVersion;
       _version = _normalizeVersion(_rawVersion);
@@ -66,7 +101,8 @@ class AppInfoService {
       }
       _platform = _resolvePlatform(_rawVersion);
       _userAgent = 'HainTV/$_version Flutter';
-      debugPrint('AppInfoService: 最终版本=$_version, platform=$_platform');
+      debugPrint('AppInfoService: 最终版本=$_version, platform=$_platform, '
+          'BUILD_TAG=${buildTagLabel}');
     } catch (e) {
       debugPrint('AppInfoService 初始化失败: $e');
       _version = _fallbackVersion;
@@ -82,6 +118,35 @@ class AppInfoService {
     final lower = rawVersion.toLowerCase();
     if (lower.contains('-mobile')) return 'mobile';
     return 'tv';
+  }
+
+  /// 🔴🔴 2026-12-01：通过原生通道 `hain_tv/app_info` 读鸿蒙版本号。
+  ///
+  /// 【为什么需要】
+  ///   `package_info_plus` 在鸿蒙上**没有原生实现** ⇒ `PackageInfo.fromPlatform()`
+  ///   抛 `MissingPluginException` ⇒ 版本号只能落到兜底常量。
+  ///   真机 hilog 2026-12-01 12:34 实锤：
+  ///     `AppInfoService 初始化失败: MissingPluginException(No implementation
+  ///      found for method getAll on channel plugins.flutter.io/package_info)`
+  ///
+  /// 【原生侧】`EntryAbility.ets` 用 `bundleManager.getBundleInfoForSelfSync`
+  ///   读当前包的 `versionName`（形如 `1.4.1`）。
+  ///
+  /// 【为什么必须有超时】
+  ///   原生通道异常时 Dart 侧 await 会挂起 ⇒ 拖住整个启动流程。
+  ///   ⇒ 2 秒超时，失败即返回 null（调用方回退 package_info_plus）。
+  static Future<String?> _readOhosVersion() async {
+    try {
+      final res = await const MethodChannel('hain_tv/app_info')
+          .invokeMapMethod<String, dynamic>('getAppInfo')
+          .timeout(const Duration(seconds: 2));
+      final name = res?['versionName'] as String?;
+      if (name != null && name.isNotEmpty) return name;
+      return null;
+    } catch (e) {
+      debugPrint('AppInfoService: 原生通道读版本失败: $e');
+      return null;
+    }
   }
 
   /// 规范化版本号为 major.minor.patch：

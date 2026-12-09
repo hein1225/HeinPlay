@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:hain_tv/models/search_result.dart';
 import 'package:hain_tv/screens/mobile/detail_screen.dart';
-import 'package:hain_tv/services/glass_style_service.dart';
 import 'package:hain_tv/services/local_storage_service.dart';
+import 'package:hain_tv/services/glass_style_service.dart';
 import 'package:hain_tv/services/search_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/mobile/mobile_poster_grid.dart';
@@ -50,7 +50,6 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
   Future<void> _search(String keyword) async {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) return;
-
     // 取消上一个未完成的搜索请求
     _searchClient?.close();
     final client = http.Client();
@@ -140,14 +139,20 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.bgApp,
+      // bottom:false —— 内容视口延伸至屏幕最底，结果列表可滚到底部磨砂导航栏
+      // 之下被真实模糊；底部避让由滚动 padding 承担。
       body: SafeArea(
+        bottom: false,
         child: SingleChildScrollView(
-          // 底部留出浮动磨砂导航栏总高，避免最后一项被导航栏永久遮挡。
-          padding: EdgeInsets.only(
-            bottom: GlassStyleService.navBarTotalHeight(context),
-          ),
           child: Padding(
-            padding: const EdgeInsets.all(AppSpacing.md),
+            // 底部留出浮动磨砂导航栏总高，避免结果列表被永久遮挡。
+            padding: EdgeInsets.only(
+              left: AppSpacing.md,
+              right: AppSpacing.md,
+              top: AppSpacing.md,
+              bottom:
+                  AppSpacing.md + GlassStyleService.navBarTotalHeight(context),
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -229,8 +234,9 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
           spacing: AppSpacing.sm,
           runSpacing: AppSpacing.sm,
           children: _searchHistory.map((query) {
+            // 【2026-11-30 风格统一】历史词胶囊改用统一玻璃面板装饰。
             return ActionChip(
-              backgroundColor: AppColors.bgElevated,
+              backgroundColor: AppColors.bgElevated.withValues(alpha: 0.6),
               side: BorderSide(color: AppColors.border),
               label: Text(
                 query,

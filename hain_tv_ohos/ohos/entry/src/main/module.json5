@@ -103,7 +103,7 @@
         ],
       }
     ],
-    // 权限清单与安卓手机版（hain_tv/android/app/src/main/AndroidManifest.xml）对齐。
+    // 权限清单与安卓移动版（hain_tv/android/app/src/main/AndroidManifest.xml）对齐。
     // 安卓侧：INTERNET / ACCESS_NETWORK_STATE / WAKE_LOCK / 媒体读取 / 应用内安装。
     // 鸿蒙侧对应关系见 docs/OHOS_BUILD_SETUP.md 第 6 节。
     "requestPermissions": [

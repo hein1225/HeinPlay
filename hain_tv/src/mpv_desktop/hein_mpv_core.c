@@ -184,6 +184,29 @@ typedef void *gpointer;
 #define TRUE 1
 #define FALSE 0
 #endif
+
+// g_get_monotonic_time：单调时钟，单位**微秒**（GLib 语义）。
+// 🔴 2026-12-03：Windows 构建报 C3861「g_get_monotonic_time 找不到标识符」——
+//    兼容层此前只补了 g_getenv/g_strcmp0/g_strdup/g_strstrip/g_free，
+//    而共用代码里的 hein_now_ms() 与 hein_pixel_check_once() 都用它。
+//    Linux 侧经 gtk/gtk.h → glib.h 天然可见；Windows 侧无 GLib ⇒ 必须自实现。
+//    用 QueryPerformanceCounter：精度足够（hein_now_ms 只要 ms）、单调
+//    （不受系统改时/NTP 跳变影响），与 GLib 的实现思路一致。
+//    QPC 频率在进程生命周期内恒定，只在首次调用求一次，避免每帧重复除法。
+static inline gint64 hein_g_monotonic_time(void) {
+  static LARGE_INTEGER freq;
+  static int inited = 0;
+  if (!inited) {
+    QueryPerformanceFrequency(&freq);
+    if (freq.QuadPart == 0) freq.QuadPart = 1;  // 理论上不会发生，防除零
+    inited = 1;
+  }
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  // 先放大再除，减少整数截断带来的抖动（QPC 常见频率 10MHz = 0.1us 分辨率）
+  return (gint64)((now.QuadPart * 1000000) / freq.QuadPart);
+}
+#define g_get_monotonic_time() hein_g_monotonic_time()
 #endif
 
 // Windows 侧本文件被 hein_mpv_windows_plugin.cpp 以 #include 方式编入
@@ -398,6 +421,20 @@ typedef struct {
   // 用户最近一次请求的播放位置（用于起播定位与 seek 后的验证）
   double last_requested_sec;
 
+  // 🔴🔴 2026-11-21：seek / 起播的**真实耗时**打点（取代 Dart 侧 time-pos 假判定）。
+  //   seek_pending_since_ms > 0 表示「已下达 seek、尚未收到 PLAYBACK_RESTART」。
+  //   时间基统一用 g_get_monotonic_time()/1000（ms，单调时钟，不受系统改时影响）。
+  long long seek_pending_since_ms;
+  double seek_target_sec;
+  long long seek_last_cost_ms;   // 最近一次 seek 的真实耗时（对外可读）
+  long long open_pending_since_ms;
+  double open_start_sec;
+  long long open_last_cost_ms;   // 最近一次起播首帧耗时
+
+  // 🔴 2026-11-21：本次 loadfile 是否成功带上了 file-local `start` 选项。
+  //   为 1 时 file-loaded 不再补 seek（避免重复定位拖慢起播）。
+  int start_opt_applied;
+
   // 🔴🔴 2026-10-21 画面比例根因（架构层）：
   //    FBO 尺寸原取自 video-out-params（= 视频自身尺寸，如 1920x818），
   //    于是 mpv 渲染出来的画面**刚好就是视频原始比例、没有黑边**；
@@ -506,6 +543,12 @@ static FILE *hein_log_fp(void) {
   return fp;
 }
 #endif
+
+// 🔴🔴 2026-11-21：单调时钟（ms），用于 seek / 起播的真实耗时打点。
+//   用 g_get_monotonic_time 而非 wall clock：后者会被系统改时/NTP 跳变影响。
+static inline long long hein_now_ms(void) {
+  return (long long)(g_get_monotonic_time() / 1000);
+}
 
 // 🔴 2026-10-22：全局符号（非 static）—— 见上方前置声明处的说明。
 void hein_log(const char *fmt, ...) {
@@ -1421,6 +1464,35 @@ static void *hein_event_thread(void *arg) {
     //   节点还含 cache-duration / fw-bytes 等诊断字段，这里只取需要的。
     if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
       mpv_event_property *prop = (mpv_event_property *)ev->data;
+      // 🔴 2026-12-08 直播画质诊断：`video-params`（NODE）里的 w/h
+      //   = **当前解码帧的真实像素尺寸**。
+      //   用来判定用户反馈的「Windows 直播画面移动时像分辨率下降」到底是
+      //   ① 编码分辨率真的变了（w/h 变化 ⇒ 源端或 ABR 行为）
+      //   还是 ② 帧率/解码跟不上导致运动拖影（w/h 不变 ⇒ 掉帧问题）。
+      if (prop != NULL && prop->name != NULL &&
+          strcmp(prop->name, "video-params") == 0 &&
+          prop->format == MPV_FORMAT_NODE && prop->data != NULL) {
+        mpv_node *node = (mpv_node *)prop->data;
+        if (node->format == MPV_FORMAT_NODE_MAP && node->u.list != NULL) {
+          struct mpv_node_list *map = node->u.list;
+          for (int i = 0; i < map->num; i++) {
+            if (map->keys == NULL || map->keys[i] == NULL) continue;
+            int is_w = (strcmp(map->keys[i], "w") == 0);
+            int is_h = (strcmp(map->keys[i], "h") == 0);
+            if (!is_w && !is_h) continue;
+            mpv_node *v = &map->values[i];
+            double dim = 0.0;
+            if (v->format == MPV_FORMAT_INT64) {
+              dim = (double)v->u.int64;
+            } else if (v->format == MPV_FORMAT_DOUBLE) {
+              dim = v->u.double_;
+            }
+            if (dim > 0.0) {
+              hein_mpv_push_property(is_w ? "video-w" : "video-h", dim);
+            }
+          }
+        }
+      }
       if (prop != NULL && prop->name != NULL &&
           strcmp(prop->name, "demuxer-cache-state") == 0 &&
           prop->format == MPV_FORMAT_NODE && prop->data != NULL) {
@@ -1519,13 +1591,60 @@ static void *hein_event_thread(void *arg) {
       hein_log("收到 SHUTDOWN，结束事件线程");
       return NULL;
     }
+    // 🔴🔴🔴 2026-11-21：**seek 真实落地信号**（取代 Dart 侧基于 time-pos 的假判定）。
+    //
+    //   Dart 侧 `_checkSeekLatency` 用「time-pos 越过目标」判断 seek 完成，
+    //   但 mpv 的 time-pos 在 seek **下达的瞬间**就跳到目标值（不等解码出新帧）。
+    //   掌机真机日志（2026-11-21 22:23:07）：
+    //     seek 请求 target=493476ms
+    //     seek 落地耗时=3ms target=493476ms now=493476ms   ← 3ms「完成」
+    //     22:23:36 populate 频率 0.1 fps（累计 224 次）    ← 实际 29 秒没出画
+    //   ⇒ 这个指标是假信号，会把「卡死」误报成「秒切」。
+    //
+    //   真正代表「seek 后第一帧已经显示」的是 MPV_EVENT_PLAYBACK_RESTART
+    //   （mpv 文档：播放/seek/缓冲后重新开始出帧时触发）。
+    //   这里记下时刻与目标，由对外接口读出，Dart 侧改用该值。
+    if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+      if (g_mpv.seek_pending_since_ms > 0) {
+        long long now_ms = hein_now_ms();
+        long long cost = now_ms - g_mpv.seek_pending_since_ms;
+        hein_log("PLAYBACK_RESTART → seek 真实落地耗时=%lldms target=%.3fs",
+                 cost, g_mpv.seek_target_sec);
+        g_mpv.seek_last_cost_ms = cost;
+        g_mpv.seek_pending_since_ms = 0;
+      }
+      // 首帧/起播后的第一次 restart 也值得记一条（起播慢排查用）。
+      if (g_mpv.open_pending_since_ms > 0) {
+        long long now_ms = hein_now_ms();
+        hein_log("PLAYBACK_RESTART → 起播首帧耗时=%lldms start=%.3fs",
+                 now_ms - g_mpv.open_pending_since_ms, g_mpv.open_start_sec);
+        g_mpv.open_pending_since_ms = 0;
+      }
+      continue;
+    }
     // file-loaded 后立即执行起播定位（教训④：不等 time-pos）。
+    //
+    // 🔴🔴 2026-11-21：**仅当 loadfile 的 start 选项未被接受时才补 seek**。
+    //   现在 start 已改为 file-local option（见 hein_mpv_open 内注释），
+    //   mpv 在加载时就已定位到目标，再补一次同位置 seek 等于多付一次
+    //   demuxer 定位 + 重新回源，正是「起播慢」的一部分。
+    //   若 loadfile(start) 失败（旧版 mpv），start_opt_applied 为 0，
+    //   这里仍按原逻辑补 seek，行为不退化。
     if (ev->event_id == MPV_EVENT_FILE_LOADED && g_mpv.pending_seek_pending) {
+      if (g_mpv.start_opt_applied) {
+        hein_log("file-loaded → start 选项已生效（target=%.3fs），跳过补 seek",
+                 g_mpv.pending_seek_sec);
+        g_mpv.pending_seek_pending = false;
+        continue;
+      }
       const char *cmd[] = {"seek", NULL, "absolute+exact", NULL};
       char buf[32];
       snprintf(buf, sizeof(buf), "%.3f", g_mpv.pending_seek_sec);
       cmd[1] = buf;
-      int rc = mpv_command(g_mpv.mpv, cmd);
+      /* 🔴 2026-11-21：改异步命令。
+       * 此处在 mpv 的**事件线程**上执行；同步的 mpv_command 会阻塞该线程 ⇒
+       * 位置/时长等事件也一起延后 ⇒ 进度条不动。 */
+      int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
       hein_log("file-loaded → 立即 seek target=%.3fs rc=%d",
                g_mpv.pending_seek_sec, rc);
       if (rc == 0) {
@@ -2245,7 +2364,26 @@ bool hein_mpv_init_windows(FlutterDesktopTextureRegistrarRef registrar,
   }
   hein_log("init 进入（initialized=%d disposed=%d）", (int)g_mpv.initialized,
            (int)g_mpv.disposed);
-  if (g_mpv.initialized) return true;
+  if (g_mpv.initialized) {
+    // 🔴🔴🔴 2026-11-16：**早退时必须回填已有的 D3D11 纹理句柄**。
+    //
+    //   【背景】切换播放器后端时，旧后端被「停放」（park）而不是立即释放
+    //   （原生释放会在平台线程阻塞十几秒 ⇒ 界面假死）。于是「切回 mpv」
+    //   时新实例的 init 会走到这里的**早退分支**（mpv 壳是进程级单例，
+    //   旧实例还活着 ⇒ initialized 仍为 1）。
+    //
+    //   【原来的缺陷】早退发生在 `*out_texture = tex` **之前** ⇒ 调用方拿到的
+    //   `g_win_texture` 仍是 nullptr ⇒ 插件侧走兜底分支
+    //   `hein_win_texture_create()` **另建一个新纹理** ⇒ 那个纹理与 mpv 的
+    //   render context 毫无关系 ⇒ Flutter 采样到的是一张**永远黑屏**的纹理。
+    //
+    //   【修法】早退时把**已有的**纹理句柄回填给调用方 ⇒ 新实例拿到的是
+    //   同一个（真正在出画的）纹理，textureId 不变 ⇒ 切回 mpv 正常出画。
+    if (out_texture != NULL) *out_texture = (HeinWinTexture *)g_mpv.win_texture;
+    hein_log("init 早退（mpv 已在运行），回填已有纹理 %p",
+             g_mpv.win_texture);
+    return true;
+  }
 
   // ① 🔴 LC_NUMERIC 必须为 "C"（mpv 的 mp_create 里 check_locale 硬性要求，
   //    否则返回 NULL 且不设 errno）。Windows 默认 C locale 就是 "C"，
@@ -2287,6 +2425,24 @@ bool hein_mpv_init_windows(FlutterDesktopTextureRegistrarRef registrar,
   mpv_set_option_string(g_mpv.mpv, "profile", "fast");
   mpv_set_option_string(g_mpv.mpv, "interpolation", "no");
   mpv_set_option_string(g_mpv.mpv, "framedrop", "yes");
+  // 🔴🔴 2026-12-08 直播画质（Windows）：用户反馈「播直播时画面一移动就明显像
+  //   分辨率下降」。实测取证（容器内 ffprobe 直连同一条直播流）：
+  //     Video: h264 (High), yuv420p(tv, bt709, **top first**), **1920x1080**,
+  //           25 fps, **50 tbr**  ⇒ 这是电信 IPTV 的 **1080i 隔行**流
+  //     （50 tbr + top first 组合 = 隔行；progressive 不会报 top first）。
+  //   mpv 日志同时证明：解码分辨率恒为 1920x1080、解码丢帧/A-V 失步/输出丢帧
+  //   **全为 0** ⇒ 不是降分辨率、也不是掉帧。
+  //   观感来自两点，本处一并修：
+  //   ① **隔行未去隔行**：按 progressive 显示 1080i ⇒ 运动画面梳状撕裂，
+  //      静止时看不出来 ⇒ 正是「一动就糊」的典型现象。
+  //      ⇒ 显式 deinterlace=yes + yadif（不再依赖 mpv 对 TS 标志位的自动判断）。
+  //   ② **放大用双线性**：视口 2560x1440 显示 1920x1080 ⇒ 放大 1.33 倍；
+  //      mpv 的 `--scaling=auto` **放大时用 bilinear、缩小才用 ewa-lanczos**
+  //      ⇒ 1080p 放到 1440p 天然发糊，运动帧尤其明显。
+  //      ⇒ 显式 scaling=ewa-lanczos（放大缩小都用 lanczos）。
+  mpv_set_option_string(g_mpv.mpv, "deinterlace", "yes");
+  mpv_set_option_string(g_mpv.mpv, "deinterlace-mode", "yadif");
+  mpv_set_option_string(g_mpv.mpv, "scaling", "ewa-lanczos");
   mpv_set_option_string(g_mpv.mpv, "tls-verify", "no");
   mpv_set_option_string(g_mpv.mpv, "demuxer-max-bytes", "1024MiB");
   mpv_set_option_string(g_mpv.mpv, "demuxer-max-back-bytes", "512MiB");
@@ -2312,6 +2468,22 @@ bool hein_mpv_init_windows(FlutterDesktopTextureRegistrarRef registrar,
   mpv_observe_property(g_mpv.mpv, 0, "demuxer-cache-state", MPV_FORMAT_NODE);
   mpv_observe_property(g_mpv.mpv, 0, "paused", MPV_FORMAT_FLAG);
   mpv_observe_property(g_mpv.mpv, 0, "eof-reached", MPV_FORMAT_FLAG);
+
+  // 🔴 2026-12-08 直播画质诊断（Windows）：判定「运动时像分辨率下降」
+  //   究竟是**编码分辨率真的变了**还是**掉帧造成的运动拖影**。
+  //   · video-params → 当前解码帧的真实 w/h（变化 ⇒ 源端降分辨率）
+  //   · decoder-frame-drop-count → 解码器丢帧数（涨 ⇒ 硬解性能不足）
+  //   · mistimed-frame-count    → A/V 失步导致的重播/丢帧
+  //   · vo-drop-frame-count     → 输出端主动丢帧（video-sync=audio 时常见）
+  //   · estimated-vf-fps        → 源帧率
+  mpv_observe_property(g_mpv.mpv, 0, "video-params", MPV_FORMAT_NODE);
+  mpv_observe_property(g_mpv.mpv, 0, "decoder-frame-drop-count",
+                       MPV_FORMAT_INT64);
+  mpv_observe_property(g_mpv.mpv, 0, "mistimed-frame-count", MPV_FORMAT_INT64);
+  mpv_observe_property(g_mpv.mpv, 0, "vo-drop-frame-count", MPV_FORMAT_INT64);
+  mpv_observe_property(g_mpv.mpv, 0, "estimated-vf-fps", MPV_FORMAT_DOUBLE);
+  //   · video-bitrate（bps，按包统计、每关键帧更新）⇒ 运动场景码率是否被压低
+  mpv_observe_property(g_mpv.mpv, 0, "video-bitrate", MPV_FORMAT_INT64);
 
   // ⑤ D3D11 render context（mpv 渲染到我们的纹理）
   //    ⚠️ C++ 不支持 C99 指定初始化，逐字段赋值；
@@ -2495,15 +2667,35 @@ int hein_mpv_open_internal(const char *url, double start_sec, bool is_live,
   snprintf(cache_buf, sizeof(cache_buf), "%d", cache_secs);
   mpv_set_option_string(g_mpv.mpv, "cache-secs", cache_buf);
 
+  // 🔴🔴🔴 2026-11-21（Linux 起播慢根因，掌机日志实证）：
+  //
+  //   此前用 `mpv_set_option_string(g_mpv.mpv, "start", ...)` 做落点定位。
+  //   但本函数跑在 `mpv_initialize()` **之后**，而 mpv 的 option 只在
+  //   **pre-init** 阶段生效 —— 这里 set_option 是**静默失效**的。
+  //
+  //   这是同一个坑在本文件里的**第三次**复发（前两次已在注释里记录）：
+  //     · hwdec（L2496）：运行期必须用 mpv_set_property_string，否则硬解恒为 init 值
+  //     · cache-secs（L2559）：set_option 在 initialize 后静默失效，故加了读回校验日志
+  //     · start（本处）：失效后 mpv **从第 0 段开始加载**，拿到段后再由
+  //       `file-loaded → seek target` 补救 ⇒ 白下载一整段 + 一次额外 seek 往返。
+  //
+  //   掌机真机日志（Bazzite 2026-11-21 22:22:50，恢复点 502s）：
+  //     22:22:50 open url=... start=502.000
+  //     22:22:50 file-loaded → 立即 seek target=502.000s   ← start 没生效
+  //     22:22:50 PTS 基准已建立：baseFiltered=0ms          ← 证明先要了第 0 段
+  //     22:22:57 渲染帧 #1                                  ← 7 秒才出画
+  //     22:22:57 seek 落地耗时=6927ms target=502000ms
+  //   ⇒ 用户反馈「Linux 起播比 Windows 慢」的直接来源。
+  //
+  //   修法：**不再依赖 start option**，改为在 loadfile 时用 `start=<sec>` 的
+  //   file-local option 形式（mpv 支持在 loadfile 参数里传选项），
+  //   这样选项随本次 loadfile 生效、不依赖 pre-init 时机。
+  //   同时保留 pending_seek 兜底：万一某版 mpv 不认该形式，file-loaded
+  //   仍会补一次 seek（行为与旧版一致，不会更差）。
   if (start_sec > 0) {
-    char start_buf[32];
-    snprintf(start_buf, sizeof(start_buf), "%.3f", start_sec);
-    mpv_set_option_string(g_mpv.mpv, "start", start_buf);
     g_mpv.pending_seek_sec = start_sec;
     g_mpv.pending_seek_pending = true;
     g_mpv.last_requested_sec = start_sec;
-  } else {
-    mpv_set_option_string(g_mpv.mpv, "start", "0");
   }
 
   mpv_set_option_string(g_mpv.mpv, "pause", is_live ? "no" : "no");
@@ -2557,8 +2749,45 @@ int hein_mpv_open_internal(const char *url, double start_sec, bool is_live,
     }
   }
 
-  const char *cmd[] = {"loadfile", url, "replace", NULL};
-  int rc = mpv_command(g_mpv.mpv, cmd);
+  // 🔴🔴🔴 2026-11-21：**落点定位改为 loadfile 的 file-local option**。
+  //
+  //   mpv 的 `loadfile` 支持给本次加载单独传选项，语义是「只对本次加载生效」
+  //   —— 这正是我们要的：不受 pre-init 限制。
+  //
+  //   语法（mpv 0.38+ 文档 input.rst:543）：
+  //     loadfile <url> [<flags> [<index> [<options>]]]
+  //   ⚠️ 第三参数是**插入位置索引**，选项在**第四参数**！
+  //      索引仅对 insert-at/insert-at-play 有意义，其余动作忽略，
+  //      故这里传 -1 占位。
+  //
+  //   ⚠️⚠️ 第四参数的类型是 **KEYVALUELIST**（player/command.c:7410
+  //     `{"options", OPT_KEYVALUELIST(v.str_list)}`），即**键值对列表**，
+  //     不是单个 "k=v" 字符串。C 里就是 {"start", "502.000", NULL} 两个元素。
+  //     传成 "start=502.000" 单个元素会被解析成「键=start=502.000、值=NULL」
+  //     → 选项名非法 → 静默无效（与本次要修的 bug 一模一样的失效方式）。
+  char start_val[32];
+  snprintf(start_val, sizeof(start_val), "%.3f", start_sec);
+  const char *cmd_start[] = {"loadfile", url, "replace", "-1",
+                             "start", start_val, NULL};
+  const char *cmd_plain[] = {"loadfile", url, "replace", NULL};
+
+  int rc;
+  g_mpv.start_opt_applied = 0;
+  if (start_sec > 0) {
+    rc = mpv_command(g_mpv.mpv, cmd_start);
+    hein_log("loadfile 带 start 选项: start=%s rc=%d", start_val, rc);
+    if (rc < 0) {
+      // 该 mpv 不支持 file-local option ⇒ 退回普通 loadfile + pending_seek 兜底。
+      hein_log("loadfile(start) 失败 rc=%d (%s) → 退回普通 loadfile + file-loaded 补 seek",
+               rc, mpv_error_string(rc));
+      rc = mpv_command(g_mpv.mpv, cmd_plain);
+    } else {
+      // 命令被接受 ⇒ 标记已定位，file-loaded 不再补 seek。
+      g_mpv.start_opt_applied = 1;
+    }
+  } else {
+    rc = mpv_command(g_mpv.mpv, cmd_plain);
+  }
   // 🔴🔴 2026-10-23：loadfile **不会**复位 mpv 的持久 pause 属性。
   //   mpv 的 pause 是全局属性，一旦被 set pause yes 置位，后续任何 loadfile
   //   都会以「暂停态」载入 —— 表现为换源后画面停在首帧不动（看着像黑屏/卡死）。
@@ -2568,6 +2797,13 @@ int hein_mpv_open_internal(const char *url, double start_sec, bool is_live,
     const char *unpause[] = {"set", "pause", "no", NULL};
     mpv_command(g_mpv.mpv, unpause);
   }
+  /* 🔴🔴🔴 2026-11-21：起播首帧耗时打点起点（等 PLAYBACK_RESTART 收尾）。
+   *   这是判断「Linux 起播慢」到底是慢在加载、慢在 seek、还是慢在首帧解码的
+   *   唯一可信指标 —— 旧日志只有「渲染帧 #1」相对时间，无法与 seek 区分。 */
+  if (rc >= 0) {
+    g_mpv.open_pending_since_ms = hein_now_ms();
+    g_mpv.open_start_sec = start_sec;
+  }
   hein_log("open url=%s start=%.3f live=%d hwdec=%d cache=%ds rc=%d", url,
            start_sec, is_live, hardware_decoding, cache_secs, rc);
   return rc;
@@ -2576,13 +2812,17 @@ int hein_mpv_open_internal(const char *url, double start_sec, bool is_live,
 int hein_mpv_play(void) {
   if (!g_mpv.mpv) return -1;
   const char *cmd[] = {"set", "pause", "no", NULL};
-  return mpv_command(g_mpv.mpv, cmd);
+  /* 🔴 2026-11-21：改异步（不阻塞平台线程）。 */
+  int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
+  return rc < 0 ? rc : 0;
 }
 
 int hein_mpv_pause(void) {
   if (!g_mpv.mpv) return -1;
   const char *cmd[] = {"set", "pause", "yes", NULL};
-  return mpv_command(g_mpv.mpv, cmd);
+  /* 🔴 2026-11-21：改异步（不阻塞平台线程）。 */
+  int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
+  return rc < 0 ? rc : 0;
 }
 
 int hein_mpv_seek(double sec) {
@@ -2591,7 +2831,36 @@ int hein_mpv_seek(double sec) {
   char buf[32];
   snprintf(buf, sizeof(buf), "%.3f", sec);
   const char *cmd[] = {"seek", buf, "absolute+exact", NULL};
-  return mpv_command(g_mpv.mpv, cmd);
+  /* 🔴🔴🔴 2026-11-21：**改用 mpv_command_async（不阻塞调用线程）**。
+   *
+   * 为什么：Windows 上 MethodChannel 的原生处理跑在**平台线程**（= Flutter UI 线程）上，
+   * 而 `mpv_command` 是**同步**的（“执行完才返回”）。若 mpv 核心正纪在处理
+   * 网络等异步事件（正好是快进/快退后的分片回源期间），命令处理会延后
+   * ⇒ **整个 UI 线程被卡住** ⇒ 用户感觉「快进/快退要卡一会儿」，而不仅是画面停住。
+   * 真机反馈（2026-11-21）：“mpv 快进快退要卡一段时间，而这次的 vlc 快进快退就很快反应”。
+   *
+   * `mpv_command_async` 把命令投递给核心后**立即返回**，语义与语句不变（同样是 seek）。 */
+  int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
+  /* 🔴🔴🔴 2026-11-21：记录 seek 下达时刻，等 PLAYBACK_RESTART 算**真实**耗时。
+   *   旧做法（Dart 侧看 time-pos 越过目标）是假信号：mpv 的 time-pos 在命令
+   *   下达瞬间就跳到目标值，掌机实测报「落地耗时=3ms」，而实际画面停了 29 秒。
+   *   见事件线程 MPV_EVENT_PLAYBACK_RESTART 分支。 */
+  if (rc >= 0) {
+    g_mpv.seek_pending_since_ms = hein_now_ms();
+    g_mpv.seek_target_sec = sec;
+  }
+  return rc < 0 ? rc : 0;
+}
+
+/// 读取最近一次 seek 的真实耗时（ms）；0 表示尚无有效样本。
+/// 由 Dart 侧通过 MethodChannel 取用，替代基于 time-pos 的假判定。
+long long hein_mpv_last_seek_cost_ms(void) {
+  return g_mpv.seek_last_cost_ms;
+}
+
+/// 读取最近一次起播首帧耗时（ms）；0 表示尚无有效样本。
+long long hein_mpv_last_open_cost_ms(void) {
+  return g_mpv.open_last_cost_ms;
 }
 
 int hein_mpv_set_speed(double speed) {
@@ -2599,7 +2868,9 @@ int hein_mpv_set_speed(double speed) {
   char buf[32];
   snprintf(buf, sizeof(buf), "%.3f", speed);
   const char *cmd[] = {"set", "speed", buf, NULL};
-  return mpv_command(g_mpv.mpv, cmd);
+  /* 🔴 2026-11-21：同 seek，改异步命令，避免卡住平台线程（调音/倍速时频繁触发）。 */
+  int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
+  return rc < 0 ? rc : 0;
 }
 
 int hein_mpv_set_volume(double volume) {
@@ -2607,7 +2878,9 @@ int hein_mpv_set_volume(double volume) {
   char buf[32];
   snprintf(buf, sizeof(buf), "%.3f", volume);
   const char *cmd[] = {"set", "volume", buf, NULL};
-  return mpv_command(g_mpv.mpv, cmd);
+  /* 🔴 2026-11-21：同 seek，改异步命令，避免拖音时卡平台线程。 */
+  int rc = mpv_command_async(g_mpv.mpv, 0, cmd);
+  return rc < 0 ? rc : 0;
 }
 
 // 画面比例控制（2026-10-21 移植自 Android MpvPlayerView 的 setFit 分支）。

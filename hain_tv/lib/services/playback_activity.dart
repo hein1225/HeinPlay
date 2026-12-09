@@ -33,6 +33,20 @@ class PlaybackActivity {
   /// 会话 id → 该会话是否正在取流。
   final Map<int, bool> _sessionPlaying = <int, bool>{};
 
+  /// 会话 id → 该会话是否处于**起播窗口**（已发起 open，首帧/时长尚未就绪）。
+  ///
+  /// 🔴 2026-11-14 Windows VLC 起播慢修复：
+  ///   原先「正在取流」只由播放器的 `isPlaying` 决定，而 VLC / mpv 在
+  ///   **缓冲期**（open 已发出、首帧未到）上报的就是 `isPlaying=false`。
+  ///   ⇒ 起播最关键的那十几秒里，`PlaybackActivity.isActive` 反而是 false，
+  ///   后台测速于是按**空闲档**（512KB 采样 × 3 并发）全速抢带宽，
+  ///   而后台测速的 TLS 握手又发生在**主 isolate** 上，会连带把跑在主
+  ///   isolate 的本地代理 HttpServer 一起卡住 —— 实测 VLC 的 playlist
+  ///   请求因此被拖到 19 秒才拿到响应（Windows 真机日志 2026-11-14）。
+  ///
+  /// 起播窗口单独记一份状态，让「让路」在起播期间同样成立。
+  final Map<int, bool> _sessionStarting = <int, bool>{};
+
   /// 会话 id → 该会话当前正在播放的源标识（格式 `source+id`）。
   ///
   /// 🔴 2026-10-23：用于让测速**跳过正在播放的源**。
@@ -70,8 +84,15 @@ class PlaybackActivity {
 
   int _nextSessionId = 0;
 
-  /// 是否有播放正在取流。测速据此决定是否降档。
-  bool get isActive => _sessionPlaying.values.any((v) => v);
+  /// 是否有播放正在取流（含起播缓冲阶段）。
+  ///
+  /// 🔴 2026-11-14：起播窗口（[isStarting]）也算「在取流」——
+  /// 否则后台测速会在起播最关键的十几秒里按空闲档全速抢带宽。
+  bool get isActive =>
+      _sessionPlaying.values.any((v) => v) || isStarting;
+
+  /// 是否有会话处于起播窗口（已 open、首帧/时长未就绪）。
+  bool get isStarting => _sessionStarting.values.any((v) => v);
 
   /// 是否有播放会话缓冲告急。测速据此决定是否完全停手。
   ///
@@ -92,6 +113,7 @@ class PlaybackActivity {
   int openSession() {
     final id = ++_nextSessionId;
     _sessionPlaying[id] = false;
+    _sessionStarting[id] = false;
     return id;
   }
 
@@ -99,7 +121,19 @@ class PlaybackActivity {
   void closeSession(int id) {
     if (_sessionPlaying.remove(id) == null) return;
     _sessionSourceKey.remove(id);
+    _sessionStarting.remove(id);
     _starvedSince = null;
+    _recompute();
+  }
+
+  /// 上报该会话是否处于**起播窗口**（已发起 open，首帧/时长尚未就绪）。
+  ///
+  /// 起播窗口内 [isActive] 保持 true ⇒ 后台测速降档并让路，
+  /// 不再在起播最关键的时刻抢带宽（Windows VLC 起播慢的直接原因之一）。
+  void reportStarting(int id, bool starting) {
+    if (!_sessionPlaying.containsKey(id)) return;
+    if (_sessionStarting[id] == starting) return;
+    _sessionStarting[id] = starting;
     _recompute();
   }
 
@@ -133,7 +167,8 @@ class PlaybackActivity {
   }
 
   void _recompute() {
-    final anyActive = _sessionPlaying.values.any((v) => v);
+    final anyActive =
+        _sessionPlaying.values.any((v) => v) || isStarting;
     if (active.value != anyActive) active.value = anyActive;
   }
 }

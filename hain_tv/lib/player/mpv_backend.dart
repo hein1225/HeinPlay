@@ -14,7 +14,7 @@ import 'video_player_backend_impl.dart'; // 复用 stripInternalRequestHeaders
 ///
 /// 与鸿蒙 mpv-arkts 同源：内核=官方 libmpv.so（mediacodec 硬解），壳=自写
 /// Kotlin PlatformView 层 + libheinplay_mpv_jni.so（C JNI 直调 libmpv）。
-/// 不依赖 media_kit。
+/// 不依赖 media_kit / fvp。
 ///
 /// **渲染路径：仅纹理（SurfaceProducer → Flutter 外部纹理）**。
 ///
@@ -32,7 +32,7 @@ import 'video_player_backend_impl.dart'; // 复用 stripInternalRequestHeaders
 /// 详见 hain_tv_legacy/MpvPlayerView.kt 第 37-44 行的实测记录。
 ///
 /// 续播语义：open 时把 startAt 透传给原生，由 mpv 的 start 选项在加载时即定位
-/// （秒），从根本上规避「空 buffer 下 inCache 式丢 seek → 续播死循环」缺陷。
+/// （秒），从根本上规避 fvp 的「空 buffer 下 inCache 式丢 seek → 续播死循环」缺陷。
 class MpvBackend implements VideoPlayerBackend {
   static const String _viewType = 'heinplay_mpv';
   static const String _controlChannel = 'hain_tv/mpv';
@@ -64,7 +64,23 @@ class MpvBackend implements VideoPlayerBackend {
   ///    故在构造时预读一次，并随视图创建一并注入。
   bool _forceOpenGlSnapshot = false;
 
+  /// 「画面插帧」开关快照（默认关闭）。
+  ///
+  /// 与 [_forceOpenGlSnapshot] 同理：必须在**视图创建前**读到并随
+  /// creationParams 注入，否则 mpv 初始化后 option 已无法改变。
+  bool _interpolationSnapshot = false;
+
+  /// 刷新「画面插帧」开关快照（播放页在创建后端后调用）。
+  Future<void> refreshVideoInterpolation() async {
+    try {
+      _interpolationSnapshot = await UserDataService.getVideoInterpolation();
+    } catch (_) {
+      _interpolationSnapshot = false;
+    }
+  }
+
   /// 由播放页在创建后端后立即调用，刷新强制 GL 开关快照。
+
   Future<void> refreshForceOpenGl() async {
     try {
       _forceOpenGlSnapshot = await UserDataService.getForceOpenGl();
@@ -134,6 +150,11 @@ class MpvBackend implements VideoPlayerBackend {
   @override
   bool get requiresEagerMount => true;
 
+  /// 🔍 调试浮层的播放参数：MPV 侧走 `getProperties` 批量属性，
+  ///   此处**不重复提供**（浮层采样时按后端类型分流）。
+  @override
+  Map<String, String>? get debugPlaybackInfo => null;
+
   @override
   BoxFit get fit => _fit;
   @override
@@ -174,6 +195,7 @@ class MpvBackend implements VideoPlayerBackend {
       layoutDirection: TextDirection.ltr,
       creationParams: <String, dynamic>{
         'forceOpenGl': _forceOpenGlSnapshot,
+        'interpolation': _interpolationSnapshot,
       },
       creationParamsCodec: const StandardMessageCodec(),
       onPlatformViewCreated: _onViewCreated,
@@ -247,13 +269,17 @@ class MpvBackend implements VideoPlayerBackend {
     }
   }
 
-  Future<void> _invoke(String method, Map<String, dynamic> args) async {
+  /// 调用原生方法。返回原生回传的结果（无返回值的命令返回 null）。
+  ///
+  /// 🔴 2026-11-09：为「调试信息面板」新增的 `getProperties` 需要拿回值，
+  ///   故这里把返回类型从 void 放宽为 dynamic；既有的忽略返回值的调用不受影响。
+  Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     if (_viewId == null) {
       throw StateError('MpvBackend: view 尚未创建，无法调用 $method');
     }
     final callArgs = <String, dynamic>{'viewId': _viewId!, ...args};
     try {
-      await _control.invokeMethod<void>(method, callArgs);
+      return await _control.invokeMethod<dynamic>(method, callArgs);
     } on PlatformException catch (e) {
       debugPrint('MpvBackend $method error: ${e.message}');
       rethrow;
@@ -341,10 +367,12 @@ class MpvBackend implements VideoPlayerBackend {
     // 经 creationParams 注入并随视图创建生效（见 `_forceOpenGlSnapshot` 的说明），
     // 这里只刷新快照供下次重建视图使用，不再经 open 下发（下发为时已晚）。
     await refreshForceOpenGl();
+    // 「画面插帧」开关同样必须在视图创建前读到（见 _interpolationSnapshot）。
+    await refreshVideoInterpolation();
     // 🔴🔴 2026-10-16 新增：把「缓冲模式」档位换算成秒数下发到 mpv。
     //
     //   此前 `bufferConfig` 形参**收了却从未使用**（全文件仅此一处声明），
-    //   导致软件设置里的缓冲档位对 mpv 完全无效 —— 而 exo / VLC /
+    //   导致软件设置里的缓冲档位对 mpv 完全无效 —— 而 exo / fvp / VLC /
     //   鸿蒙 AVPlayer 四个后端都由该档位驱动，mpv 是唯一的例外。
     //
     //   取值依据 `exoMaxBufferMs`：它正是 `avpBufferMb` 的换算基线
@@ -368,16 +396,11 @@ class MpvBackend implements VideoPlayerBackend {
     //
     //   startAt 为 0（从头播）时同样要预热：此时窗口 = 前若干段，
     //   正好覆盖 mpv 建索引要拉的头部段。
-    // 🔴🔴🔴 2026-11-08：**预热改到 open 之后**（原来在 open 之前）。
-    //
-    // 【为什么】起播预热会并发回源下载分片，而本源带宽只有 ~1.5Mbps、单段 2.5MB
-    //   （单段就要 ~13s）。预热与 mpv 自己的取流**抢同一条窄带**：
-    //   预热先占满 ⇒ mpv 拿不到分段 ⇒ 播放页一直 00:00/00:00 转圈。
-    //   现在改成「先把 open 发给 mpv，让它尽快拿到播放列表并开始取流，
-    //   预热随后再补落点段」，起播优先级更高。
-    //
-    // 【为什么之前放在 open 之前】是为了让 mpv 第一次要落点段时能命中缓存。
-    //   但实测（22:01:38）预热把带宽吃满，mpv 连播放列表都没拿到 ⇒ 反而更慢。
+    try {
+      LocalM3u8Proxy.currentInstance?.primePrefetchAt(startAt ?? Duration.zero);
+    } catch (e) {
+      debugPrint('MpvBackend: 起播预热失败（不影响播放）: $e');
+    }
     await _invokeResilient('open', {
       'url': url,
       'startAtMs': startAt?.inMilliseconds ?? 0,
@@ -385,23 +408,7 @@ class MpvBackend implements VideoPlayerBackend {
       'isLive': isLive,
       'hardwareDecoding': hardwareDecoding,
       'cacheSecs': cacheSecs,
-      // 🔴 2026-11-02：原生 open 是「loadfile」，正常在百毫秒级回包。
-      //   这里加一道超时兜底：**宁可播放失败，也不要整台设备卡死**。
-      //   （TV 版 mpv 起播卡死排查结论：UI isolate 被占满 ⇒ 原生收不到 open，
-      //    表现为整机 ANR。现在若回包超时，直接抛错让播放页提示失败。）
-    }).timeout(
-      const Duration(seconds: 20),
-      onTimeout: () => throw TimeoutException(
-        'mpv open 超时（20s 未收到原生回包）',
-      ),
-    );
-
-    // 🔴 2026-11-08：open 已下发 ⇒ 现在再做起播预热（落点段）。
-    try {
-      LocalM3u8Proxy.currentInstance?.primePrefetchAt(startAt ?? Duration.zero);
-    } catch (e) {
-      debugPrint('MpvBackend: 起播预热失败（不影响播放）: $e');
-    }
+    });
 
     // 🔴 open 之后重新下发当前缩放模式。原生 setFit 改的是 mpv 运行期属性
     //    （keepaspect/panscan），而每次 open 都可能是新实例或属性被重置，
@@ -412,6 +419,23 @@ class MpvBackend implements VideoPlayerBackend {
     } catch (e) {
       debugPrint('MpvBackend open 后下发 setFit 失败（不影响播放）: $e');
     }
+  }
+
+  /// 取一组 mpv 属性（调试信息面板用）。不存在的属性返回 null。
+  ///
+  /// 🔴 2026-11-09：原生侧新增 `getProperties` 命令，一次取多个属性，
+  /// 避免逐个 IPC。
+  Future<Map<String, String?>> getProperties(List<String> names) async {
+    if (_viewId == null || _disposed) return const {};
+    try {
+      final res = await _invoke('getProperties', {'names': names});
+      if (res is Map) {
+        return res.map((k, v) => MapEntry(k.toString(), v?.toString()));
+      }
+    } catch (e) {
+      debugPrint('MpvBackend getProperties error: $e');
+    }
+    return const {};
   }
 
   @override

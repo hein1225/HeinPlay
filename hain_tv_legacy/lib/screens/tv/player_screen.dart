@@ -1989,6 +1989,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (backend == null) return;
     _backend = null;
     _initialized = false;
+    // 🔴🔴🔴 2026-11-17：**先停播（pause）再释放**（与主工程 Windows/TV/手机
+    //   播放页同语义，全平台统一）。
+    //   【为什么】旧后端此刻正从本地代理拉流；直接 dispose 会让原生释放
+    //   （mpv 的 `mpv_terminate_destroy`）去等读线程退出 ⇒ 释放耗时不可控
+    //   （历史实测切集/换源卡死）。先 pause 让原生停止拉流/解码，
+    //   dispose 就能快速返回。
+    try {
+      await backend.pause().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // 忽略暂停异常（控制器尚未 attach / 后端异常），继续释放。
+    }
+    await Future.delayed(const Duration(milliseconds: 150));
     // 常驻视频层随后端一起丢弃，否则会复用已释放后端的 PlatformView。
     _eagerVideoLayer = null;
     _locateGateTimer?.cancel();

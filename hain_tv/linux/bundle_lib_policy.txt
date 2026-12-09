@@ -265,13 +265,53 @@ libva.so
 libva-drm.so
 libva-x11.so
 libva-wayland.so
-libavcodec.so
-libavformat.so
-libavutil.so
-libswscale.so
-libswresample.so
-libavfilter.so
-libavdevice.so
+
+# -----------------------------------------------------------------------------
+# ⚠️⚠️ 2026-11-21 重大修正：FFmpeg 家族**不得**再剔除，必须随包自带
+#     （原第 ⑦ 组「缺陷 B」的结论只对「链接系统 FFmpeg」成立，前提已被推翻）
+#
+#   【真机事故】Bazzite 掌机 69（Fedora 45 / FFmpeg 9.0.2）启动后点播失败：
+#     ~/文档/app_logs/hein_native.log:
+#       [ERROR] dlopen 失败 so_path=.../lib/libheinplay_mpv_desktop.so err=
+#     Dart 侧连带报：
+#       MissingPluginException(No implementation found for method init
+#                               on channel hain_tv/mpv_desktop)
+#       PlayerScreen 播放失败 [PlayerBackendType.mpv]: http://127.0.0.1:*/playlist.m3u8
+#     ⇒ 应用能打开、界面正常，但**点播/直播/回放全不可播**。
+#
+#   【根因】`third_party/mpv-linux/libmpv.so.2` 是**自编译**产物，
+#     它的 DT_NEEDED 里写死的是 **FFmpeg 8 的 soname**：
+#       libavcodec.so.62 / libavformat.so.62 / libavutil.so.60 /
+#       libswscale.so.9 / libswresample.so.6 / libavfilter.so.11
+#     而本策略把整个 libav* 家族剔除 → 指望目标机系统提供。
+#     但 **FFmpeg 的 soname 绑定大版本**：
+#       构建机 Debian 13 = FFmpeg 7（.61）
+#       本项目精简构建  = FFmpeg 8（.62）
+#       掌机 Fedora 45  = FFmpeg 9（.63）
+#     ⇒ 掌机上 libavcodec.so.62 根本不存在，ld.so 解析失败 → dlopen 失败。
+#     掌机实测（2026-11-21，SSH 直验）：
+#       $ for l in $(objdump -p lib/libmpv.so.2 | awk '/NEEDED/{print $2}'); do ... done
+#       真缺失: libavcodec.so.62 libavfilter.so.11 libavformat.so.62
+#                libavutil.so.60 libswresample.so.6 libswscale.so.9
+#       补入 third_party/ffmpeg-mini 后同一命令 → 零缺失，ctypes.CDLL 报 dlopen OK。
+#
+#   【为什么之前「交系统」看起来是对的】
+#     2026-10-26 那次实验用的是**链接系统 FFmpeg 7** 的 libmpv，与当时构建机
+#     同代际，所以「交系统」在**构建机同版本**上确实能跑。但一旦 libmpv 换成
+#     链接 FFmpeg 8 的自编译版（体积优化，2026-10-20 起），soname 就与任何
+#     目标发行版都对不上 —— 「交系统」的前提被悄悄推翻了，而策略文件没跟着改。
+#     这正是本文件顶部铁律 1 的反面案例：判据不是「库重不重要」，而是
+#     **「它的 soname 是否与目标机一致」**。FFmpeg 的 soname 随大版本跳变，
+#     天然**不可跨发行版共享**，只能随包自带。
+#
+#   【取舍】随包自带 ffmpeg-mini（12MiB）后：
+#     ✅ 起播/点播/直播恢复（soname 精确匹配，dlopen 成功）
+#     ⚠️ 该精简构建**未启用 VAAPI**（strings 无 h264_vaapi），
+#        硬解会静默回退软解 → 1080p 软解发热/耗电，掌机尤其明显。
+#        根治需在 HeinPlayMPV 仓库重编「启用 VAAPI 的 FFmpeg 8」并同步
+#        prebuilt/ffmpeg-mini/，见 docs/versions.md。
+#        （libva 仍**不**自带：它与 Mesa 强绑定，见本文件第 ⑦ 组缺陷 A。）
+# -----------------------------------------------------------------------------
 
 #   libplacebo.so : 同属「必须与目标机图形栈同版本」的库。
 #     · 实测（69 真机 2026-10-26）：bundle 自带的 libplacebo.so.360
@@ -310,6 +350,20 @@ libplacebo.so
 #      X11 是 ABI 最稳定的一族，自带跨发行版兼容。
 # -----------------------------------------------------------------------------
 !libbz2.so.1.0
+#    !libav* / !libsw* —— 🔴 2026-11-21 真机根因（掌机 69 点播全不可播）：
+#    libmpv.so.2 是**自编译**产物，DT_NEEDED 写死 FFmpeg 8 的 soname
+#    （libavcodec.so.62 等），而 FFmpeg 的 soname 随大版本跳变：
+#    构建机 Debian 13 = .61、本项目精简构建 = .62、掌机 Fedora 45 = .63。
+#    剔除后掌机找不到 .62 → dlopen 失败 → MissingPluginException → 不可播。
+#    详见第 ⑦ 组末尾的完整事故记录。FFmpeg 必须随包自带，不可交系统。
+!libavcodec.so
+!libavformat.so
+!libavutil.so
+!libavfilter.so
+!libavdevice.so
+!libswscale.so
+!libswresample.so
+!libpostproc.so
 !libX11.so
 !libX11-xcb.so
 !libXext.so

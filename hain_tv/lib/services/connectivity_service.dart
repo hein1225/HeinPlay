@@ -59,15 +59,7 @@ class ConnectivityService {
       final backup = await UserDataService.getBackupServerUrl();
       final normalizedUrl = url.trim().toLowerCase().replaceAll(RegExp(r'/+$'), '');
       final normalizedBackup = backup.trim().toLowerCase().replaceAll(RegExp(r'/+$'), '');
-      // 🔴 2026-11-07：与 getCurrentServerType() 保持一致 ——
-      // 只有局域网槽位为空、但实际请求的是 IP 时才判为 'lan'，
-      // 否则「只配了局域网地址」的用户会一直看到「互联网已连接」。
-      // 🔴 2026-11-08：再补「私有网段」判定（不看槽位）—— 局域网 IP 被填进
-      // 「互联网服务器」输入框或留在主槽位时，状态栏也必须显示局域网。
-      final type = (normalizedBackup.isNotEmpty && normalizedUrl == normalizedBackup) ||
-              (normalizedBackup.isEmpty &&
-                  UserDataService.isIpAddress(url)) ||
-              UserDataService.isLanAddress(url)
+      final type = normalizedBackup.isNotEmpty && normalizedUrl == normalizedBackup
           ? 'lan'
           : 'internet';
       if (serverType.value != type) {

@@ -85,19 +85,21 @@ class TvPosterCard extends StatelessWidget {
     String rate, {
     String? label,
   }) {
+    // 【2026-11-30 风格统一】与影视播放页一致：评分徽章用胶囊圆角
+    //   + 半透明深底 + 评分分区色（>=9.0 蓝 / >=8.0 绿 / >=6.0 黄 / <6.0 红）。
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: AppColors.ratingColor(rate),
+        color: AppColors.ratingColor(rate).withValues(alpha: 0.92),
         borderRadius: BorderRadius.circular(AppRadius.full),
       ),
       child: Text(
         label != null ? '$label $rate' : rate,
-        style: const TextStyle(
+        style: TextStyle(
           fontFamily: 'NotoSansSC',
           fontSize: 10,
           fontWeight: FontWeight.w700,
-          color: Colors.white,
+          color: AppColors.ratingTextColor(rate),
         ),
       ),
     );
@@ -115,7 +117,8 @@ class TvPosterCard extends StatelessWidget {
       child: AspectRatio(
         aspectRatio: aspectRatio,
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.md),
+          // 【2026-11-30 风格统一】圆角与播放页/详情页海报一致（12）。
+          borderRadius: BorderRadius.circular(12),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -131,8 +134,8 @@ class TvPosterCard extends StatelessWidget {
                       begin: Alignment.bottomCenter,
                       end: Alignment.topCenter,
                       colors: [
-                        Colors.black.withValues(alpha: 0.9),
-                        Colors.black.withValues(alpha: 0.5),
+                        Colors.black.withValues(alpha: 0.92),
+                        Colors.black.withValues(alpha: 0.55),
                         Colors.transparent,
                       ],
                     ),
@@ -169,8 +172,8 @@ class TvPosterCard extends StatelessWidget {
               ),
               if (rating != null && rating!.isNotEmpty)
                 Positioned(
-                  top: AppSpacing.xs,
-                  right: AppSpacing.xs,
+                  top: 6,
+                  right: 6,
                   child: _buildRatingBadge(
                     rating!,
                     label: ratingLabel ?? '豆瓣',
@@ -178,8 +181,8 @@ class TvPosterCard extends StatelessWidget {
                 ),
               if (bangumiRating != null && bangumiRating!.isNotEmpty)
                 Positioned(
-                  top: AppSpacing.xs,
-                  left: AppSpacing.xs,
+                  top: 6,
+                  left: 6,
                   child: _buildRatingBadge(
                     bangumiRating!,
                     label: 'Bangumi',

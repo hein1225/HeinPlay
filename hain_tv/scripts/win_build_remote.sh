@@ -54,7 +54,11 @@ T "OS" (Get-CimInstance Win32_OperatingSystem).Caption
 $vs = @(
   Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -ErrorAction SilentlyContinue |
     Where-Object { Test-Path (Join-Path $_.FullName "VC\Auxiliary\Build\vcvars64.bat") }
+  Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio" -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path (Join-Path $_.FullName "VC\Auxiliary\Build\vcvars64.bat") }
   Get-ChildItem "D:\Program Files\Microsoft Visual Studio" -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path (Join-Path $_.FullName "VC\Auxiliary\Build\vcvars64.bat") }
+  Get-ChildItem "D:\VSBuildTools" -ErrorAction SilentlyContinue |
     Where-Object { Test-Path (Join-Path $_.FullName "VC\Auxiliary\Build\vcvars64.bat") }
 ) | Select-Object -First 1
 T "VS2022" $(if($vs){$vs.Name}else{"NOT FOUND"})
@@ -106,12 +110,14 @@ sync_code() {
     hain_tv/lib \
     hain_tv/src/mpv_desktop \
     hain_tv/windows \
+    hain_tv/deps/vlc_player_windows \
     hain_tv/third_party/mpv-windows/include \
     hain_tv/third_party/mpv-windows/lib \
     hain_tv/third_party/mpv-windows/bin/libmpv-2.dll \
     hain_tv/pubspec.yaml \
     hain_tv/pubspec.lock \
     hain_tv/scripts/build_windows.ps1 \
+    plan/update \
     2>/dev/null || true
 
   scp -q /tmp/hein_sync.tgz "$WIN_HOST:D:/build/hein_sync.tgz"
@@ -128,6 +134,15 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 tar -xzf D:/build/hein_sync.tgz -C $tmp
 if (-not (Test-Path "$tmp/hain_tv")) { throw "unpack failed: $tmp/hain_tv missing" }
 Copy-Item -Recurse -Force "$tmp/hain_tv/*" 'D:/build/hain_tv/'
+# build_windows.ps1 looks for manual update scripts in <proj>\..\plan\update,
+# i.e. D:\build\plan\update. It must land there separately, otherwise packaging
+# warns "manual update script not found" and the zip ships without them.
+# NOTE: keep this .ps1 ASCII-only. PowerShell 5.1 parses BOM-less files as ANSI,
+# so non-ASCII comments here break the script with a parser error.
+if (Test-Path "$tmp/plan") {
+    New-Item -ItemType Directory -Force -Path 'D:/build/plan' | Out-Null
+    Copy-Item -Recurse -Force "$tmp/plan/*" 'D:/build/plan/'
+}
 Remove-Item -Recurse -Force $tmp
 Write-Host 'unpacked'
 PSEOF

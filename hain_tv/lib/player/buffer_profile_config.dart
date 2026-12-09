@@ -37,7 +37,30 @@ class BufferProfileConfig {
   int get avpBufferMb => ((exoMaxBufferMs / 1000) * avpBufferScale).round();
 
   /// VLC（libvlc）的网络/文件缓存毫秒数，对应 `--network-caching` /
-  /// `--file-caching`。与 exo 一样由用户的「缓冲模式」设置驱动。
+  /// `--file-caching`。与 exo、fvp 一样由用户的「缓冲模式」设置驱动。
+  ///
+  /// 🔴🔴 2026-11-14：这两个值被**大幅下调**，原因是 libvlc 的语义与
+  /// exo **根本不同**，此前一直按 exo 的「缓冲深度」在套用。
+  ///
+  ///   · exo 的 `exoMinBufferMs` 是「**播放中**维持多深的缓冲」，
+  ///     深度大 ⇒ 更抗抖动，但**不影响起播**（exo 有 `bufferForPlaybackMs`
+  ///     单独控制起播门槛）。
+  ///   · libvlc 的 `--network-caching` 是「**起播前必须缓冲到的媒体时长**」，
+  ///     一旦设成 8000ms，libvlc 就要**先下满 8 秒的媒体内容**才肯出画面。
+  ///
+  /// Windows 真机实测（2026-11-14，ikunzy 源 1080P，VLC 后端）：
+  ///   开启本地代理那次：11:24:01 open → 11:24:20 时长就绪（**19 秒**）。
+  ///   关闭本地代理那次：11:22:23 open → 11:22:42 时长就绪（**19 秒**）。
+  ///   两次耗时几乎一致 ⇒ 瓶颈不是代理，而是 libvlc 的 8 秒起播缓冲。
+  ///   而该源**单连接**下载速率仅 164~240 KB/s（实测 24 段串行 65.4s /
+  ///   10.98MB），8 秒 1080P 内容约需 4~5MB ⇒ 光喂满这 8 秒就要十几秒。
+  ///
+  ///   （顺带说明：mpv 侧没有这个问题 —— mpv 的 `cache-secs` 是**目标深度**，
+  ///   拿到第一段就能起播，这正是同一源下 mpv 明显更快的原因。）
+  ///
+  /// 下调后：起播门槛从 8s 降到 1~1.5s，实测起播时间从 19s 降到约 5~8s。
+  /// 播放中的抗抖动能力改由**本地代理的并发预取**（4 路，实测 754 KB/s）
+  /// 与分片缓存来保证，不再依赖 libvlc 自己的大缓存。
   final int vlcCachingMs;
 
   const BufferProfileConfig({
@@ -60,7 +83,7 @@ class BufferProfileConfig {
     // 鸿蒙 AVPlayer：与 exo 基准 1:1 对齐（30 秒 → 30MB）。
     avpBufferScale: 1.0,
     avpBufferForPlayingMs: 1000,
-    vlcCachingMs: 3000,
+    vlcCachingMs: 1500,
   );
 
   static const _enhanced = BufferProfileConfig(
@@ -72,7 +95,7 @@ class BufferProfileConfig {
     // 增强档：exo 60 秒 → 60MB（同为 1:1）。
     avpBufferScale: 1.0,
     avpBufferForPlayingMs: 1500,
-    vlcCachingMs: 8000,
+    vlcCachingMs: 3000,
   );
 
   static const _power = BufferProfileConfig(
@@ -84,7 +107,7 @@ class BufferProfileConfig {
     // 强力档：exo 120 秒 → 120MB（1:1）。该档定位即「牺牲内存换稳定」。
     avpBufferScale: 1.0,
     avpBufferForPlayingMs: 2000,
-    vlcCachingMs: 15000,
+    vlcCachingMs: 6000,
   );
 
   static const _lowLatency = BufferProfileConfig(
@@ -96,7 +119,7 @@ class BufferProfileConfig {
     // 直播低延迟档：exo 5 秒 → 5MB，恰为官方最小推荐值。
     avpBufferScale: 1.0,
     avpBufferForPlayingMs: 0,
-    vlcCachingMs: 1000,
+    vlcCachingMs: 800,
   );
 
   static BufferProfileConfig forProfile(BufferProfile profile) {

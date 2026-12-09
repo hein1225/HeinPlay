@@ -15,6 +15,97 @@ import 'play_record_refresh_notifier.dart';
 class PlayRecordService {
   /// 保存播放记录：先本地、后异步上传。
   /// 标题、源或 ID 为空时不保存，避免产生无法删除、无法进入详情的脏记录。
+  // ═══════════════════════════════════════════════════════════════════
+  // 🔴🔴🔴 2026-11-04：**本地视频**播放记录（同步自鸿蒙工程）。
+  //
+  // 【为什么独立分支】本地视频没有服务器剧集：
+  //   · 没有 source/id/title/year/doubanId 等服务器侧字段；
+  //   · `save` 会把记录**上传到 LunaTV 后端** ⇒ 本地视频绝不能走那条路
+  //     （会把本机文件路径泄露到服务器）；
+  //   · `_mergeByTitle` 按「标题相似度」合并 ⇒ 两个同名本地视频会被误合并
+  //     ⇒ 本地视频必须按**路径**区分。
+  //
+  // 【统一约定】特殊 source 标记本地视频：
+  //   · `source = kLocalVideoSource`（`'__local_video__'`）
+  //   · `id` = 本地文件绝对路径（天然唯一）
+  // ═══════════════════════════════════════════════════════════════════
+
+  /// 本地视频记录的 source 标记（与服务器源区分）。
+  static const String kLocalVideoSource = '__local_video__';
+
+  /// 判断一条记录是否为**本地视频**记录。
+  static bool isLocalVideoRecord(models.PlayRecord r) =>
+      r.source == kLocalVideoSource;
+
+  /// 判断一条记录是否为**本地视频**记录（本地存储模型）。
+  static bool isLocalVideoLocalRecord(local.PlayRecord r) =>
+      r.source == kLocalVideoSource;
+
+  /// 保存**本地视频**的播放记录（只写本地，**不上传**服务器）。
+  static Future<void> saveLocalVideo({
+    required String path,
+    required String title,
+    required Duration position,
+    required Duration duration,
+  }) async {
+    if (path.trim().isEmpty || title.trim().isEmpty) {
+      debugPrint('PlayRecordService: 跳过保存无效本地视频记录 path="$path"');
+      return;
+    }
+    await local.LocalStorageService.savePlayRecord(
+      local.PlayRecord(
+        source: kLocalVideoSource,
+        id: path,
+        title: title,
+        episodeName: '本地视频',
+        episodeIndex: 1,
+        position: position,
+        duration: duration,
+        updatedAt: DateTime.now(),
+      ),
+    );
+    try {
+      PlayRecordRefreshNotifier.instance.notify();
+    } catch (e) {
+      debugPrint('PlayRecordService: 刷新通知异常（已忽略）: $e');
+    }
+  }
+
+  /// 取某个本地视频的播放记录（按路径）。
+  static Future<models.PlayRecord?> getLocalVideoRecord(String path) async {
+    if (path.trim().isEmpty) return null;
+    try {
+      final records = await local.LocalStorageService.getPlayHistory().timeout(
+            const Duration(seconds: 5),
+          );
+      for (final r in records) {
+        if (isLocalVideoLocalRecord(r) && r.id == path) {
+          return _localToModel(r);
+        }
+      }
+    } catch (e) {
+      debugPrint('PlayRecordService: 读取本地视频记录失败: $e');
+    }
+    return null;
+  }
+
+  /// 删除某条**本地视频**的播放记录（按路径精确删除）。
+  static Future<void> deleteLocalVideoRecord(String path) async {
+    if (path.trim().isEmpty) return;
+    try {
+      final localRecords = await local.LocalStorageService.getPlayHistory();
+      final remaining = localRecords
+          .where((r) => !(isLocalVideoLocalRecord(r) && r.id == path))
+          .toList();
+      if (remaining.length != localRecords.length) {
+        await local.LocalStorageService.setPlayHistory(remaining);
+        PlayRecordRefreshNotifier.instance.notify();
+      }
+    } catch (e) {
+      debugPrint('PlayRecordService: 删除本地视频记录失败: $e');
+    }
+  }
+
   static Future<void> save(models.PlayRecord record) async {
     if (record.title.trim().isEmpty ||
         record.source.trim().isEmpty ||
@@ -69,8 +160,6 @@ class PlayRecordService {
         updatedAt: DateTime.fromMillisecondsSinceEpoch(record.saveTime),
         doubanId: record.doubanId,
         year: record.year.isNotEmpty ? record.year : null,
-        // 🔴 2026-11-04（1.4.2）记录当时用的播放器后端，供详情页首段预取对齐后端。
-        playerBackend: record.playerBackend,
       ),
     ).timeout(
       const Duration(seconds: 15),
@@ -142,6 +231,12 @@ class PlayRecordService {
   /// 判断两条记录是否属于同一部影视。
   /// 标题高度相似（如“阿甘正传”与“阿甘正传国语”），且年份相同或至少一方年份为空时视为同一部。
   static bool _isSameVideo(models.PlayRecord a, models.PlayRecord b) {
+    // 🔴 本地视频记录按**路径**区分，绝不按标题合并。
+    if (isLocalVideoRecord(a) || isLocalVideoRecord(b)) {
+      return isLocalVideoRecord(a) &&
+          isLocalVideoRecord(b) &&
+          a.id == b.id; // 同一路径 ⇒ 同一个文件
+    }
     if (_titleSimilarity(a.title, b.title) < 0.9) return false;
     final yearA = a.year.trim();
     final yearB = b.year.trim();
@@ -173,11 +268,12 @@ class PlayRecordService {
 
     final merged = <String, models.PlayRecord>{};
     for (final group in groups) {
-      final key = _mergeKey(
-        group.representative.title,
-        group.representative.year,
-      );
-      merged[key] = group.representative;
+      final rep = group.representative;
+      // 🔴 本地视频记录的 merge key 用**路径**，否则会与同名服务器影视撞 key。
+      final key = isLocalVideoRecord(rep)
+          ? '$kLocalVideoSource|${rep.id}'
+          : _mergeKey(rep.title, rep.year);
+      merged[key] = rep;
     }
     return merged;
   }
@@ -361,7 +457,6 @@ class PlayRecordService {
       saveTime: r.updatedAt.millisecondsSinceEpoch,
       searchTitle: r.title,
       doubanId: r.doubanId,
-      playerBackend: r.playerBackend,
     );
   }
 
@@ -379,7 +474,6 @@ class PlayRecordService {
       updatedAt: DateTime.fromMillisecondsSinceEpoch(r.saveTime),
       doubanId: r.doubanId,
       year: r.year.isNotEmpty ? r.year : null,
-      playerBackend: r.playerBackend,
     );
   }
 

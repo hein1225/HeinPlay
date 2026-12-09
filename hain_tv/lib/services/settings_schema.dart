@@ -13,7 +13,7 @@ import 'package:hain_tv/services/user_data_service.dart';
 /// [ThemeSettingsPage] / [OtherSettingsPage] 等页面显示的内容、选项、当前值一致。
 ///
 /// 播放器后端等“随平台变化”的选项直接取自 [PlayerBackendFactory.availableBackends]，
-/// TV（Android）只有 exo / mpv，因此手机页不会出现 TV 上没有的 VLC 等选项。
+/// TV（Android）只有 exo / fvp，因此手机页不会出现 TV 上没有的 VLC 等选项。
 class SettingsSchema {
   static Future<Map<String, dynamic>> build() async {
     final vodBackends = _backendOptions(
@@ -37,7 +37,6 @@ class SettingsSchema {
     final adFilter = await AdFilterService.isEnabled();
     final hlsPrefetch = await UserDataService.getHlsPrefetchEnabled();
     final aggregateSearch = await UserDataService.getAggregateSearch();
-    final precacheOnDetail = await UserDataService.getPrecacheOnDetail();
     final hardware = await UserDataService.getHardwareDecoding();
     final forceOpenGl = await UserDataService.getForceOpenGl();
     final bufferProfile = await UserDataService.getBufferProfile();
@@ -197,14 +196,6 @@ class SettingsSchema {
             '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
             aggregateSearch,
           ),
-          _switch(
-            'vod',
-            'precacheOnDetail',
-            '详情页首段预取',
-            '从播放记录进入详情页时提前预取首段，点播放起播更快',
-            precacheOnDetail,
-          ),
-
           _switch(
             'vod',
             'hardwareDecoding',
@@ -414,6 +405,11 @@ class SettingsSchema {
         case PlayerBackendType.exo:
           title = isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
           subtitle = 'Android 原生播放器，硬解能力强';
+        // 🔴 2026-10-16：fvp 已摘除，且从不出现在 availableBackends 中，
+        //   此分支不可达；保留仅为穷尽 switch（Dart 要求枚举全覆盖）。
+        case PlayerBackendType.fvp:
+          title = 'FVP（已移除）';
+          subtitle = '基于 libmdk，已于 1.4.0 起停用';
         case PlayerBackendType.vlc:
           title = isDefault ? 'VLC（默认）' : 'VLC';
           subtitle = '基于 libvlc，格式兼容性最强';

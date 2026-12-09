@@ -160,6 +160,81 @@ fi
 
 echo "==> 使用 Flutter: $FLUTTER_BIN"
 
+# 🔴 2026-11-21 固化「全部依赖与工具都在 team 目录」（用户口径：不要记忆漂移）：
+#   本机构建 Linux 桌面版所需的一切工具/开发库都在 /opt/team/tool-deps 下，
+#   容器重建后仍在（挂载自 /1000/dsh），**不需要** apt 安装，也不依赖上一次会话的 PATH。
+#   固化清单：
+#     cmake        → tool-deps/cmake/bin
+#     ninja        → tool-deps/ninja
+#     clang        → tool-deps/llvm21/root/usr/bin（需配 LD_LIBRARY_PATH，见下）
+#     GTK3 开发库  → tool-deps/gtkdev（pkg-config + 头文件 + 库）
+#     X11/ALSA 开发 → tool-deps/x11dev（pkg-config + 头文件 + 库）
+#   之前脚本只做「command -v 检测」，一旦新容器里没装系统包就报缺依赖 ⇒ 构建失败。
+#   现在改成：先把 team 目录注入环境，再检测；team 里有的直接用。
+TEAM_TOOL_DEPS="${TEAM_TOOL_DEPS:-/opt/team/tool-deps}"
+
+team_prepend_path() {
+  local d
+  for d in "$@"; do
+    [ -d "$d" ] || continue
+    case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+  done
+}
+
+# 1) 工具链 PATH（顺序：team 优先于系统）
+#    ⚠️ llvm21 的可执行文件在 root/usr/lib/llvm-21/bin（root/usr/bin 下只有带版本号的
+#    clang-21 软链，没有裸 clang），而 llvm/ 目录里的旧版 clang 缺 libtinfo.so.5 跑不起来
+#    ⇒ 只把 llvm21 放进 PATH，绝不把旧 llvm/ 放前面。
+team_prepend_path \
+  "$TEAM_TOOL_DEPS/cmake/bin" \
+  "$TEAM_TOOL_DEPS/ninja" \
+  "$TEAM_TOOL_DEPS/llvm21/root/usr/lib/llvm-21/bin" \
+  "$TEAM_TOOL_DEPS/appimagetool/usr/bin"
+export PATH
+
+# 2) llvm 运行时库（team 里的 clang 是自带 libLLVM 的独立解包目录）
+for L in \
+  "$TEAM_TOOL_DEPS/llvm21/root/usr/lib/x86_64-linux-gnu" \
+  "$TEAM_TOOL_DEPS/llvm21/root/usr/lib" \
+  "$TEAM_TOOL_DEPS/llvm/lib"; do
+  [ -d "$L" ] || continue
+  export LD_LIBRARY_PATH="$L${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
+
+# 3) pkg-config 搜索路径（GTK3 / X11 开发库在 team 目录里）
+#    工程内预编译 libmpv 的 mpv.pc 也在其中（src/mpv_desktop/CMakeLists.txt 里也补了同样一条，双保险）
+_SCRIPT_DIR_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for P in \
+  "$TEAM_TOOL_DEPS/gtkdev/usr/lib/x86_64-linux-gnu/pkgconfig" \
+  "$TEAM_TOOL_DEPS/gtkdev/usr/lib/pkgconfig" \
+  "$TEAM_TOOL_DEPS/x11dev/root/usr/lib/x86_64-linux-gnu/pkgconfig" \
+  "$TEAM_TOOL_DEPS/x11dev/root/usr/lib/pkgconfig" \
+  "$_SCRIPT_DIR_HERE/../third_party/mpv-linux"; do
+  [ -d "$P" ] || continue
+  export PKG_CONFIG_PATH="$P${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+done
+
+# 4) 编译/链接搜索路径（头文件与库都在 team 目录）
+for I in \
+  "$TEAM_TOOL_DEPS/gtkdev/usr/include" \
+  "$TEAM_TOOL_DEPS/x11dev/root/usr/include"; do
+  [ -d "$I" ] || continue
+  export C_INCLUDE_PATH="$I${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+  export CPLUS_INCLUDE_PATH="$I${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+done
+for L in \
+  "$TEAM_TOOL_DEPS/gtkdev/usr/lib/x86_64-linux-gnu" \
+  "$TEAM_TOOL_DEPS/gtkdev/usr/lib" \
+  "$TEAM_TOOL_DEPS/x11dev/root/usr/lib/x86_64-linux-gnu" \
+  "$TEAM_TOOL_DEPS/x11dev/root/usr/lib"; do
+  [ -d "$L" ] || continue
+  export LIBRARY_PATH="$L${LIBRARY_PATH:+:$LIBRARY_PATH}"
+done
+
+echo "==> team 工具链目录: $TEAM_TOOL_DEPS"
+echo "    cmake=$(command -v cmake 2>/dev/null || echo 缺) ninja=$(command -v ninja 2>/dev/null || echo 缺) clang=$(command -v clang 2>/dev/null || echo 缺)"
+echo "    PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+
 # 系统依赖自检：flutter build linux 需要 GTK3 开发库 + clang/cmake/ninja/pkg-config；
 # volume_controller 插件在 Linux 上需要 ALSA 开发库（find_package(ALSA)）。
 # 用 pkg-config 精确检测（避免头文件路径误判），缺失时尝试自动安装，否则给出清晰提示。
@@ -201,6 +276,43 @@ ensure_system_deps
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$PROJECT_DIR/.." && pwd)"
+
+# ============================================================================
+# 🔴🔴 mpv 内核依赖一致性预检（2026-11-21 掌机事故后固化，勿删）
+# ============================================================================
+# 【事故】Bazzite 掌机 69 上应用能打开、界面正常，但**点播/直播/回放全不可播**：
+#     hein_native.log: [ERROR] dlopen 失败 .../lib/libheinplay_mpv_desktop.so
+#     Dart 侧: MissingPluginException(method init, channel hain_tv/mpv_desktop)
+#
+# 【根因】third_party/mpv-linux/libmpv.so.2 是自编译产物，DT_NEEDED 写死
+#   FFmpeg 8 的 soname（libavcodec.so.62 等）；而 bundle 依赖策略把 libav*
+#   家族整个剔除、指望目标机系统提供。但 **FFmpeg 的 soname 随大版本跳变**：
+#     构建机 Debian 13 = .61 ｜ 本项目精简构建 = .62 ｜ 掌机 Fedora 45 = .63
+#   ⇒ 掌机找不到 .62 → dlopen 失败 → 插件不注册 → 全部不可播。
+#
+# 【对策】两道硬闸：
+#   ① 构建前调用 sync_mpv_deps.sh --check，校验「libmpv 要的 FFmpeg soname」
+#      与「ffmpeg-mini 提供的 soname」精确匹配 —— 不匹配直接拒绝构建。
+#   ② bundle_lib_policy.txt 第 ⑨ 组把 libav*/libsw* 列入保护名单（随包自带）。
+#      两者必须同时成立，缺一个就会重演本事故。
+#
+# 为什么必须在**构建前**做：等打包完再发现，产物已经是「能开不能播」的坏包，
+# 而自检方向 B 当时把 libav* 当成「系统保证集」放过了 —— 这是它的盲区。
+# ============================================================================
+SYNC_MPV_DEPS="$SCRIPT_DIR/sync_mpv_deps.sh"
+if [ -x "$SYNC_MPV_DEPS" ]; then
+  echo "==> mpv 内核依赖一致性预检"
+  if ! bash "$SYNC_MPV_DEPS" --check; then
+    echo "" >&2
+    echo "错误：mpv 内核与 ffmpeg-mini 的 soname 不匹配，已中止构建。" >&2
+    echo "      该产物会「能打开但不能播放」（dlopen 失败 → 插件不注册）。" >&2
+    echo "      处理：bash scripts/sync_mpv_deps.sh  重新同步内核依赖。" >&2
+    exit 1
+  fi
+else
+  echo "警告：找不到 $SYNC_MPV_DEPS，跳过 mpv 内核依赖一致性预检" >&2
+  echo "      风险：内核与 FFmpeg soname 错配会产出「能开不能播」的坏包" >&2
+fi
 
 # 产物统一输出到「仓库根 dist」——所有平台的最终产物（APK / zip / AppImage / HAP）都归在一处。
 # 若本工程被单独复制出仓库（父目录无 .git），则回退到工程内 dist，保证脚本仍可独立使用。

@@ -29,7 +29,8 @@
 ///
 /// ═══ 主工程特有的注意事项 ═══
 ///
-/// 1. 主工程有多个后端（mpv / exo / vlc）。只有**走本地代理**的后端才能受益，
+/// 1. 主工程有多个后端（mpv / exo / vlc），其中 **fvp 已被 mpv 取代**
+///    （见 player_backend_factory.dart）。只有**走本地代理**的后端才能受益，
 ///    直连 CDN 的路径本模块无法介入。
 /// 2. 主工程此前的媒体分片是**纯流式转发**（`out.addStream`），要在字节上做
 ///    平移就必须先整段缓冲。调用方需自行控制单段体积上限。
@@ -41,6 +42,91 @@
 library;
 
 import 'dart:typed_data';
+
+/// 剥掉「伪装容器前缀」，只把真正的 TS 栅格交给 ffmpeg。
+///
+/// 【真机实锤：同源 `play.ly166.com:65`，hilog 2026-12-01 12:34（真机 20:34）】
+///   该源的分片 URL 扩展名是 `.png`、上游 `content-type: image/png`。下载该
+///   分片实测 828697 字节：
+///     · 前 181 字节 = **完整 PNG**（`89 50 4E 47` 头 + IHDR/PLTE/tRNS/IDAT/
+///       IEND，IEND 结束于偏移 181）；
+///     · 偏移 181 起 = 828516 字节 = **4407 个连续 188 字节 TS 包**
+///       （PID 256 视频 / PID 257 音频，PES stream_id 0xE0）。
+///   即：**该源把 TS 负载塞进一个合法 PNG 文件的 IEND 之后**。
+///
+/// 【为什么 avp/vlc 正常、mpv 必炸】
+///   · VLC / AVPlayer 不对分片做内容探测（按列表与父级 MIME 处理）⇒ 正常；
+///   · mpv 用 ffmpeg 的 hls demuxer，它会**探测首个分片的内容**：
+///     看到 PNG 头 ⇒ 判定该分片是 PNG ⇒ 选 png 解码器去解 TS 负载
+///     ⇒ `[lavf:warn] error reading packet: Invalid argument.` ×N
+///     ⇒ `[lavf:error] ...treating it as fatal error.`
+///     ⇒ mpv 把 position 直接写成 duration ⇒ `eof-reached` 置位
+///     ⇒ 用户看到「总时长不对、无法快进」；鸿蒙侧还表现为无限跳下一集。
+///
+/// 【为什么必须剥字节，而不是只改 Content-Type / 扩展名】
+///   ffmpeg 的 hls demuxer 优先用**内容探测**选 demuxer；`Content-Type`
+///   只在部分场景参与判断。改头不解决探测误判 ⇒ 只能剥掉前缀。
+///
+/// 【安全边界】只在「**存在合法 TS 栅格**」时才剥：
+///   · 栅格起点必须落在图片签名之后；
+///   · 必须有**足够多**连续 188 包（≥ 8）才认定为真 TS；
+///   · 剥完的字节长度必须恰好是 188 的整数倍（或仅剩可忽略的残尾）。
+///   否则**原样返回**（宁可不动，也不要破坏真图片流）。
+Uint8List stripDisguisedContainerPrefix(Uint8List data) {
+  const kTsPacket = 188;
+  const kMinTsPackets = 8; // 至少 8 个连续包才认定为「真 TS 栅格」。
+  if (data.length < kTsPacket * kMinTsPackets) return data;
+
+  // 只在「有已知图片签名」时才考虑剥离，避免误伤普通 TS。
+  if (!_hasImageSignature(data)) return data;
+
+  final start = findTsPacketStart(data);
+  if (start <= 0) return data; // start==0 ⇒ 本身就是 TS（图片签名是巧合）。
+
+  // 统计从 [start] 起连续 188 对齐的包数。
+  var packets = 0;
+  while (start + kTsPacket * packets < data.length &&
+      data[start + kTsPacket * packets] == 0x47) {
+    packets++;
+  }
+  if (packets < kMinTsPackets) return data;
+
+  final tsBytes = packets * kTsPacket;
+  // 尾部必须只剩可忽略的残尾（< 一个包），否则说明这不是「前缀 + TS」结构。
+  if (data.length - (start + tsBytes) >= kTsPacket) return data;
+
+  return Uint8List.sublistView(data, start, start + tsBytes);
+}
+
+/// 判断 [data] 开头是否是已知的图片文件签名（PNG / JPEG / GIF / WEBP / BMP）。
+bool _hasImageSignature(Uint8List data) {
+  bool startsWith(List<int> sig) {
+    if (data.length < sig.length) return false;
+    for (var i = 0; i < sig.length; i++) {
+      if (data[i] != sig[i]) return false;
+    }
+    return true;
+  }
+
+  if (startsWith([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) {
+    return true; // PNG
+  }
+  if (startsWith([0xFF, 0xD8, 0xFF])) return true; // JPEG
+  if (startsWith([0x47, 0x49, 0x46, 0x38])) return true; // GIF
+  if (data.length >= 12 &&
+      data[0] == 0x52 &&
+      data[1] == 0x49 &&
+      data[2] == 0x46 &&
+      data[3] == 0x46 &&
+      data[8] == 0x57 &&
+      data[9] == 0x45 &&
+      data[10] == 0x42 &&
+      data[11] == 0x50) {
+    return true; // WEBP
+  }
+  if (startsWith([0x42, 0x4D])) return true; // BMP
+  return false;
+}
 
 /// 在 [data] 中定位 TS 包边界起点，返回首个同步字节偏移；找不到返回 -1。
 ///
@@ -339,62 +425,5 @@ PtsShiftCheck verifyPtsShift(
     expectedDeltaMs: deltaMs,
     actualDeltaMs: (actualTicks / 90).round(),
     reason: ok ? 'ok' : 'delta-mismatch(diff=${diff}tick)',
-  );
-}
-
-/// 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：**后台 isolate 专用**的
-/// 「平移 + 自校验」合并执行器（鸿蒙工程先落地，此处同源同步）。
-///
-/// 【为什么必须有这个函数 —— 鸿蒙真机实锤：hilog 2026-11-04 22:13~22:16】
-///   · **两个播放器（avplayer 与 mpv）都规律性卡顿**，换源后规律依旧
-///     ⇒ 根因在**共用代理层**，不在解码器/渲染器。
-///   · 代理每 ~1 秒处理一个分片（p50 ≈ 376KB），每 2 秒**固定**爆发一次
-///     `OH_NativeImage_AcquireNativeWindowBuffer() failed ... ret = 40601000`
-///     （真机累计 565 次），且爆发时刻与代理的 `proxySegment request`
-///     **同一毫秒** ⇒ 代理每处理一个分片，Flutter 就取不到纹理缓冲
-///     ⇒ 显示上一帧 ⇒ 观感 = **规律性卡一下**。
-///   · 漏网的元凶是 [verifyPtsShift]：它内部**又同步调了两次**
-///     [firstPesPtsMs]（各扫一遍整段 376KB）⇒ 每次播放器取分片，
-///     主 isolate 就要同步扫描 ~750KB ⇒ 足以挤掉渲染帧提交。
-///     （平移本身与 PES 探测早已隔离，唯独这个自校验漏了。）
-///
-/// 【本函数的职责】
-///   在**后台 isolate 里一次做完**：平移 → 自校验 → 返回结果。
-///   避免「平移回主 isolate + 自校验再回主 isolate」的两次跨 isolate
-///   数据搬运（376KB × 2 的 memcpy），同时把 2 次全段扫描合并为 1 次。
-///
-/// 【返回类型必须是可跨 isolate 传递的】
-///   [PtsShiftCheck] 是普通类，**不能**跨 isolate 传递 ⇒ 这里返回
-///   `List<Object?>`（只含 int/bool/String/Uint8List，均可跨 isolate）。
-///   调用方用 [decodeShiftAndVerifyResult] 还原成 [PtsShiftCheck]。
-///
-/// 【纯计算，无实例状态】⇒ 可安全地被 `Isolate.run` 捕获。
-List<Object?> shiftAndVerifyInBackground(
-  Uint8List body,
-  int deltaMs, {
-  bool videoOnly = true,
-}) {
-  final shifted = normalizeTsPts(body, deltaMs);
-  final chk = verifyPtsShift(body, shifted, deltaMs, videoOnly: videoOnly);
-  return <Object?>[
-    chk.ok,
-    chk.beforeMs,
-    chk.afterMs,
-    chk.expectedDeltaMs,
-    chk.actualDeltaMs,
-    chk.reason,
-    shifted,
-  ];
-}
-
-/// 把 [shiftAndVerifyInBackground] 的返回值还原成 [PtsShiftCheck]。
-PtsShiftCheck decodeShiftAndVerifyResult(List<Object?> raw) {
-  return PtsShiftCheck(
-    ok: (raw[0] as bool?) ?? false,
-    beforeMs: raw[1] as int?,
-    afterMs: raw[2] as int?,
-    expectedDeltaMs: (raw[3] as int?) ?? 0,
-    actualDeltaMs: raw[4] as int?,
-    reason: (raw[5] as String?) ?? 'unknown',
   );
 }

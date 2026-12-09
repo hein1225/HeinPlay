@@ -18,6 +18,21 @@ class DeviceUtils {
   /// 否则直播播放页等会错误地走手机精简版布局。因此这里显式排除 TV。
   static bool get isMobile => (isAndroid || isIOS) && !isTv;
 
+  /// 是否**移动版**（手机 + 平板同一个版本，不做设备区分）。
+  ///
+  /// 🔴 2026-12-03：与 TV 版形成明确的产品定位区分。
+  ///
+  /// | | 移动版（手机/平板） | TV 版 |
+  /// |---|---|---|
+  /// | 交互 | 触摸（点击 / 滑动 / 长按手势） | 遥控器（方向键 + 焦点 + 确定） |
+  /// | 布局 | 底部导航栏 + 竖排列表，横屏转两栏 | 全屏大图卡 + 横向焦点带 |
+  /// | 包名 | `com.heinplay.mobile` | `com.heinplay.hain_tv` |
+  ///
+  /// 「移动版」是**产品定位**语义，[isMobile] 是「是不是触摸设备」这一
+  /// 技术判定。两者当前同值，但语义不同，不要合并 —— 将来若要给平板开
+  /// 单独的界面密度，从这里分支最直观。
+  static bool get isMoveEdition => isMobile;
+
   static bool get isWindows => !kIsWeb && Platform.isWindows;
 
   static bool get isMacOS => !kIsWeb && Platform.isMacOS;

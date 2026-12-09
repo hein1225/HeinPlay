@@ -596,9 +596,25 @@ class AdFilterEngine {
       // 包成单分片播放列表，经代理流式拉流绕开直连 TLS。
       final contentIsM3u8 = content.trim().startsWith('#EXTM3U');
       String finalContent;
+      // 🔴🔴🔴 2026-12-02：**已绝对化、未重写**的原始 media playlist。
+      //
+      // 【为什么必须单独传一份】代理的 PTS 名义轴（`_originalPrefixMs`）
+      //   要的是**未重写**的列表（分片行 = CDN URL），而它对外服务的是
+      //   **重写后**的列表（分片行 = `/s/<base64url>.ts`）。
+      //   两者靠 `_segKeyFromLine` 解出的**同一个 CDN URL** 配对。
+      //   若不注入（或注入未绝对化的版本），键对不上 ⇒ 名义轴为空 ⇒
+      //   `expected` 退化为「删减后列表累加」⇒ delta 随段号累积漂移
+      //   （真机实测 -1421ms → -13436ms）⇒ 断点处时间轴断层 ⇒
+      //   mpv duration 爆成 95444038ms（PTS 回绕周期）+ 音频时间戳坏掉
+      //   ⇒ **时长不对、无法快进、没声音**。
+      //
+      // 【本源的特殊性】play.ly166.com 是**单级** media playlist 且
+      //   767/770 段用**相对路径** ⇒ 绝对化这一步是必需的。
+      String? absoluteOriginalContent;
       if (contentIsM3u8) {
         // 先把相对 URL 解析为绝对 URL，避免 libmpv 读到相对路径后向本地代理根目录请求。
         final resolved = LocalM3u8Proxy.resolveRelativeUrls(content, effectiveUrl);
+        absoluteOriginalContent = resolved;
         // 规避 gsuus 等「跨 #EXT-X-DISCONTINUITY 复用同名分片」源卡死。
         finalContent = LocalM3u8Proxy.rewriteToLocalProxy(
           resolved,
@@ -610,8 +626,24 @@ class AdFilterEngine {
         );
       } else {
         WindowsLogger.log('AdFilterEngine', ' 非 M3U8 内容，包成单分片代理播放列表');
+        // 🔴🔴🔴 2026-12-02：分片代理 URL 用 **base64url** 形态 `/s.ts?u=<base64url>`。
+        //
+        // 【为什么】ffmpeg 选 demuxer 靠 `av_match_ext()`（libavformat/format.c）：
+        //       ext = strrchr(filename, '.');   // ★ 整串最后一个字面点，不做 URL 解析
+        // 而 `hls.c` 的 `read_data()` 正是用分片 URL 去 probe：
+        //       url = av_strdup(pls->segments[0]->url);
+        //       ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
+        // ⇒ **query 参数里的点号会决定 demuxer**。
+        //   旧形态 `?url=<percent-encoded CDN URL>` 里，CDN URL 的 `.png`/`.ts`
+        //   成了整条代理 URL 的最后一个点 ⇒ ffmpeg 按那个扩展名选 demuxer
+        //   ⇒ 本源（分片后缀 `.png`，内容是 TS 负载 + PNG 头伪装）被选成
+        //   image2 ⇒ `Video: png` + `error reading packet: Invalid argument`
+        //   ⇒ mpv 起播失败。
+        //   base64url 字符集 `A-Za-z0-9-_` **无点号** ⇒ 整条 URL 唯一字面点是
+        //   `.ts` ⇒ `av_match_ext` 得 "ts" ⇒ 命中 mpegts ✓。
+        //   ⚠️ 之前把路径改成 `/segment.ts` **无效** —— 点号在 query 里，位置更靠后。
         finalContent =
-            '#EXTM3U\n#EXTINF:-1,\n$baseUrl/segment?url=${Uri.encodeComponent(effectiveUrl)}\n';
+            '#EXTM3U\n#EXTINF:-1,\n$baseUrl/s/${encodeBase64Url(effectiveUrl)}.ts\n';
       }
       // 🔴🔴🔴 2026-10-24：**接通 HLS 并发分片预取**。
       //
@@ -637,7 +669,8 @@ class AdFilterEngine {
       //   分片表要等**播放器来取播放列表时**才收集 ⇒ 预热与起播同时开始，
       //   等于没预热（真机 hilog 2026-11-04 16:51:58→16:52:09 实锤）。
       _proxy!.setPlaylist(finalContent, requestHeaders,
-          prefetch: hlsPrefetch, primeHead: contentIsM3u8);
+          prefetch: hlsPrefetch, primeHead: contentIsM3u8,
+          originalMediaPlaylist: absoluteOriginalContent);
       WindowsLogger.log('AdFilterEngine',
           ' HLS 并发预取: ${hlsPrefetch ? "开启" : "关闭"}');
 

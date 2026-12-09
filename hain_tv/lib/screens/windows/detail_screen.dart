@@ -15,14 +15,13 @@ import 'package:hain_tv/models/video_detail.dart';
 import 'package:hain_tv/player/player_backend_factory.dart';
 import 'package:hain_tv/player/video_player_backend.dart';
 import 'package:hain_tv/services/bangumi_service.dart';
+import 'package:hain_tv/services/detail_prefetcher.dart';
 import 'package:hain_tv/services/douban_service.dart';
 import 'package:hain_tv/services/favorite_refresh_notifier.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
 import 'package:hain_tv/services/local_storage_service.dart' as local;
 import 'package:hain_tv/services/lunatv_service.dart';
 import 'package:hain_tv/services/play_record_service.dart';
-import 'package:hain_tv/services/precache_service.dart';
-import '../../services/play_backend_resolver.dart';
 import 'package:hain_tv/services/search_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
 import 'package:hain_tv/theme.dart';
@@ -313,23 +312,6 @@ class _DetailScreenState extends State<DetailScreen> {
       _initialSelectedSourceKey = '${s.source}+${s.id}';
     }
     _playRecord = widget.playRecord;
-
-    // 🔴🔴 2026-11-04（1.4.2 F1 修正）：详情页首段预取**延后**到「选源确定」之后。
-    //
-    // 【为什么延后】预取的**对象必须与起播的对象逐项相同**
-    //   （源 / ID / 集数 / 后端），否则：
-    //   ① AdFilterEngine 的短期解析缓存 key 不同 ⇒ 不命中；
-    //   ② setPlaylist 走「内容变了」分支 ⇒ [_clearPrefetchCache]
-    //      把预热的分片字节**全清掉** ⇒ 预取不仅白做，还额外浪费一份流量。
-    //
-    //   真机 hilog 2026-11-04 17:43~17:45 实锤：预取用的是**播放记录里的源**
-    //   （jszyapi.com/66457 + mpv），而用户实际起播的是**详情页选中的源**
-    //   （bfzy.tv/161262 + avplayer）⇒ 预取彻底白做（用户实报「预取没生效」）。
-    //
-    //   initState 这一刻源列表还没定（要等搜索 + 测速），
-    //   所以改为在**选源确定后**调 [_precacheForActualStart]。
-    //
-    //   搜索/收藏/推荐等入口没有播放记录 ⇒ 不发起任何预取请求。
     // 首帧渲染后再过滤源并加载数据，让详情页先显示出来。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -456,6 +438,49 @@ class _DetailScreenState extends State<DetailScreen> {
     } else if (detail == null) {
       // 详情尚未加载完成时先暂存，后续加载后再应用
       _selectedEpisodeIndex = episodeIndex;
+    }
+  }
+
+  /// 🔴🔴 2026-11-14：**详情预载**（Windows 详情页此前完全没有）。
+  ///
+  /// 【为什么 Windows 需要】
+  ///   移动端/TV 端详情页一直有「首段预取」（见 `detail_prefetcher.dart`），
+  ///   Windows 详情页却**没有** ⇒ 用户点「播放」时一切才开始下载：
+  ///   master（100B）→ 变体列表（125KB）→ 首个分片（400KB），
+  ///   全部串行压在 open 之前。
+  ///
+  ///   Windows 真机日志 2026-11-14（VLC 后端）：
+  ///     20:39:19 AdFilterEngine 开始下载 M3U8
+  ///     20:39:22 LocalM3u8Proxy started        ← 代理起好
+  ///     20:39:22 VlcBackend open                ← 播放器开口
+  ///     20:39:32 master 展开：下载 10343ms      ← 变体列表下完（等了 10 秒！）
+  ///     20:39:34 proxySegment request: 落点段   ← 才开始拉分片
+  ///
+  ///   详情页预取后：变体列表文本 + 首段字节在用户点播放**之前**就备好
+  ///   ⇒ 代理展开 master 走缓存（0ms），落点段也已在本地。
+  ///
+  /// 【失败一律吞掉】预取是纯优化，绝不能影响详情页/播放主流程。
+  void _prefetchCurrentEpisode() {
+    try {
+      final detail = _videoDetail;
+      if (detail == null || detail.episodes.isEmpty) return;
+      final idx = _selectedEpisodeIndex.clamp(0, detail.episodes.length - 1);
+      final url = detail.episodes[idx].trim();
+      if (url.isEmpty) return;
+      final lower = url.toLowerCase();
+      if (!lower.contains('.m3u8') && !lower.contains('/hls/')) {
+        // 非 HLS 直链媒体文件：没有「分片」可预取，跳过（避免浪费带宽）。
+        return;
+      }
+      unawaited(
+        DetailPrefetcher.prefetchFirstSegments(
+          url,
+          headers: const {},
+          segmentCount: 2,
+        ).catchError((_) => 0),
+      );
+    } catch (e) {
+      debugPrint('Windows 详情页首段预取失败: $e');
     }
   }
 
@@ -603,29 +628,10 @@ class _DetailScreenState extends State<DetailScreen> {
       }
       return;
     }
-    // 🔴 2026-11-04（1.4.2）起播后端必须与「详情页首段预取」用**同一个**后端，
-    //   否则预取出来的播放列表/分片字节与起播要的逐字节不同 ⇒ 缓存命中不了。
-    //   统一走 [PlayBackendResolver]：显式按视频设置 > 播放记录里上次用的后端
-    //   > 全局默认 > 平台默认。
-    final type = await PlayBackendResolver.resolve(
-      source,
-      id,
-      recordBackendName: _recordBackendNameFor(source, id),
-    );
+    final type = await UserDataService.getPlayerBackendForVideo(source, id);
     if (mounted) {
       setState(() => _playerBackend = type);
     }
-  }
-
-  /// 取「播放记录里该源该集上次实际使用的后端名」。
-  ///
-  /// 只有当本页的播放记录与当前 source+id **完全对应**时才采用 ——
-  /// 否则可能把别的源的后端套到当前源上。
-  String? _recordBackendNameFor(String source, String id) {
-    final record = _playRecord;
-    if (record == null) return null;
-    if (record.source != source || record.id != id) return null;
-    return record.playerBackend;
   }
 
   Future<void> _loadData() async {
@@ -660,8 +666,6 @@ class _DetailScreenState extends State<DetailScreen> {
     await _loadFavoriteStatus(localOnly: true);
     unawaited(_loadFavoriteStatus(localOnly: false));
     await _loadPlayerBackend();
-    // 🔴🔴 2026-11-04（1.4.2 F1 修正）：用户手动切源后，预取要跟着换源。
-    unawaited(_precacheForActualStart());
 
     // 源数量>=2 时立即后台测速，不等详情加载完成。
     _maybeStartSpeedTest();
@@ -1069,8 +1073,9 @@ class _DetailScreenState extends State<DetailScreen> {
       if (_playRecord == null) {
         unawaited(_loadPlayRecord(force: true, applySelection: true));
       }
-      // 🔴🔴 2026-11-04（1.4.2 F1 修正）：详情就绪后按「实际起播目标」预取。
-      unawaited(_precacheForActualStart());
+      // 🔴🔴 2026-11-14：详情数据就绪 ⇒ 立刻做「详情预载」
+      //   （变体列表文本 + 首段字节），点播放时直接命中本地。
+      _prefetchCurrentEpisode();
     } else {
       // 详情接口失败时，若当前源已带有搜索返回的剧集/海报，则用它兜底展示，
       // 避免源失效时直接显示错误页面；同时继续等待豆瓣详情作为更优展示。
@@ -1276,8 +1281,6 @@ class _DetailScreenState extends State<DetailScreen> {
     await _loadFavoriteStatus(localOnly: true);
     unawaited(_loadFavoriteStatus(localOnly: false));
     await _loadPlayerBackend();
-    // 🔴🔴 2026-11-04（1.4.2 F1 修正）：用户手动切源后，预取要跟着换源。
-    unawaited(_precacheForActualStart());
     await _loadVideoDetail();
   }
 
@@ -1481,9 +1484,6 @@ class _DetailScreenState extends State<DetailScreen> {
         'currentKey=$currentSourceKey, selectedIndex=$_selectedSourceIndex, '
         'source=${_sources.isNotEmpty ? _sources[_selectedSourceIndex].source : ""}',
       );
-      // 🔴🔴 2026-11-04（1.4.2 F1 修正）：测速择优后**选中的源可能变了**
-      //   ⇒ 预取必须按新选中的源重做，否则预取的仍是旧源 ⇒ 白做。
-      unawaited(_precacheForActualStart());
     });
 
     // 选中源发生变化时，重新加载对应源的详情与播放器后端。
@@ -1563,53 +1563,6 @@ class _DetailScreenState extends State<DetailScreen> {
     } catch (e) {
       debugPrint('同步远程收藏失败: $e');
     }
-  }
-
-  /// 🔴🔴 2026-11-04（1.4.2 F1 修正）：按「**实际会起播的目标**」做首段预取。
-  ///
-  /// 【目标口径】与 [_playEpisode] 起播时用的完全一致：
-  ///   · 源  = 当前选中的源（未手动切源时优先播放记录的源）；
-  ///   · 集  = 播放记录对应的集（无记录时用当前选中集）；
-  ///   · 后端 = [PlayBackendResolver] 解析出来的那个（与起播同源同规则）；
-  ///   · 落点 = 播放记录里的播放进度（秒）。
-  ///
-  /// 【调用时机】① 详情页加载完详情后；② 测速择优完成后（源可能变了）；
-  ///   ③ 用户手动切源后。三处都调用一次，去重由 [PrecacheService] 负责。
-  Future<void> _precacheForActualStart() async {
-    final record = _playRecord;
-    if (record == null) return;
-    if (_sources.isEmpty) return;
-
-    // 源：未手动切源时优先播放记录的源（与 [_playEpisode] 的 continueSourceIndex 同规则）。
-    final effectiveIndex = _selectedSourceIndex.clamp(0, _sources.length - 1);
-    final recordIndex = _sources.indexWhere(
-      (s) => s.source == record.source && s.id == record.id,
-    );
-    final sourceIndex = (!_sourceSwitchedByUser && recordIndex >= 0)
-        ? recordIndex
-        : effectiveIndex;
-    if (sourceIndex < 0 || sourceIndex >= _sources.length) return;
-    final source = _sources[sourceIndex];
-    if (source.source.isEmpty || source.id.isEmpty) return;
-
-    // 集：播放记录对应的集（0-based）；无匹配时用当前选中集。
-    final episodeIndex = record.index > 0 ? record.index - 1 : 0;
-
-    // 后端：与起播完全同一套判定（见 [_playEpisode] 与 [PlayBackendResolver]）。
-    final backend = await PlayBackendResolver.resolve(
-      source.source,
-      source.id,
-      recordBackendName: _recordBackendNameFor(source.source, source.id),
-    );
-
-    await PrecacheService.precacheForEpisode(
-      source: source.source,
-      id: source.id,
-      title: source.title.isEmpty ? widget.title : source.title,
-      episodeIndex: episodeIndex,
-      positionSeconds: record.playTime,
-      backend: backend,
-    );
   }
 
   /// 查找指定源 ID 在当前源列表中的索引。

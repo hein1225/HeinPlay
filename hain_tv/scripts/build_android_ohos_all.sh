@@ -29,8 +29,8 @@
 #   ⚠️ 用户铁律：**一个一个平台来**，构建 → 用户验证通过 → 再下一个平台。
 #      所以默认不要一次跑全，用 STAGES 指定当前阶段。
 #
-# 产物：  dist/heinplay-1.4.1-{mobile,tv,tvLegacy}.apk
-#         dist/heinplay-1.4.1-ohos-unsigned.hap + heinplay-1.4.1-ohos-release.app
+# 产物：  dist/heinplay-1.4.2-{mobile,tv,tvLegacy}.apk
+#         dist/heinplay-1.4.2-ohos-unsigned.hap + heinplay-1.4.2-ohos-release.app
 # ==============================================================================
 set -euo pipefail
 
@@ -41,11 +41,21 @@ DIST=$REPO/dist
 STAMP=$(date +%Y%m%d-%H%M%S)
 LOG=$REPO/plan/worklogs/${STAMP}-android-ohos-build.log
 
+# 🔴🔴🔴 2026-12-02：**构建标识（BUILD_TAG）**。
+#   同一个版本号下先后交付过多个包，真机日志无法区分装的是哪一版
+#   （曾导致「包里有新代码、运行时却跑旧路径」的死结）。
+#   ⇒ 每次构建注入一个**构建时刻**标识，启动时由 AppInfoService 打日志。
+#   ⚠️ 只注入 BUILD_TAG，**不动** version / versionCode / versionName。
+BUILD_TAG="${BUILD_TAG:-$(date +%Y-%m-%dT%H:%M:%S)}"
+export BUILD_TAG
+
 mkdir -p "$DIST"
 : > "$LOG"
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 die() { echo "[FATAL] $*" | tee -a "$LOG" >&2; exit 1; }
+
+log "构建标识 BUILD_TAG=$BUILD_TAG"
 
 step() {   # step <名称> <工作目录> <环境脚本> <构建命令...>
   local name=$1 dir=$2 envscript=$3; shift 3
@@ -76,11 +86,11 @@ fi
 # ---- 4. 鸿蒙 HAP ----
 if [ "$STAGES" = all ] || [ "$STAGES" = ohos ]; then
 step "鸿蒙 HAP" "$REPO/hain_tv_ohos" "$REPO/hain_tv_ohos/scripts/env_ohos_linux.sh" \
-  flutter build hap --release -t lib/main_ohos.dart
+  flutter build hap --release -t lib/main_ohos.dart --dart-define=BUILD_TAG="$BUILD_TAG"
 
 # ---- 5. 鸿蒙 APP ----
 step "鸿蒙 APP" "$REPO/hain_tv_ohos" "$REPO/hain_tv_ohos/scripts/env_ohos_linux.sh" \
-  flutter build app --release -t lib/main_ohos.dart
+  flutter build app --release -t lib/main_ohos.dart --dart-define=BUILD_TAG="$BUILD_TAG"
 fi
 
 # ---- 6. 收集产物（只收本阶段构建出来的）----
@@ -92,21 +102,21 @@ collect() {   # collect <产物路径> <目标文件名>
 }
 if [ "$STAGES" = all ] || [ "$STAGES" = main ]; then
   collect "$REPO/hain_tv/build/app/outputs/flutter-apk/app-mobile-release.apk" \
-          "heinplay-1.4.1-mobile.apk"
+          "heinplay-1.4.2-mobile.apk"
   collect "$REPO/hain_tv/build/app/outputs/flutter-apk/app-tv-release.apk" \
-          "heinplay-1.4.1-tv.apk"
+          "heinplay-1.4.2-tv.apk"
 fi
 if [ "$STAGES" = all ] || [ "$STAGES" = legacy ]; then
   collect "$REPO/hain_tv_legacy/build/app/outputs/flutter-apk/app-tvlegacy-release.apk" \
-          "heinplay-1.4.1-tvLegacy.apk"
+          "heinplay-1.4.2-tvLegacy.apk"
 fi
 if [ "$STAGES" = all ] || [ "$STAGES" = ohos ]; then
   # 交付命名规则（2026-10-29 用户定稿）：本地交付 = 发布版 app + unsigned.hap；
   # 已签名的单应用 HAP 不作为交付物（线上 CI 只构建 unsigned.hap）。
   collect "$REPO/hain_tv_ohos/ohos/entry/build/default/outputs/default/entry-default-unsigned.hap" \
-          "heinplay-1.4.1-ohos-unsigned.hap"
+          "heinplay-1.4.2-ohos-unsigned.hap"
   collect "$REPO/hain_tv_ohos/ohos/build/outputs/default/ohos-default-signed.app" \
-          "heinplay-1.4.1-ohos-release.app"
+          "heinplay-1.4.2-ohos-release.app"
 fi
 
 log "全部完成。日志：$LOG"

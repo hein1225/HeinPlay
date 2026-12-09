@@ -21,8 +21,11 @@ import 'package:hain_tv/services/precache_service.dart';
 import '../../services/play_backend_resolver.dart';
 import 'package:hain_tv/services/search_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
+import 'package:hain_tv/services/video_refresh_rate_ohos.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/screens/mobile/player_screen.dart';
+import 'package:hain_tv/screens/mobile/poster_detail_sheet.dart';
+import 'package:hain_tv/screens/mobile/episode_locate.dart';
 import 'package:hain_tv/widgets/common/tech_loading_indicator.dart';
 
 class MobileDetailScreen extends StatefulWidget {
@@ -216,6 +219,36 @@ class MobileDetailScreen extends StatefulWidget {
 }
 
 class _MobileDetailScreenState extends State<MobileDetailScreen> {
+  /// 🔴🔴🔴 2026-12-02：预览区**一页**的集数（2 行 × 5 列 = 10 集）与列数。
+  ///   页与页横向滑动 ⇒ 用户不点弹窗也能一路滑到最后一集。
+  ///   （定义在 [episode_locate.dart]，与测试共用同一份，避免两处漂移。）
+  static const int _kEpisodePreviewPageSize = kEpisodePreviewPageSize;
+
+  /// 预览区/弹窗网格的列数（5 列）。
+  static const int _kEpisodePreviewColumns = kEpisodePreviewColumns;
+
+  /// 预览区单行集数格的高度（与格宽同尺寸，圆角方块）。
+  static const double _kEpisodePreviewRowHeight = 52;
+
+  /// 「查看更多」弹窗里每**书签分组**的集数（100 集 ⇒ 标签 1-100 / 100-200）。
+  static const int _kEpisodeGroupSize = 100;
+
+  /// 🔴🔴🔴 2026-12-02：详情页下半区的**书签页签**。
+  ///
+  /// 【用户要求（2026-12-02）】
+  ///   「播放按钮与选集之间的视频简介等信息采用与选集**并列的书签**显示选择
+  ///   （简介），**点击才会显示**。」
+  ///   ⇒ 原来「播放按钮 ↔ 选集」之间那一大块（简介、导演、编剧、主演、
+  ///     首播、制片国家/语言、类型）不再直接铺在页面上，
+  ///     而是收进「简介」页签，与「选集」并列。
+  ///
+  /// 【默认页签】选集（0）—— 详情页的主要动作是选集看剧。
+  /// 【为什么不做成自动切换】用户明确说「点击才会显示」。
+  int _detailTabIndex = 0;
+
+  /// 页签标题（与 [_buildDetailTabs] 的顺序严格一致）。
+  static const List<String> _kDetailTabs = ['选集', '简介'];
+
   bool _detailLoading = true;
   bool _doubanLoading = true;
   bool _speedTesting = false;
@@ -255,7 +288,289 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
   VideoPlayerBackend? _previewBackend;
   final List<StreamSubscription> _previewSubscriptions = [];
   final ScrollController _scrollController = ScrollController();
-  final Map<int, GlobalKey> _episodeKeys = {};
+  // 🔴 2026-12-02：删除 `_episodeKeys`（GlobalKey 复用导致 Duplicate GlobalKey，
+  //   打开「查看更多」弹窗时页面集数区会重建刷新）。改用带作用域的 ValueKey。
+
+  /// 🔴🔴🔴 2026-12-02：详情页预览区（横向集数列表）的滚动控制器。
+  ///
+  /// 【为什么需要】有播放记录时，详情页打开就应该**自动定位到续播的那一集**，
+  ///   否则用户看到的是「第 1 集」，得自己横向滑几百格才能找到上次看的位置。
+  ///   横向列表要定位到第 N 集，必须靠控制器 `jumpTo`（不能用 GlobalKey，
+  ///   那正是上一轮 Duplicate GlobalKey 的来源）。
+  final ScrollController _episodePreviewScrollController =
+      ScrollController();
+
+  /// 预览区每格的**逻辑宽度**（格宽 + 间距），用于把集号换算成滚动偏移。
+  /// 由 [LayoutBuilder] 在布局时写入。
+  double _episodePreviewStride = 0;
+
+  /// 🔴🔴🔴 2026-12-02：选集弹窗内网格的滚动控制器（用于定位到续播集）。
+  final ScrollController _episodeSheetScrollController = ScrollController();
+
+  /// 选集弹窗内网格每格的**逻辑宽度**（格宽 + 间距），用于换算滚动偏移。
+  double _episodeSheetStride = 0;
+
+  /// 🔴🔴🔴 2026-12-02：**待定位的集号**（预览区）。
+  ///
+  /// 【为什么需要】播放记录是**异步**加载的 ⇒ 详情页首次 build 时
+  ///   `_selectedEpisodeIndex` 还是 0 ⇒ 那一次定位的目标是错的（第 1 集）。
+  /// ⇒ 播放记录到位后（`_applyPlayRecordSelection`）用它重新定位。
+  int? _pendingPreviewLocateEpisode;
+
+  /// 预览区定位的**重试计数**（防止无限重试）。
+  int _previewLocateRetry = 0;
+
+  /// 🔴🔴🔴 2026-12-02：预览区是否**已经完成过一次自动定位**。
+  ///
+  /// 【为什么需要】`_buildEpisodes` 每次 build 都会触发一次定位回调。
+  ///   若定位已经成功过，之后用户手动横向滑动（页面状态变化 → 重建）时，
+  ///   又会被拉回续播集 ⇒ 「与用户手动滑动打架」。
+  /// ⇒ 定位成功后置位；播放记录到位后（`_relocatePreviewToResumeEpisode`）
+  ///   才复位并允许重新定位一次。
+  bool _previewLocateDone = false;
+
+  /// 🔴🔴🔴 2026-12-02：预览区定位的**重试上限**。
+  ///
+  /// 【为什么是 5 帧】ListView 的 `maxScrollExtent` 在首次布局后即可用
+  ///   （实测 1~2 帧）；给 5 帧余量足够覆盖「异步播放记录 + 布局」两个因素。
+  static const int _kPreviewLocateMaxRetry = 5;
+
+  // 🔴🔴🔴 2026-12-02：**横屏布局**（两栏）的选集网格。
+
+  /// 🔴🔴🔴 2026-12-02：横屏右栏「选集」的**竖向多行网格**滚动控制器。
+  ///
+  /// 【与竖屏预览区的区别】
+  ///   · 竖屏预览区 = 横向分页（一页 5 集，横向滑动）；
+  ///   · 横屏右栏   = 竖向网格（多行，**纵向滑动**）——
+  ///     用户 2026-12-02 明确要求「选集采用多行显示，竖向滑动」。
+  final ScrollController _landscapeGridScrollController = ScrollController();
+
+  /// 🔴🔴🔴 2026-12-02：横屏**左栏**的纵向滚动控制器。
+  ///
+  /// 【为什么要独立的】竖屏整页用的是 [_scrollController]；
+  ///   同一个 ScrollController 挂到两个不同滚动视图上会抛
+  ///   "ScrollController attached to multiple scroll views"，
+  ///   且旋转屏幕时残留的滚动位置也不对 ⇒ 独立一个。
+  final ScrollController _landscapeScrollController = ScrollController();
+
+  /// 横屏网格每格的**逻辑高度**（格高 + 行间距），用于把集号换算成纵向偏移。
+  /// 由 [LayoutBuilder] 在布局时写入。
+  double _landscapeGridStride = 0;
+
+  /// 横屏网格的**列数**（由右栏宽度自适应算出）。
+  /// 用于把集号换算成行号。
+  int _landscapeGridColumns = 3;
+
+  /// 🔴🔴🔴 2026-12-02：横屏网格是否**已经完成过一次自动定位**。
+  ///
+  /// 【为什么独立于 [_previewLocateDone]]】横屏与竖屏是**两套布局**，
+  ///   各自的滚动容器独立 ⇒ 定位状态也必须独立；
+  ///   且旋转屏幕会重建布局 ⇒ 需要能重新定位一次。
+  bool _landscapeLocateDone = false;
+
+  /// 🔴🔴🔴 2026-12-02：把预览区（横向两行集数）**定位到指定集**。
+  ///
+  /// 【为什么按页定位】预览区是「一页 10 集（2 行 × 5 列）」的横向分页列表，
+  ///   续播集可能落在任意一页 ⇒ 目标偏移 = 该集所在页的页号 × 页宽。
+  ///
+  /// 【为什么用 displayIndices 反查】列表按 [_episodeSortAscending] 排序，
+  ///   屏幕上第 N 格未必是第 N 集（倒序时完全相反）⇒ 必须先在**显示序**里
+  ///   找到该集的位置，再换算成页号。
+  ///
+  /// 【幂等】已定位到同一页则直接返回，避免用户手动滑动后被反复拉回。
+  void _scrollPreviewToEpisode(int originalIndex, List<int> displayIndices) {
+    if (!mounted) return;
+    // 🔴🔴🔴 2026-12-02：**诊断日志**（定位失败时能一眼看出卡在哪一步）。
+    if (!_episodePreviewScrollController.hasClients) {
+      debugPrint(
+        '[预览定位] ✗ 控制器未挂载 ⇒ 定位无法执行（集=$originalIndex）',
+      );
+      return;
+    }
+    final target = episodePreviewScrollOffset(
+      displayIndices: displayIndices,
+      originalIndex: originalIndex,
+      stride: _episodePreviewStride,
+    );
+    if (target == null) {
+      debugPrint(
+        '[预览定位] ✗ 换算不出目标（集=$originalIndex，'
+        'stride=$_episodePreviewStride，显示位置='
+        '${episodeDisplayPosition(displayIndices, originalIndex)}）',
+      );
+      return;
+    }
+    final max = _episodePreviewScrollController.position.maxScrollExtent;
+    // 🔴🔴🔴 2026-12-02：**滚动范围还没算出来时不能跳**。
+    //
+    //   真机反馈「预览集数未定位到续播集」——根因有二：
+    //   ① post-frame 回调执行时，`maxScrollExtent` 仍可能是 **0**
+    //      （ListView 的 itemExtent 布局尚未完成）⇒ `clamp(0, 0)` = 0
+    //      ⇒ `jumpTo(0)` ⇒ **看起来完全没定位**；
+    //   ② 播放记录是**异步**加载的 ⇒ 首次 build 时 `_selectedEpisodeIndex`
+    //      还是 0 ⇒ 那一次定位的目标就是第 1 集（错的）。
+    //
+    //   ⇒ ① 用「滚动范围为 0 ⇒ 放弃本次，下一帧重试」；
+    //     ② 由 [_pendingPreviewLocateEpisode] 记住「要定位哪一集」，
+    //        等播放记录到位（`_applyPlayRecordSelection`）后再触发。
+    if (max <= 0) {
+      debugPrint('[预览定位] … 滚动范围未就绪（max=$max），第 $_previewLocateRetry 次重试');
+      _pendingPreviewLocateEpisode = originalIndex;
+      _schedulePreviewLocateRetry(displayIndices);
+      return;
+    }
+    final clamped = target.clamp(0.0, max);
+    // 已在目标页的**可视范围内** ⇒ 不动（避免与用户手动滑动打架）。
+    //
+    // 🔴🔴🔴 2026-12-02：判据从「目标点落在 [offset, offset+viewport-stride]」
+    //   改为「目标点落在视口内」。
+    //
+    // 【为什么必须改】原判据的区间长度 = viewport − stride，而
+    //   stride = pageWidth = **恰好等于 maxWidth**（5 格 + 4 间距正好铺满），
+    //   viewport = maxWidth − 2×AppSpacing.lg ⇒ 区间长度 = **负数**
+    //   ⇒ 判定恒为「不可见」⇒ 每次 build 都会 jumpTo 把用户拉回。
+    //   改成「目标起点在视口内」后：跳到目标页后 offset == clamped
+    //   ⇒ 判定为可见 ⇒ 幂等，不会与用户手动滑动打架。
+    final viewport = _episodePreviewScrollController.position.viewportDimension;
+    final visible = clamped >= _episodePreviewScrollController.offset &&
+        clamped < _episodePreviewScrollController.offset + viewport;
+    if (visible) {
+      _previewLocateDone = true;
+      debugPrint(
+        '[预览定位] ✓ 目标已可视（集=$originalIndex，页='
+        '${episodePreviewPageOf(displayIndices, originalIndex)}，offset='
+        '${_episodePreviewScrollController.offset.toStringAsFixed(1)}）',
+      );
+      _pendingPreviewLocateEpisode = null;
+      return;
+    }
+    _episodePreviewScrollController.jumpTo(clamped);
+    _previewLocateDone = true;
+    debugPrint(
+      '[预览定位] ✓ 已跳转（集=$originalIndex，页='
+      '${episodePreviewPageOf(displayIndices, originalIndex)}，'
+      '${_episodePreviewScrollController.offset.toStringAsFixed(1)} → '
+      '${clamped.toStringAsFixed(1)}）',
+    );
+    _pendingPreviewLocateEpisode = null;
+  }
+
+  /// 🔴🔴🔴 2026-12-02：预览区定位**重试**（滚动范围还没算出来时）。
+  void _schedulePreviewLocateRetry(List<int> displayIndices) {
+    if (_previewLocateRetry >= _kPreviewLocateMaxRetry) return;
+    _previewLocateRetry++;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = _pendingPreviewLocateEpisode;
+      if (!mounted || target == null) return;
+      _scrollPreviewToEpisode(target, displayIndices);
+    });
+  }
+
+  /// 🔴🔴🔴 2026-12-02：播放记录到位后**重新触发**预览区定位。
+  ///
+  /// 【为什么】见 [_pendingPreviewLocateEpisode] 的说明 ——
+  ///   播放记录异步到达时，首次 build 的定位目标是错的（第 1 集）。
+  void _relocatePreviewToResumeEpisode() {
+    if (_videoDetail == null) return;
+    final detail = _videoDetail!;
+    if (detail.episodes.isEmpty) return;
+    final titles = detail.episodesTitles.isNotEmpty
+        ? detail.episodesTitles
+        : List.generate(detail.episodes.length, (i) => '第${i + 1}集');
+    final displayIndices = _episodeSortAscending
+        ? List<int>.generate(detail.episodes.length, (i) => i)
+        : List<int>.generate(detail.episodes.length, (i) => i).reversed.toList();
+    // 重置重试计数（新一轮定位）。
+    _previewLocateRetry = 0;
+    // 🔴🔴🔴 2026-12-02：允许本轮重新定位
+    //   （首次 build 那次定位的目标是「第 1 集」，错的）。
+    _previewLocateDone = false;
+    _pendingPreviewLocateEpisode = _selectedEpisodeIndex;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _scrollPreviewToEpisode(_selectedEpisodeIndex, displayIndices);
+    });
+    // 抑制未使用变量告警（titles 仅用于保证签名一致，实际由 _buildEpisodes 负责）。
+    assert(titles.length == detail.episodes.length);
+  }
+
+  /// 🔴🔴🔴 2026-12-02：把选集**弹窗**的网格定位到指定集。
+  ///
+  /// 【偏移换算】弹窗网格固定 5 列 ⇒ 该集所在行 = 它在组内的位置 ~/ 5；
+  ///   纵向偏移 = 行号 × (格高 + 行间距)。格高 = 格宽（正方形）。
+  void _scrollSheetToEpisode(int originalIndex, List<int> groupIndices) {
+    if (!mounted) return;
+    if (!_episodeSheetScrollController.hasClients) return;
+    final target = episodeSheetScrollOffset(
+      groupIndices: groupIndices,
+      originalIndex: originalIndex,
+      stride: _episodeSheetStride,
+    );
+    if (target == null) return;
+    final max = _episodeSheetScrollController.position.maxScrollExtent;
+    final clamped = target.clamp(0.0, max);
+    if ((_episodeSheetScrollController.offset - clamped).abs() <
+        _episodeSheetStride / 2) {
+      return;
+    }
+    _episodeSheetScrollController.jumpTo(clamped);
+  }
+
+  /// 🔴🔴🔴 2026-12-02：把**横屏右栏**的竖向选集网格定位到指定集。
+  ///
+  /// 【与竖屏预览区的差别】
+  ///   · 竖屏：横向分页，偏移 = 页号 × 页宽（横向滑动）；
+  ///   · 横屏：竖向多行网格，偏移 = 行号 × (格高 + 行距)（**纵向滑动**）。
+  ///
+  /// 【幂等】已在可视范围内则不动，避免与用户手动滑动打架。
+  void _scrollLandscapeGridToEpisode(
+    int originalIndex,
+    List<int> displayIndices, {
+    required int columns,
+  }) {
+    if (!mounted) return;
+    if (!_landscapeGridScrollController.hasClients) {
+      debugPrint('[横屏选集定位] ✗ 控制器未挂载（集=$originalIndex）');
+      return;
+    }
+    final target = episodeGridScrollOffset(
+      displayIndices: displayIndices,
+      originalIndex: originalIndex,
+      columns: columns,
+      stride: _landscapeGridStride,
+    );
+    if (target == null) {
+      debugPrint(
+        '[横屏选集定位] ✗ 换算不出目标（集=$originalIndex，'
+        '列数=$columns，stride=$_landscapeGridStride）',
+      );
+      return;
+    }
+    final max = _landscapeGridScrollController.position.maxScrollExtent;
+    if (max <= 0) {
+      debugPrint('[横屏选集定位] … 滚动范围未就绪（max=$max）');
+      return;
+    }
+    final clamped = target.clamp(0.0, max);
+    final viewport = _landscapeGridScrollController.position.viewportDimension;
+    final visible = clamped >= _landscapeGridScrollController.offset &&
+        clamped < _landscapeGridScrollController.offset + viewport;
+    if (visible) {
+      _landscapeLocateDone = true;
+      debugPrint(
+        '[横屏选集定位] ✓ 目标已可视（集=$originalIndex，'
+        'offset=${_landscapeGridScrollController.offset.toStringAsFixed(1)}）',
+      );
+      return;
+    }
+    _landscapeGridScrollController.jumpTo(clamped);
+    _landscapeLocateDone = true;
+    debugPrint(
+      '[横屏选集定位] ✓ 已跳转（集=$originalIndex，'
+      '${_landscapeGridScrollController.offset.toStringAsFixed(1)} → '
+      '${clamped.toStringAsFixed(1)}）',
+    );
+  }
 
   /// 与播放页共享源列表，进入全屏播放后搜索/测速仍会继续，
   /// 新源可实时同步到播放页的换源列表。
@@ -331,7 +646,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
       if (!mounted) return;
       if (_playRecord != null) {
         setState(() => _applyPlayRecordSelection());
-        _scrollToSelectedEpisode();
       }
       _loadData();
     });
@@ -407,9 +721,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
             _applyPlayRecordSelection();
           }
         });
-        if (applySelection && record != null) {
-          _scrollToSelectedEpisode();
-        }
         // 播放记录加载完成后，若尚未开始测速则触发一次，确保原始源被优先测速。
         if (record != null && _sources.length >= 2) {
           _maybeStartSpeedTest();
@@ -442,28 +753,23 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
       // 详情尚未加载完成时先暂存，后续加载后再应用
       _selectedEpisodeIndex = episodeIndex;
     }
-  }
-
-  /// 将当前选中的集数滚动到可视区域。
-  void _scrollToSelectedEpisode() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final key = _episodeKeys[_selectedEpisodeIndex];
-      final ctx = key?.currentContext;
-      if (ctx != null && ctx.mounted) {
-        Scrollable.ensureVisible(
-          ctx,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-          alignment: 0.5,
-        );
-      }
-    });
+    // 🔴🔴🔴 2026-12-02：选集**定位到续播集**。
+    //
+    // 【为什么必须在这里触发】播放记录是异步加载的 ⇒ 详情页首次 build 时
+    //   `_selectedEpisodeIndex` 还是 0 ⇒ 预览区的首次定位目标是「第 1 集」
+    //   （错的）⇒ 用户看到的就是「没定位到续播集」。
+    // ⇒ 播放记录一到位就重新定位一次。
+    _relocatePreviewToResumeEpisode();
   }
 
   @override
   void dispose() {
     _disposePreviewPlayer();
     _scrollController.dispose();
+    _episodePreviewScrollController.dispose();
+    _episodeSheetScrollController.dispose();
+    _landscapeGridScrollController.dispose();
+    _landscapeScrollController.dispose();
     _sourcesNotifier.dispose();
     super.dispose();
   }
@@ -888,10 +1194,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
         _applyPlayRecordSelection();
       }
     });
-    if (isFinal && _playRecord != null) {
-      _scrollToSelectedEpisode();
-    }
-
     // 视频详情尚未加载时，自动加载当前选中源
     if (isFinal && _videoDetail == null && _currentSource.source.isNotEmpty) {
       unawaited(_loadVideoDetail());
@@ -987,9 +1289,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
         _pendingSpeedTestRestart = true;
       }
 
-      if (_playRecord != null) {
-        _scrollToSelectedEpisode();
-      }
       // 视频标题已确定后，用源标题/视频标题再次尝试匹配播放记录。
       if (_playRecord == null) {
         unawaited(_loadPlayRecord(force: true, applySelection: true));
@@ -1630,6 +1929,13 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
       // 读取失败时沿用当前状态值，不因设置读取异常而阻断播放。
     }
 
+    // 🔴🔴 2026-11-30：**先**请求 120Hz 合成，再进播放页。
+    //   顺序很关键：mpv 视图是在播放页构建时才创建的，它的 vsync 栅格
+    //   在创建那一刻就定下来（原生侧读同一个「视频刷新率开关」）。
+    //   若在 mpv 视图创建之后才置位，就会出现「mpv 栅格 60Hz / 合成器 120Hz」
+    //   的单边错位（2026-10-28 那次 A/V 失同步的同类问题）。
+    await VideoRefreshRateOhos.enable();
+
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MobilePlayerScreen(
@@ -1667,6 +1973,612 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     }
   }
 
+  /// 【2026-11-20 视觉打磨】沉浸式 Hero 海报区。
+  ///
+  /// 【布局】海报作为**满宽背景**（不是居中小图），底部叠加大标题与信息胶囊：
+  ///   豆瓣评分（按 [AppColors.ratingColor] 四档配色）/ 年代 / 类型 / 集数。
+  ///   渐变遮罩自下而上把海报融入页面背景，使下方内容看起来「浮」在海报之上。
+  Widget _buildHeroSection() {
+    final screenWidth = MediaQuery.of(context).size.width;
+    final screenHeight = MediaQuery.of(context).size.height;
+    // Hero 容器高度：视口高度的 ~62%，用于承载标题与胶囊信息层。
+    final heroHeight = screenHeight * 0.62;
+    // 【2026-11-20】豆瓣海报是竖版，要求**占满屏幕宽度**且**在点击前不显示完**
+    //   （沉浸式背景，超出视口下沿被裁掉，滚动后才逐渐看全）。
+    //   因此海报实际渲染高度远大于容器高度，用 Stack 溢出裁切实现。
+    final posterHeight = screenWidth * 1.55;
+
+    final rating = _doubanDetails?.rate ?? _doubanSearchRate;
+
+    return SizedBox(
+      height: heroHeight,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 背景海报（满宽 + 溢出视口下沿，滚动时才看全）
+          // 【2026-11-20】点击可打开「完整海报 + 简介 + 选集」沉浸浮层。
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: posterHeight,
+            child: GestureDetector(
+              onTap: _openPosterDetailSheet,
+              child: _buildPoster(),
+            ),
+          ),
+          // 底部渐变：把海报融入页面背景（沉浸感的核心）
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.45, 1.0],
+                colors: [
+                  const Color(0x66000000),
+                  Colors.transparent,
+                  AppColors.bgApp,
+                ],
+              ),
+            ),
+          ),
+          // 左上角悬浮返回按钮（圆形玻璃底，与原型一致）
+          Positioned(
+            left: AppSpacing.md,
+            top: MediaQuery.paddingOf(context).top + AppSpacing.md,
+            child: GestureDetector(
+              onTap: () => Navigator.of(context).maybePop(),
+              child: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0x66000000),
+                  border: Border.all(color: const Color(0x26FFFFFF), width: 0.8),
+                ),
+                child: const Icon(
+                  Icons.arrow_back_ios_new,
+                  size: 16,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ),
+          // 底部信息层
+          Positioned(
+            left: AppSpacing.lg,
+            right: AppSpacing.lg,
+            bottom: AppSpacing.md,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  widget.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 28,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                    height: 1.2,
+                    shadows: [
+                      Shadow(color: Color(0x66000000), blurRadius: 12),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                // 「豆瓣 9.2」：分数高亮（≥9.0 金黄），「豆瓣」二字弱化。
+                if (rating != null && rating.isNotEmpty)
+                  _buildRatingLine(rating),
+                const SizedBox(height: 4),
+                // 「2026 · 剧情 · 悬疑」一行灰字（信息不丢，只是换成弱化排版）。
+                if (_heroMetaLine.isNotEmpty)
+                  Text(
+                    _heroMetaLine,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 13,
+                      color: Colors.white.withValues(alpha: 0.78),
+                      shadows: const [
+                        Shadow(color: Color(0x66000000), blurRadius: 8),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 打开「完整海报 + 简介 + 选集」沉浸浮层。
+  ///
+  /// 【2026-11-20】新增：点击详情页的沉浸式背景海报即可查看完整海报、
+  ///   豆瓣简介与演职信息，并可在浮层内展开/收起选集。
+  void _openPosterDetailSheet() {
+    final detail = _videoDetail;
+    final titles = (detail != null && detail.episodesTitles.isNotEmpty)
+        ? detail.episodesTitles
+        : (detail != null
+              ? List.generate(
+                  detail.episodes.length,
+                  (i) => '第${i + 1}集',
+                )
+              : const <String>[]);
+
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        barrierColor: const Color(0xB3000000),
+        barrierDismissible: true,
+        transitionDuration: const Duration(milliseconds: 280),
+        pageBuilder: (context, animation, secondaryAnimation) {
+          return PosterDetailSheet(
+            title: widget.title,
+            posterUrl: _doubanDetails?.poster ?? widget.poster ?? '',
+            details: _doubanDetails,
+            episodeTitles: titles,
+            selectedEpisodeIndex: _selectedEpisodeIndex,
+            onPlayEpisode: (index) {
+              // 先关闭浮层，再起播，避免浮层把播放器页一起 pop 掉。
+              Navigator.of(context).pop();
+              _playEpisode(index);
+            },
+          );
+        },
+        transitionsBuilder: (context, animation, secondary, child) {
+          final curved = CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutCubic,
+          );
+          return FadeTransition(
+            opacity: curved,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, 0.06),
+                end: Offset.zero,
+              ).animate(curved),
+              child: child,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Hero 区的豆瓣评分行：「豆瓣」弱化 + 分数高亮。
+  ///
+  /// 【2026-11-30 风格美化】原来是带底色的实心胶囊（跟海报抢眼），
+  ///   现在改成效果图那种「弱化标签 + 大号分数」的排版。
+  ///   分数配色沿用 [AppColors.ratingColor] 的四档逻辑，≥9.0 用金黄。
+  Widget _buildRatingLine(String rating) {
+    // 评分颜色统一走 AppColors.ratingColor 的分区色（>=9.0 蓝 / >=8.0 绿 /
+    // >=6.0 黄 / <6.0 红），与全应用其它评分徽章一致。
+    final Color scoreColor = AppColors.ratingColor(rating);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        Text(
+          '豆瓣',
+          style: TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: Colors.white.withValues(alpha: 0.85),
+            shadows: const [
+              Shadow(color: Color(0x66000000), blurRadius: 8),
+            ],
+          ),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          rating,
+          style: TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 17,
+            fontWeight: FontWeight.w800,
+            color: scoreColor,
+            shadows: const [
+              Shadow(color: Color(0x66000000), blurRadius: 8),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 🔴🔴🔴 2026-12-02：**横屏**用的评分行（浅色背景 ⇒ 不能用 Hero 的白字版）。
+  ///
+  /// 【为什么不能直接复用 [_buildRatingLine]]】那个是给 Hero 海报背景用的
+  ///   （白字 + 黑色阴影）⇒ 放到横屏左栏的浅色背景上会看不清。
+  Widget _buildLandscapeRatingLine(String rating) {
+    final scoreColor = AppColors.ratingColor(rating);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        Text(
+          '豆瓣',
+          style: TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: AppColors.textSecondary,
+          ),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          rating,
+          style: TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 17,
+            fontWeight: FontWeight.w800,
+            color: scoreColor,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Hero 区标题下方的一行弱化元信息：「2026 · 剧情 · 悬疑 · 共 12 集」。
+  String get _heroMetaLine {
+    final parts = <String>[];
+    if (widget.year.isNotEmpty) parts.add(widget.year);
+    final genres = _doubanDetails?.genres ?? [];
+    if (genres.isNotEmpty) parts.add(genres.take(3).join(' · '));
+    final totalEpisodes = _doubanDetails?.totalEpisodes;
+    if (totalEpisodes != null && totalEpisodes > 0) {
+      parts.add('共 $totalEpisodes 集');
+    }
+    return parts.join(' · ');
+  }
+
+  // ==========================================================================
+  // 🔴🔴🔴 2026-12-02：**横屏两栏布局**
+  //
+  // 【用户要求（2026-12-02）】
+  //   「视频详情页横屏显示布局，原来仍然是竖屏布局，改为两栏布局
+  //     视频简介在左边，选集、播放源在右侧，选集采用多行显示，竖向滑动。」
+  //
+  // 【为什么不能沿用竖屏布局】
+  //   竖屏版是「Hero 海报（占屏高 62%）→ 播放按钮 → 页签 → 内容 → 播放源」
+  //   的**单列纵向长页**。横屏时屏高只有屏宽的 ~0.5，
+  //   Hero 就吃掉大半屏，剩下的内容被压到极窄的一条 ⇒ 实际不可用。
+  //
+  // 【横屏结构】
+  //   Row(
+  //     ├─ 左栏（flex 5，自带纵向滚动）：
+  //     │    海报（限高） + 标题/评分/元信息 + 播放按钮 + **视频简介**
+  //     └─ 右栏（flex 6）：
+  //          **选集**（竖向多行网格，纵向滑动） + **播放源**
+  //   )
+  //
+  // 【为什么选集用竖向网格而不是横向分页】
+  //   竖屏预览区是「横向分页（一页 5 集）」，因为竖屏宽度窄。
+  //   横屏右栏宽度大 ⇒ 用**固定列数的竖向网格**，多行铺开、纵向滑动，
+  //   一屏能看到几十集（用户要求「多行显示，竖向滑动」）。
+  // ==========================================================================
+
+  /// 横屏左栏：海报 + 标题 + 评分 + 播放按钮 + 视频简介。
+  Widget _buildLandscapeLeftColumn({
+    required double maxHeight,
+  }) {
+    final rating = _doubanDetails?.rate ?? _doubanSearchRate;
+    return SingleChildScrollView(
+      controller: _landscapeScrollController,
+      // 安全区已由 `_buildLandscapeLayout()` 在外层统一避让，这里只留内容内边距，
+      // 否则顶部 inset 会被叠加两次（左栏内容整体下沉一整个状态栏高度）。
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.lg,
+        AppSpacing.md,
+        AppSpacing.md,
+        AppSpacing.lg,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 海报：横屏下限制最大高度，避免占满整栏。
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight * 0.46),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(AppRadius.md),
+              child: AspectRatio(
+                aspectRatio: 2 / 3,
+                child: _buildPoster(),
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.md),
+          Text(
+            widget.title,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              color: AppColors.textPrimary,
+              height: 1.25,
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          if (rating != null && rating.isNotEmpty)
+            _buildLandscapeRatingLine(rating),
+          if (_heroMetaLine.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              _heroMetaLine,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'NotoSansSC',
+                fontSize: 13,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+          const SizedBox(height: AppSpacing.md),
+          _buildActionButtons(),
+          const SizedBox(height: AppSpacing.lg),
+          // 🔴 「视频简介」在左栏。
+          Text(
+            '视频简介',
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          _buildInfoSection(),
+        ],
+      ),
+    );
+  }
+
+  /// 横屏右栏上部的「选集」区块（**竖向多行网格**，纵向滑动）。
+  Widget _buildLandscapeEpisodes({
+    required List<String> titles,
+    required List<int> displayIndices,
+  }) {
+    final detail = _videoDetail!;
+    // 🔴 有播放记录 ⇒ 自动定位到续播的那一集（与竖屏同机制）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_landscapeLocateDone) return;
+      _scrollLandscapeGridToEpisode(
+        _selectedEpisodeIndex,
+        displayIndices,
+        columns: _landscapeGridColumns,
+      );
+    });
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: Row(
+            children: [
+              Text(
+                '选集',
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const SizedBox(width: AppSpacing.md),
+              Text(
+                '共 ${detail.episodes.length} 集',
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 12.5,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              // 正序 / 倒序
+              GestureDetector(
+                onTap: () =>
+                    setState(() => _episodeSortAscending = !_episodeSortAscending),
+                behavior: HitTestBehavior.opaque,
+                child: Text(
+                  _episodeSortAscending ? '正序 ▸' : '▸ 正序',
+                  style: TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.primary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppSpacing.md),
+              // 「查看更多」弹窗（>100 集按书签分组）
+              if (detail.episodes.length > _kEpisodeGroupSize)
+                GestureDetector(
+                  onTap: () => _showEpisodePickerSheet(
+                    titles: titles,
+                    displayIndices: displayIndices,
+                  ),
+                  behavior: HitTestBehavior.opaque,
+                  child: Text(
+                    '查看更多 ›',
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.primary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        // 🔴🔴🔴 竖向多行网格 —— 纵向滑动。
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const gap = AppSpacing.sm;
+              // 列数按右栏宽度算：目标格宽 ~64px，列数自适应。
+              const targetCell = 64.0;
+              var columns = ((constraints.maxWidth - AppSpacing.lg * 2) ~/
+                      (targetCell + gap))
+                  .floor();
+              if (columns < 3) columns = 3;
+              if (columns > 10) columns = 10;
+              _landscapeGridColumns = columns;
+              final cell =
+                  (constraints.maxWidth - AppSpacing.lg * 2 - gap * (columns - 1)) /
+                  columns;
+              _landscapeGridStride = cell + gap;
+              return GridView.builder(
+                // 🔴🔴🔴 2026-12-02：**必须挂 controller**（否则 jumpTo 定位
+                //   的第一行就短路 ⇒ 定位永远是死代码）。
+                controller: _landscapeGridScrollController,
+                padding: const EdgeInsets.fromLTRB(
+                  AppSpacing.lg,
+                  0,
+                  AppSpacing.lg,
+                  AppSpacing.md,
+                ),
+                physics: const BouncingScrollPhysics(),
+                gridDelegate:
+                    SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      crossAxisSpacing: gap,
+                      mainAxisSpacing: gap,
+                      childAspectRatio: 1,
+                    ),
+                itemCount: displayIndices.length,
+                itemBuilder: (_, i) {
+                  final originalIndex = displayIndices[i];
+                  return _buildEpisodeCell(
+                    title: titles[originalIndex],
+                    originalIndex: originalIndex,
+                    selected: _selectedEpisodeIndex == originalIndex,
+                    size: cell,
+                    // 🔴 横屏网格独立 key 作用域，避免与竖屏预览区/弹窗冲突。
+                    keyScope: 'landscape',
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 横屏右栏：选集（上，弹性）+ 播放源（下，固定高度）。
+  Widget _buildLandscapeRightColumn() {
+    final detail = _videoDetail;
+    final titles = (detail != null && detail.episodesTitles.isNotEmpty)
+        ? detail.episodesTitles
+        : List.generate(
+            detail?.episodes.length ?? 0,
+            (i) => '第${i + 1}集',
+          );
+    final displayIndices = _episodeSortAscending
+        ? List<int>.generate(detail?.episodes.length ?? 0, (i) => i)
+        : List<int>.generate(detail?.episodes.length ?? 0, (i) => i)
+              .reversed
+              .toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (detail != null && detail.episodes.isNotEmpty)
+          Expanded(
+            child: _buildLandscapeEpisodes(
+              titles: titles,
+              displayIndices: displayIndices,
+            ),
+          )
+        else
+          const Expanded(child: SizedBox.shrink()),
+        // 🔴 播放源在右栏底部。
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: _buildSourceSelector(compact: true),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+      ],
+    );
+  }
+
+  /// 横屏必须避让的系统安全区。
+  ///
+  /// ⚠️ 全局 `SystemUiMode.edgeToEdge`（见 `main_ohos.dart`）会让内容画到状态栏、
+  /// 导航条下面。若不做避让，「选集」标题、网格、播放源会被状态栏压住
+  /// （2026-12-02 真机截图确认）。
+  ///
+  /// ⚠️⚠️ **鸿蒙横屏时 `MediaQuery.padding` 为 0**：截图中左栏原本已用
+  /// `MediaQuery.paddingOf(context).top` 做避让，海报却仍然顶到状态栏图标上，
+  /// 说明引擎在横屏没有注入 window padding（`viewPadding` 同样为 0）。
+  /// ⇒ 不能只依赖 MediaQuery，必须用固定下限兜底。
+  ///
+  /// 兜底值口径：鸿蒙状态栏高度约 32~38vp，取 [kLandscapeTopInsetFallback] = 38，
+  /// 与 MediaQuery 取**较大者**（避免两者叠加，也避免平台真上报时又被压小）。
+  /// 同时打印实测值，便于下一轮日志核对平台到底上报了多少。
+  static const double kLandscapeTopInsetFallback = 38;
+
+  EdgeInsets _landscapeSafeInsets() {
+    final mq = MediaQuery.of(context);
+    double pick(double padding, double viewPadding) =>
+        padding > 0 ? padding : viewPadding;
+    final top = pick(mq.padding.top, mq.viewPadding.top);
+    final realTop =
+        top > kLandscapeTopInsetFallback ? top : kLandscapeTopInsetFallback;
+    debugPrint(
+      '[横屏安全区] padding=(${mq.padding.left},${mq.padding.top},'
+      '${mq.padding.right},${mq.padding.bottom}) '
+      'viewPadding=(${mq.viewPadding.left},${mq.viewPadding.top},'
+      '${mq.viewPadding.right},${mq.viewPadding.bottom}) '
+      '⇒ 实际避让上=$realTop',
+    );
+    return EdgeInsets.only(
+      top: realTop,
+      bottom: pick(mq.padding.bottom, mq.viewPadding.bottom),
+      left: pick(mq.padding.left, mq.viewPadding.left),
+      right: pick(mq.padding.right, mq.viewPadding.right),
+    );
+  }
+
+  /// 横屏整体布局：**左栏简介 / 右栏选集 + 播放源**。
+  Widget _buildLandscapeLayout() {
+    final size = MediaQuery.of(context).size;
+    final insets = _landscapeSafeInsets();
+    // 🔴 安全区在最外层统一避让一次，左右两栏都不必各自重复计算。
+    return Padding(
+      padding: insets,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            flex: 5,
+            child: _buildLandscapeLeftColumn(maxHeight: size.height),
+          ),
+          VerticalDivider(width: 1, color: AppColors.border),
+          Expanded(
+            flex: 6,
+            child: _buildLandscapeRightColumn(),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildPoster() {
     var url = _doubanDetails?.poster ?? widget.poster ?? '';
     if (url.isEmpty) {
@@ -1692,10 +2604,15 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
 
     return CachedNetworkImage(
       imageUrl: url,
+      // 【2026-11-20】满宽 Hero 背景：竖版海报按宽度铺满并向下延伸，
+      //   故宽度方向用 cover，垂直方向刻意露出更多（点击前不显示完）。
       fit: BoxFit.cover,
+      alignment: Alignment.topCenter,
       cacheManager: HainTvCacheManager(),
-      memCacheWidth: 300,
-      memCacheHeight: 450,
+      // 【2026-11-20】海报现在作为**满宽 Hero 背景**使用，按屏宽解码才不糊；
+      //   900×1350 约等于 3x 屏下 300dp 宽的原生像素，内存开销可接受。
+      memCacheWidth: 900,
+      memCacheHeight: 1350,
       httpHeaders: const {
         'Referer': 'https://m.douban.com',
         'User-Agent':
@@ -1707,7 +2624,14 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     );
   }
 
-  Widget _buildSourceSelector() {
+  /// 播放源选择区。
+  ///
+  /// [compact] = true 时用于**横屏右栏底部**：卡片更小、高度更矮，
+  ///   给上方的选集网格留出空间。
+  Widget _buildSourceSelector({bool compact = false}) {
+    final cardWidth = compact ? 84.0 : 110.0;
+    // 卡片高度：海报（cardWidth×2/3）+ 名字 + 元信息行。
+    final cardHeight = compact ? 176.0 : 232.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1717,7 +2641,7 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
               '播放源',
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
-                fontSize: 18,
+                fontSize: compact ? 16 : 18,
                 fontWeight: FontWeight.w700,
                 color: AppColors.textPrimary,
               ),
@@ -1775,7 +2699,9 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
         ),
         const SizedBox(height: AppSpacing.md),
         SizedBox(
-          height: 180,
+          // 【2026-11-20】卡片改为「海报 + 下方名字/分辨率/速度」的纵向结构，
+          //   高度随之增加（海报 165 + 名字 + 元信息行）。
+          height: cardHeight,
           child: _sources.isEmpty
               ? _searchingSources
                     ? const SizedBox.shrink()
@@ -1828,16 +2754,17 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
                     vertical: AppSpacing.xs,
                   ),
                   child: Row(
-                    children: List.generate(_sources.length, (index) {
-                      return Padding(
-                        padding: EdgeInsets.only(
-                          right: index < _sources.length - 1
-                              ? AppSpacing.md
-                              : AppSpacing.sm,
+                    children: [
+                      for (var index = 0; index < _sources.length; index++)
+                        Padding(
+                          padding: EdgeInsets.only(
+                            right: index < _sources.length - 1
+                                ? AppSpacing.md
+                                : AppSpacing.sm,
+                          ),
+                          child: _buildSourceCard(index, width: cardWidth),
                         ),
-                        child: _buildSourceCard(index),
-                      );
-                    }),
+                    ],
                   ),
                 ),
         ),
@@ -1845,168 +2772,190 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     );
   }
 
-  Widget _buildSourceCard(int index) {
+  /// 播放源卡片（2026-11-20 视觉打磨）。
+  ///
+  /// 【布局】海报在上，**名字 / 分辨率 / 速度在海报下方**（原型 `.srcposter`），
+  ///   而不是全部压在海报里 —— 海报上只留角标（速度、分辨率）与选中勾。
+  /// 【信息完整性】名字（源名）、分辨率、速度三项全部保留可见。
+  Widget _buildSourceCard(int index, {double width = 110}) {
     final source = _sources[index];
     final selected = index == _selectedSourceIndex;
     final speedText = _formatSpeed(source.speed);
     final badgeColor = _speedColor(source.speed);
     final resolutionText = source.resolution?.trim() ?? '';
+    final sourceName =
+        source.sourceName.isNotEmpty ? source.sourceName : source.title;
 
     return GestureDetector(
       onTap: () => _onSourceChanged(index),
       child: SizedBox(
-        width: 140,
-        child: AspectRatio(
-          aspectRatio: 2 / 3,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(AppRadius.sm),
-                child: CachedNetworkImage(
-                  imageUrl: source.poster?.isNotEmpty == true
-                      ? source.poster!
-                      : '',
-                  fit: BoxFit.cover,
-                  cacheManager: HainTvCacheManager(),
-                  memCacheWidth: 300,
-                  memCacheHeight: 450,
-                  placeholder: (_, __) => Container(color: AppColors.bgSurface),
-                  errorWidget: (_, __, ___) => Container(
-                    color: AppColors.bgSurface,
-                    child: Center(
-                      child: Text(
-                        source.title.isNotEmpty
-                            ? source.title.substring(0, 1)
-                            : '',
-                        style: TextStyle(
-                          fontFamily: 'NotoSansSC',
-                          fontSize: 24,
-                          color: AppColors.textMuted,
+        width: width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 海报
+            AspectRatio(
+              aspectRatio: 2 / 3,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: CachedNetworkImage(
+                      imageUrl: source.poster?.isNotEmpty == true
+                          ? source.poster!
+                          : '',
+                      fit: BoxFit.cover,
+                      cacheManager: HainTvCacheManager(),
+                      memCacheWidth: 300,
+                      memCacheHeight: 450,
+                      placeholder: (_, __) =>
+                          Container(color: AppColors.bgSurface),
+                      errorWidget: (_, __, ___) => Container(
+                        color: AppColors.bgSurface,
+                        child: Center(
+                          child: Text(
+                            sourceName.isNotEmpty
+                                ? sourceName.substring(0, 1)
+                                : '',
+                            style: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 24,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              ),
-              // 底部彩色背景 + 标题/源名
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.vertical(
-                    bottom: Radius.circular(AppRadius.sm),
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(
-                      AppSpacing.sm,
-                      AppSpacing.md,
-                      AppSpacing.sm,
-                      AppSpacing.sm,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppColors.bgElevated.withValues(alpha: 0.95),
-                      border: Border(
-                        top: BorderSide(
-                          color: AppColors.primary.withValues(alpha: 0.6),
-                          width: 1,
+                  // 速度角标
+                  if (speedText.isNotEmpty)
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: badgeColor,
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                        ),
+                        child: Text(
+                          speedText,
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 9,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
                         ),
                       ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          source.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                  // 分辨率角标
+                  if (resolutionText.isNotEmpty)
+                    Positioned(
+                      top: speedText.isNotEmpty ? 24 : 4,
+                      right: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.warning,
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                        ),
+                        child: Text(
+                          resolutionText,
                           style: TextStyle(
                             fontFamily: 'NotoSansSC',
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.textPrimary,
-                            height: 1.2,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
                           ),
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          source.sourceName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                            color: AppColors.primary,
-                          ),
+                      ),
+                    ),
+                  // 选中标记
+                  if (selected)
+                    Positioned(
+                      top: 4,
+                      left: 4,
+                      child: Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: AppColors.primary,
+                          shape: BoxShape.circle,
                         ),
-                      ],
+                        child: const Icon(
+                          Icons.check,
+                          size: 12,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+            // 源名字
+            Text(
+              sourceName,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'NotoSansSC',
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppColors.textPrimary,
+                height: 1.25,
+              ),
+            ),
+            const SizedBox(height: 2),
+            // 分辨率 · 速度
+            Row(
+              children: [
+                if (resolutionText.isNotEmpty)
+                  Text(
+                    resolutionText,
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 10,
+                      color: AppColors.textMuted,
                     ),
                   ),
-                ),
-              ),
-              if (speedText.isNotEmpty)
-                Positioned(
-                  top: 6,
-                  right: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.xs,
-                      vertical: 2,
+                if (resolutionText.isNotEmpty && speedText.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 3),
+                    child: Text(
+                      '·',
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 10,
+                        color: AppColors.textMuted,
+                      ),
                     ),
-                    decoration: BoxDecoration(
-                      color: badgeColor,
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                    ),
+                  ),
+                if (speedText.isNotEmpty)
+                  Flexible(
                     child: Text(
                       speedText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontFamily: 'NotoSansSC',
                         fontSize: 10,
                         fontWeight: FontWeight.w600,
-                        color: AppColors.textPrimary,
+                        color: badgeColor,
                       ),
                     ),
                   ),
-                ),
-              if (resolutionText.isNotEmpty)
-                Positioned(
-                  top: speedText.isNotEmpty ? 28 : 6,
-                  right: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.xs,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppColors.warning,
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                    ),
-                    child: Text(
-                      resolutionText,
-                      style: TextStyle(
-                        fontFamily: 'NotoSansSC',
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textInverse,
-                      ),
-                    ),
-                  ),
-                ),
-              if (selected)
-                Positioned(
-                  top: 6,
-                  left: 6,
-                  child: Icon(
-                    Icons.check_circle,
-                    color: AppColors.primary,
-                    size: 20,
-                  ),
-                ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -2033,7 +2982,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
 
   Widget _buildInfoSection() {
     final rating = _doubanDetails?.rate ?? _doubanSearchRate;
-    final genres = _doubanDetails?.genres ?? [];
     final summary = _doubanDetails?.summary ?? _videoDetail?.desc ?? '';
     final directors = _doubanDetails?.directors ?? [];
     final screenwriters = _doubanDetails?.screenwriters ?? [];
@@ -2047,34 +2995,16 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          widget.title,
-          style: TextStyle(
-            fontFamily: 'NotoSansSC',
-            fontSize: 24,
-            fontWeight: FontWeight.w700,
-            color: AppColors.textPrimary,
-          ),
-        ),
-        const SizedBox(height: AppSpacing.md),
-        Wrap(
-          spacing: AppSpacing.sm,
-          runSpacing: AppSpacing.sm,
-          children: [
-            if (widget.year.isNotEmpty) _buildMetaChip(widget.year),
-            if (rating != null && rating.isNotEmpty)
-              _buildMetaChip(
-                _isBangumiFallback ? 'Bangumi $rating' : '豆瓣 $rating',
-                isPrimary: !_isBangumiFallback,
-                isBangumi: _isBangumiFallback,
-              ),
-            if (!_isBangumiFallback &&
-                widget.bangumiRate != null &&
-                widget.bangumiRate!.isNotEmpty)
-              _buildMetaChip('Bangumi ${widget.bangumiRate}', isBangumi: true),
-            if (genres.isNotEmpty) _buildMetaChip(genres.take(3).join(' / ')),
-          ],
-        ),
+        // 【2026-11-20】片名 / 豆瓣评分 / 年代 / 类型 已上移至 Hero 海报区，
+        //   此处仅保留简介，避免同一信息在页面上重复出现两遍。
+        if (!_isBangumiFallback &&
+            widget.bangumiRate != null &&
+            widget.bangumiRate!.isNotEmpty)
+          _buildMetaChip('Bangumi ${widget.bangumiRate}', isBangumi: true),
+        if (_isBangumiFallback &&
+            rating != null &&
+            rating.isNotEmpty)
+          _buildMetaChip('Bangumi $rating', isBangumi: true),
         const SizedBox(height: AppSpacing.md),
         if (_doubanLoading)
           const SizedBox(
@@ -2119,8 +3049,6 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
               _buildMetaChip(duration),
           ],
         ),
-        const SizedBox(height: AppSpacing.lg),
-        _buildActionButtons(),
       ],
     );
   }
@@ -2193,6 +3121,12 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     );
   }
 
+  /// 详情页操作按钮区（功能与 11-20 版完全一致，仅做视觉升级）。
+  ///
+  /// 【2026-11-30 风格美化】
+  ///   - 「继续播放 / 播放」= **渐变胶囊主按钮**（青→蓝），带播放图标；
+  ///   - 「从头播放 / 收藏」= **幽灵胶囊**（透明底 + 描边）；
+  ///   - 按钮逻辑、来源提示、收藏切换等**一律沿用原实现**，不改行为。
   Widget _buildActionButtons() {
     final record = _playRecord;
     // 未手动切源时优先使用播放记录原始源；手动切源后跟随当前选中的源。
@@ -2215,136 +3149,173 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
         : '';
     final hasRecord = record != null;
 
-    return Wrap(
-      spacing: AppSpacing.md,
-      runSpacing: AppSpacing.md,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (hasRecord)
-          GestureDetector(
-            onTap: () => _playEpisode(
-              record.index > 0 ? record.index - 1 : 0,
-              initialPlayTime: record.playTime,
-              preferredSourceIndex: continueSourceIndex,
-            ),
-            child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpacing.lg,
-                vertical: AppSpacing.sm,
+        // ---- 主按钮：继续播放 / 播放 ----
+        _buildGradientPlayButton(
+          icon: hasRecord ? Icons.play_arrow_rounded : Icons.play_arrow,
+          label: hasRecord ? '继续播放' : _playButtonTextWithoutRecord,
+          subtitle: hasRecord && sourceName.isNotEmpty ? '来源：$sourceName' : null,
+          enabled: hasRecord ? true : _canPlayWithoutRecord,
+          onTap: hasRecord
+              ? () => _playEpisode(
+                    record.index > 0 ? record.index - 1 : 0,
+                    initialPlayTime: record.playTime,
+                    preferredSourceIndex: continueSourceIndex,
+                  )
+              : () => _playEpisode(_selectedEpisodeIndex),
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        // ---- 副按钮行：从头播放 + 收藏 ----
+        Row(
+          children: [
+            if (hasRecord)
+              Expanded(
+                child: _buildGhostActionButton(
+                  icon: Icons.replay,
+                  label: '从头播放',
+                  onTap: () => _playEpisode(0),
+                ),
               ),
-              decoration: BoxDecoration(
-                color: AppColors.primary,
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    '继续播放',
-                    style: TextStyle(
-                      fontFamily: 'NotoSansSC',
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                  if (sourceName.isNotEmpty)
-                    Text(
-                      '来源：$sourceName',
-                      style: const TextStyle(
-                        fontFamily: 'NotoSansSC',
-                        fontSize: 11,
-                        color: Colors.white70,
-                      ),
-                    ),
-                ],
+            if (hasRecord) const SizedBox(width: AppSpacing.sm),
+            Expanded(
+              child: _buildGhostActionButton(
+                icon: _isFavorite ? Icons.favorite : Icons.favorite_border,
+                label: _isFavorite ? '已收藏' : '收藏',
+                highlighted: _isFavorite,
+                onTap: _toggleFavorite,
               ),
             ),
-          ),
-        if (hasRecord)
-          OutlinedButton.icon(
-            onPressed: () => _playEpisode(0),
-            icon: Icon(Icons.replay, color: AppColors.textPrimary),
-            label: Text(
-              '从头播放',
-              style: TextStyle(
-                fontFamily: 'NotoSansSC',
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: AppColors.textPrimary,
-              ),
-            ),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: AppColors.textPrimary,
-              side: BorderSide(color: AppColors.border),
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpacing.lg,
-                vertical: AppSpacing.sm,
-              ),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-            ),
-          ),
-        if (!hasRecord)
-          ElevatedButton.icon(
-            onPressed: _canPlayWithoutRecord
-                ? () => _playEpisode(_selectedEpisodeIndex)
-                : null,
-            icon: const Icon(Icons.play_arrow, color: Colors.white),
-            label: Text(
-              _playButtonTextWithoutRecord,
-              style: const TextStyle(
-                fontFamily: 'NotoSansSC',
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: Colors.white,
-              ),
-            ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: _canPlayWithoutRecord
-                  ? AppColors.primary
-                  : AppColors.textMuted,
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpacing.lg,
-                vertical: AppSpacing.sm,
-              ),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-            ),
-          ),
-        ElevatedButton.icon(
-          onPressed: _toggleFavorite,
-          icon: Icon(
-            _isFavorite ? Icons.favorite : Icons.favorite_border,
-            color: _isFavorite ? AppColors.primary : AppColors.textPrimary,
-          ),
-          label: Text(
-            _isFavorite ? '已收藏' : '收藏',
-            style: TextStyle(
-              fontFamily: 'NotoSansSC',
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: _isFavorite ? AppColors.primary : AppColors.textPrimary,
-            ),
-          ),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: _isFavorite
-                ? AppColors.primaryTint
-                : AppColors.bgElevated,
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.lg,
-              vertical: AppSpacing.sm,
-            ),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(AppRadius.md),
-            ),
-            elevation: 0,
-          ),
+          ],
         ),
       ],
+    );
+  }
+
+  /// 渐变胶囊主按钮（青 → 蓝），带图标 + 主标题 + 可选副标题。
+  Widget _buildGradientPlayButton({
+    required IconData icon,
+    required String label,
+    String? subtitle,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    final active = enabled;
+    return Opacity(
+      opacity: active ? 1 : 0.45,
+      child: GestureDetector(
+        onTap: active ? onTap : null,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.lg,
+            vertical: AppSpacing.sm,
+          ),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: active
+                  ? const [Color(0xFF00C8E0), Color(0xFF3B82F6)]
+                  : const [Color(0xFF4A5568), Color(0xFF4A5568)],
+            ),
+            borderRadius: BorderRadius.circular(AppRadius.full),
+            boxShadow: active
+                ? [
+                    BoxShadow(
+                      color: AppColors.primary.withValues(alpha: 0.32),
+                      blurRadius: 16,
+                      offset: const Offset(0, 6),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, color: Colors.white, size: 22),
+              const SizedBox(width: AppSpacing.sm),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              if (subtitle != null && subtitle.isNotEmpty) ...[
+                const SizedBox(width: AppSpacing.sm),
+                Flexible(
+                  child: Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 11.5,
+                      color: Colors.white70,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 幽灵胶囊副按钮（透明底 + 描边）。
+  Widget _buildGhostActionButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool highlighted = false,
+  }) {
+    final fg = highlighted ? AppColors.primary : AppColors.textPrimary;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 44),
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.md,
+          vertical: AppSpacing.sm,
+        ),
+        decoration: BoxDecoration(
+          color: highlighted
+              ? AppColors.primaryTint.withValues(alpha: 0.55)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(AppRadius.full),
+          border: Border.all(
+            color: highlighted ? AppColors.primary : AppColors.border,
+            width: 1,
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: fg, size: 18),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2389,6 +3360,11 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
     );
   }
 
+  /// 选集区（功能不变：点击即播、正序/倒序切换、选中态高亮）。
+  ///
+  /// 【2026-11-30 风格美化】由「横向滚动 100dp 宽条目」改为
+  ///   **5 列圆角方块格**（与目标效果图一致），排序切换从标题行右侧
+  ///   移到**网格下方的单个胶囊**；点击播放逻辑完全不变。
   Widget _buildEpisodes() {
     final detail = _videoDetail;
     if (_detailLoading) {
@@ -2415,164 +3391,610 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
             (i) => i,
           ).reversed.toList();
 
+    // 🔴🔴🔴 2026-12-02：集数区改为「**两行 + 横向滑动 + 查看更多弹窗**」。
+    //
+    // 【用户要求（2026-12-02）】
+    //   · 集数不全显示，**仅显示两行**（可以左右滑动）；
+    //   · 像以前那样有一个「查看更多」，点击弹窗里能更好地选集；
+    //   · 选集**超过 100 集**时，弹窗里按 **书签分组**：
+    //     1-100、100-200、200-300 …（每页 100 集）。
+    //
+    // 【为什么两行就够】集数多的剧（如 1000+ 集）全部铺开会让详情页
+    //   变成一堵「数字墙」，把简介、演职、选源全挤到屏幕外。
+    //
+    // 🔴🔴🔴 2026-12-02（用户追加要求）：预览区必须能**滑动查看所有集**，
+    //   不能只给前 10 集 ⇒ 横向列表装载**全部**集数（保持两行高度不变，
+    //   只是可以一直往右滑）。
+    //   「查看更多」弹窗仍保留（>100 集按书签分组更好找）。
+    final visibleCount = displayIndices.length;
+    final pageCount = episodePreviewPageCount(visibleCount);
+
+    // 🔴🔴🔴 2026-12-02：有播放记录 ⇒ 预览区**自动定位到续播的那一集**。
+    //
+    // 【为什么必须在布局后做】滚动偏移依赖「格宽」，而格宽由 LayoutBuilder
+    //   在布局时才知道 ⇒ 只能在布局完成后（post-frame）跳。
+    //   且要求「该集在预览列表里的位置」——列表按 [_episodeSortAscending]
+    //   排序，显示的是**显示序**，不是原始集号 ⇒ 必须先在 displayIndices
+    //   里反查显示位置。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // 🔴🔴🔴 2026-12-02：**已经定位过一次就不再自动跳**，
+  //   否则用户手动横向滑动后会被拉回续播集。
+      if (_previewLocateDone) return;
+      _scrollPreviewToEpisode(_selectedEpisodeIndex, displayIndices);
+    });
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(
-            left: AppSpacing.lg,
-            right: AppSpacing.lg,
-            bottom: AppSpacing.md,
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: Text(
+            '选集',
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+            ),
           ),
-          child: Row(
-            children: [
-              Text(
-                '选集',
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.textPrimary,
-                ),
-              ),
-              const Spacer(),
-              GestureDetector(
-                onTap: () {
-                  if (!_episodeSortAscending) {
-                    setState(() => _episodeSortAscending = true);
-                  }
+        ),
+        const SizedBox(height: AppSpacing.md),
+        // 🔴🔴🔴 2026-12-02：**一行**集数（横向滑动可翻到最后一集）+「查看更多」入口。
+        //
+        // 【布局】横向 ListView，每个 item 是**一页 5 集**（一行 5 列），
+        //   页与页之间连续滑动 ⇒ 既保持「只占一行」的视觉体量，
+        //   又能一路滑到最后一集（用户要求：不用点弹窗也能看所有集）。
+        //
+        // 【2026-12-02 用户明确要求「集数仍然保持一行显示」】——
+        //   此前一轮做成了两行，本轮按用户要求改回一行。
+        SizedBox(
+          height: _kEpisodePreviewRowHeight + AppSpacing.sm,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const gap = AppSpacing.sm;
+              final cell = (constraints.maxWidth - gap * 4) / 5; // 5 列
+              final pageWidth = cell * 5 + gap * 4;
+              _episodePreviewStride = pageWidth; // 每页宽度 = 一个滚动步长
+              return ListView.builder(
+                // 🔴🔴🔴 2026-12-02：**必须挂 controller**。
+                //
+                // 【为什么】`_scrollPreviewToEpisode` 用 `jumpTo` 定位续播集，
+                //   而 `jumpTo` 需要 controller；没有 controller 时
+                //   `_episodePreviewScrollController.hasClients` 恒为 false
+                //   ⇒ 定位函数**第一行就 return** ⇒ 预览区永远停在第 1 集。
+                //   （选集弹窗能定位，正是因为它的 GridView 挂了 controller。）
+                controller: _episodePreviewScrollController,
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+                physics: const BouncingScrollPhysics(),
+                itemCount: pageCount,
+                itemExtent: pageWidth,
+                itemBuilder: (context, page) {
+                  final start = page * kEpisodePreviewPageSize;
+                  final end = (start + _kEpisodePreviewPageSize).clamp(
+                    0,
+                    visibleCount,
+                  );
+                  final pageIndices = displayIndices.sublist(start, end);
+                  return Padding(
+                    padding: const EdgeInsets.only(right: gap),
+                    child: SizedBox(
+                      width: pageWidth - gap,
+                      child: _buildEpisodeRow(pageIndices, titles, cell),
+                    ),
+                  );
                 },
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        // 🔴🔴🔴 2026-12-02：「查看更多」入口 —— 打开选集弹窗（>100 集按书签分组）。
+        //
+        // 【条件从 >10 改为 >100】预览区现在能**横向滑到最后一集**了
+        //   （用户要求：不用点弹窗也能看所有集）⇒ ≤100 集时预览区已够用，
+        //   再显示「查看更多」就是冗余；只有集数多到需要书签分组时才提示。
+        if (detail.episodes.length > _kEpisodeGroupSize)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: GestureDetector(
+                onTap: () => _showEpisodePickerSheet(
+                  titles: titles,
+                  displayIndices: displayIndices,
+                ),
+                behavior: HitTestBehavior.opaque,
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: AppSpacing.md,
-                    vertical: AppSpacing.xs,
+                    vertical: 7,
                   ),
-                  decoration: BoxDecoration(
-                    color: _episodeSortAscending
-                        ? AppColors.primaryTint
-                        : AppColors.bgSurface,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    border: Border.all(
-                      color: _episodeSortAscending
-                          ? AppColors.primary
-                          : AppColors.border,
-                    ),
+                  decoration: AppGlass.panelDecoration(radius: AppRadius.full),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '查看更多',
+                        style: TextStyle(
+                          fontFamily: 'NotoSansSC',
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: AppColors.primary,
+                      ),
+                      const SizedBox(width: 2),
+                      Text(
+                        '共 ${detail.episodes.length} 集',
+                        style: TextStyle(
+                          fontFamily: 'NotoSansSC',
+                          fontSize: 12.5,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
                   ),
-                  child: Text(
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(height: AppSpacing.md),
+        // 正序 / 倒序：网格下方的单个胶囊，点击切换。
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: GestureDetector(
+            onTap: () => setState(
+              () => _episodeSortAscending = !_episodeSortAscending,
+            ),
+            behavior: HitTestBehavior.opaque,
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.md,
+                vertical: 6,
+              ),
+              decoration: AppGlass.panelDecoration(radius: AppRadius.full),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
                     '正序',
                     style: TextStyle(
                       fontFamily: 'NotoSansSC',
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
+                      fontSize: 12.5,
+                      fontWeight: _episodeSortAscending
+                          ? FontWeight.w700
+                          : FontWeight.w500,
                       color: _episodeSortAscending
                           ? AppColors.primary
                           : AppColors.textSecondary,
                     ),
                   ),
-                ),
-              ),
-              const SizedBox(width: AppSpacing.sm),
-              GestureDetector(
-                onTap: () {
-                  if (_episodeSortAscending) {
-                    setState(() => _episodeSortAscending = false);
-                  }
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.md,
-                    vertical: AppSpacing.xs,
-                  ),
-                  decoration: BoxDecoration(
-                    color: !_episodeSortAscending
-                        ? AppColors.primaryTint
-                        : AppColors.bgSurface,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    border: Border.all(
-                      color: !_episodeSortAscending
-                          ? AppColors.primary
-                          : AppColors.border,
-                    ),
-                  ),
-                  child: Text(
-                    '倒序',
-                    style: TextStyle(
-                      fontFamily: 'NotoSansSC',
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: !_episodeSortAscending
-                          ? AppColors.primary
-                          : AppColors.textSecondary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(
-          height: 72,
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-            child: Row(
-              children: List.generate(displayIndices.length, (displayIndex) {
-                final originalIndex = displayIndices[displayIndex];
-                final title = titles[originalIndex];
-                final selected = _selectedEpisodeIndex == originalIndex;
-                return Padding(
-                  key: _episodeKeys.putIfAbsent(
-                    originalIndex,
-                    () => GlobalKey(),
-                  ),
-                  padding: EdgeInsets.only(
-                    right: displayIndex < displayIndices.length - 1
-                        ? AppSpacing.sm
-                        : 0,
-                  ),
-                  child: SizedBox(
-                    width: 100,
-                    child: GestureDetector(
-                      onTap: (_playRecord == null &&
-                              !_canPlayWithoutRecord)
-                          ? null
-                          : () => _playEpisode(originalIndex),
-                      child: Container(
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: AppSpacing.sm,
-                          vertical: AppSpacing.xs,
-                        ),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? AppColors.primaryTint
-                              : AppColors.bgSurface,
-                          borderRadius: BorderRadius.circular(AppRadius.sm),
-                        ),
-                        child: Text(
-                          title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: selected
-                                ? AppColors.primary
-                                : AppColors.textPrimary,
-                          ),
-                        ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Text(
+                      '/',
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 12.5,
+                        color: AppColors.textMuted,
                       ),
                     ),
                   ),
-                );
-              }),
+                  Text(
+                    '倒序',
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 12.5,
+                      fontWeight: _episodeSortAscending
+                          ? FontWeight.w500
+                          : FontWeight.w700,
+                      color: _episodeSortAscending
+                          ? AppColors.textSecondary
+                          : AppColors.primary,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
       ],
     );
+  }
+
+  /// 集数格上的文字：「第3集」显示成「3」，其余原样。
+  /// 🔴🔴🔴 2026-12-02：单个集数格子（预览行与弹窗共用）。
+  ///
+  /// 【key 作用域】🔴🔴🔴 2026-12-02：预览行与弹窗**不能共用同一个 key**。
+  ///   原实现用 `_episodeKeys.putIfAbsent(originalIndex, () => GlobalKey())`，
+  ///   而该 Map 的键只有 `originalIndex` ⇒ 页面预览区与弹窗区拿到**同一个
+  ///   GlobalKey** ⇒ 同一帧里挂载了两个相同 GlobalKey 的 widget ⇒ Flutter 抛
+  ///   "Duplicate GlobalKey detected" ⇒ 整棵子树重建 ⇒ **打开「查看更多」弹窗时，
+  ///   页面原本显示的集数会重新刷新一遍**（用户 2026-12-02 实测反馈）。
+  ///   修法：key 加作用域前缀（[keyScope]），预览区与弹窗区各用各的键域。
+  ///   （`_episodeKeys` 随之删除 —— 它已无任何读取方，是删掉 4 处
+  ///   `_scrollToSelectedEpisode()` 后残留的死代码。）
+  Widget _buildEpisodeCell({
+    required String title,
+    required int originalIndex,
+    required bool selected,
+    required double size,
+    String keyScope = 'preview',
+    // 🔴 2026-12-02：预览区改为「两行横向滑动」后，格子的宽/高由外层
+   //   ListView（按列布局）决定 ⇒ 允许调用方覆盖尺寸。
+    //   弹窗的 Wrap 仍用 size（正方形）。
+    double? width,
+    double? height,
+  }) {
+    return SizedBox(
+      key: ValueKey('$keyScope-$originalIndex'),
+      width: width ?? size,
+      height: height ?? size,
+      child: GestureDetector(
+        onTap: (_playRecord == null && !_canPlayWithoutRecord)
+            ? null
+            : () => _playEpisode(originalIndex),
+        child: Container(
+          alignment: Alignment.center,
+          decoration: selected
+              ? BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      // 【2026-11-30 浅色可视性】浅色主题用加深的
+                      // 主色，白字才有足够对比度；暗色沿用原海蓝。
+                      AppColors.accent,
+                      const Color(0xFF3B82F6),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.all(Radius.circular(14)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppColors.accent.withValues(alpha: 0.35),
+                      blurRadius: 18,
+                      spreadRadius: -4,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
+                )
+              : AppGlass.panelDecoration(radius: 14),
+          child: Text(
+            _episodeCellLabel(title, originalIndex),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 14,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? Colors.white : AppColors.textPrimary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 🔴🔴🔴 2026-12-02：预览区一页里的**一行**集数格（5 个）。
+  Widget _buildEpisodeRow(
+    List<int> rowIndices,
+    List<String> titles,
+    double cell,
+  ) {
+    const gap = AppSpacing.sm;
+    return Row(
+      children: [
+        for (var i = 0; i < rowIndices.length; i++) ...[
+          _buildEpisodeCell(
+            title: titles[rowIndices[i]],
+            originalIndex: rowIndices[i],
+            selected: _selectedEpisodeIndex == rowIndices[i],
+            size: cell,
+            width: cell,
+            height: _kEpisodePreviewRowHeight,
+          ),
+          if (i < rowIndices.length - 1) const SizedBox(width: gap),
+        ],
+      ],
+    );
+  }
+
+  /// 🔴🔴🔴 2026-12-02：详情页书签页签条（选集 / 简介）。
+  ///
+  /// 【为什么是书签样式】用户要求「与选集**并列的书签**显示选择」。
+  ///   采用下划线式页签（当前项高亮 + 底部指示条），
+  ///   视觉上与内容区的分隔清晰，且不抢播放按钮的视觉焦点。
+  Widget _buildDetailTabs() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+      child: Row(
+        children: List.generate(_kDetailTabs.length, (i) {
+          final active = _detailTabIndex == i;
+          return GestureDetector(
+            onTap: () => setState(() => _detailTabIndex = i),
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.only(right: AppSpacing.lg),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _kDetailTabs[i],
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 16,
+                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                      color: active
+                          ? AppColors.textPrimary
+                          : AppColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    width: 22,
+                    height: 3,
+                    decoration: BoxDecoration(
+                      color: active ? AppColors.accent : Colors.transparent,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  /// 🔴 2026-12-02：当前页签对应的内容。
+  Widget _buildDetailTabBody() {
+    if (_detailTabIndex == 1) {
+      // 「简介」页签：原先平铺在选集上方的那一大块信息。
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+        child: _buildInfoSection(),
+      );
+    }
+    return _buildEpisodes();
+  }
+
+  /// 🔴🔴🔴 2026-12-02：**选集弹窗**（「查看更多」）。
+  ///
+  /// 【用户要求（2026-12-02）】
+  ///   · 详情页只显示两行集数，「查看更多」打开弹窗选集；
+  ///   · 选集**超过 100 集**时，按**书签分组**显示：
+  ///     标签页 `1-100`、`100-200`、`200-300` …（每页 100 集）；
+  ///     点击标签切到该组，组内按 5 列网格展示。
+  ///
+  /// 【分组规则】
+  ///   · 组名 = `起始集-结束集`，起始从 1 开始，每组 100 集；
+  ///   · 最后一组不足 100 集时，结束集 = 实际总集数；
+  ///   · 倒序时组内也倒序（与页面预览区保持一致）。
+  Future<void> _showEpisodePickerSheet({
+    required List<String> titles,
+    required List<int> displayIndices,
+  }) async {
+    final total = displayIndices.length;
+    if (total == 0) return;
+
+    // 🔴 分组：每 [_kEpisodeGroupSize] 集一组。
+    final groupCount = (total / _kEpisodeGroupSize).ceil();
+    // 🔴🔴🔴 2026-12-02：打开弹窗时**定位到续播的那一集**。
+    //
+    // 【为什么先定组】>100 集的剧按书签分组（1-100 / 101-200 …），
+    //   续播集若在第 3 组，打开时必须直接落在第 3 组，否则用户看到的是
+    //   「第 1 组」而选中的那集根本不在屏内。
+    int currentGroup = 0;
+    if (_playRecord != null) {
+      final g = episodeSheetGroupOf(
+        _selectedEpisodeIndex,
+        _kEpisodeGroupSize,
+        total,
+      );
+      if (g >= 0) currentGroup = g;
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final groupStart = currentGroup * _kEpisodeGroupSize;
+            final groupEnd = ((currentGroup + 1) * _kEpisodeGroupSize - 1)
+                .clamp(0, total - 1);
+            // 该组内的集（原下标，按页面当前的排序）。
+            final groupIndices = displayIndices.sublist(groupStart, groupEnd + 1);
+
+            // 🔴🔴🔴 2026-12-02：把续播集**滚进可视区**。
+            //
+            // 【时机】每次组切换都要重算（组变了，续播集的行号也变了）。
+            //   用 post-frame：GridView 的布局与 maxScrollExtent 要等一帧后
+            //   才有效，太早 jumpTo 会被 clamp 掉。
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _scrollSheetToEpisode(_selectedEpisodeIndex, groupIndices);
+            });
+
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(sheetContext).size.height * 0.78,
+              ),
+              decoration: BoxDecoration(
+                color: AppColors.bgSurface,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(20),
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // 标题栏
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.lg,
+                      AppSpacing.md,
+                      AppSpacing.lg,
+                      AppSpacing.sm,
+                    ),
+                    child: Row(
+                      children: [
+                        Text(
+                          '选集',
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.sm),
+                        Text(
+                          '共 $total 集',
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 13,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        const Spacer(),
+                        GestureDetector(
+                          onTap: () => Navigator.of(sheetContext).pop(),
+                          behavior: HitTestBehavior.opaque,
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 22,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // 书签分组（仅 >100 集才显示）
+                  if (groupCount > 1)
+                    SizedBox(
+                      height: 40,
+                      child: ListView.builder(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: AppSpacing.lg,
+                        ),
+                        itemCount: groupCount,
+                        itemBuilder: (_, g) {
+                          final gs = g * _kEpisodeGroupSize + 1;
+                          final ge = ((g + 1) * _kEpisodeGroupSize)
+                              .clamp(1, total);
+                          final active = g == currentGroup;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: AppSpacing.sm),
+                            child: GestureDetector(
+                              onTap: () => setSheetState(() => currentGroup = g),
+                              behavior: HitTestBehavior.opaque,
+                              child: Container(
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.md,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: active
+                                      ? AppColors.accent
+                                      : AppGlass.panelDecoration(
+                                          radius: AppRadius.full,
+                                        ).color,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '$gs-$ge',
+                                  style: TextStyle(
+                                    fontFamily: 'NotoSansSC',
+                                    fontSize: 13,
+                                    fontWeight: active
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: active
+                                        ? Colors.white
+                                        : AppColors.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  // 当前组的集数网格
+                  Flexible(
+                    child: LayoutBuilder(
+                      builder: (_, constraints) {
+                        const gap = AppSpacing.sm;
+                        final cell =
+                            (constraints.maxWidth - gap * 4) / 5; // 5 列
+                        // 🔴🔴🔴 2026-12-02：改用 **GridView（固定 5 列）**。
+                        //
+                        // 【为什么不用 Wrap】Wrap 是流式布局，每行能放几个
+                        //   取决于子项宽度 ⇒ 「第 N 个格子在第几行」不可直接
+                        //   算出来 ⇒ 无法把续播集滚进可视区。
+                        //   GridView 固定 5 列 ⇒ 行号 = index ~/ 5，
+                        //   偏移 = 行号 × (格高 + 行距)，可精确定位。
+                        _episodeSheetStride = cell + gap;
+                        return GridView.builder(
+                          controller: _episodeSheetScrollController,
+                          padding: const EdgeInsets.fromLTRB(
+                            AppSpacing.lg,
+                            AppSpacing.md,
+                            AppSpacing.lg,
+                            AppSpacing.lg,
+                          ),
+                          physics: const BouncingScrollPhysics(),
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: _kEpisodePreviewColumns,
+                                crossAxisSpacing: gap,
+                                mainAxisSpacing: gap,
+                                childAspectRatio: 1,
+                              ),
+                          itemCount: groupIndices.length,
+                          itemBuilder: (_, i) {
+                            final originalIndex = groupIndices[i];
+                            return _buildEpisodeCell(
+                              title: titles[originalIndex],
+                              originalIndex: originalIndex,
+                              selected:
+                                  _selectedEpisodeIndex == originalIndex,
+                              size: cell,
+                              // 🔴 2026-12-02：弹窗用独立 key 作用域，
+                              //   避免与页面预览区共用 GlobalKey 而导致
+                              //   打开弹窗时页面集数区重建（Duplicate GlobalKey）。
+                              keyScope: 'sheet',
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 集数格上的文字：「第3集」显示成「3」，其余原样。
+  String _episodeCellLabel(String title, int originalIndex) {
+    final match = RegExp(r'第\s*(\d+)\s*集').firstMatch(title);
+    if (match != null) return match.group(1)!;
+    return title;
   }
 
   @override
@@ -2623,50 +4045,64 @@ class _MobileDetailScreenState extends State<MobileDetailScreen> {
         ),
       );
     } else {
-      final screenWidth = MediaQuery.of(context).size.width;
-      final posterWidth = screenWidth * 0.42;
+      // 🔴🔴🔴 2026-12-02：**横屏走两栏布局**（左简介 / 右选集+播放源）。
+      //
+      // 【为什么要在 build 里分支而不是包一层 OrientationBuilder】
+      //   竖屏版 Hero 海报要「铺满屏宽作背景、向下溢出」，
+      //   横屏版则是「限高的小海报 + 两栏」——
+      //   两套结构完全不同，用分支最直接，也避免竖屏 Hero 布局代码被牵连。
+      final isLandscape =
+          MediaQuery.of(context).orientation == Orientation.landscape;
+
+      if (isLandscape) {
+        // 🔴 旋转 ⇒ 重新允许一次选集定位（布局重建，容器换了）。
+        _landscapeLocateDone = false;
+      }
 
       child = Scaffold(
-        body: SafeArea(
-          child: SingleChildScrollView(
-            controller: _scrollController,
-            padding: const EdgeInsets.symmetric(vertical: AppSpacing.lg),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(AppRadius.lg),
-                    child: SizedBox(
-                      width: posterWidth,
-                      child: AspectRatio(
-                        aspectRatio: 2 / 3,
-                        child: _buildPoster(),
-                      ),
+        // 【2026-11-20】不再用 SafeArea 包住整页：Hero 海报必须**顶到屏幕物理边缘**
+        //   （含状态栏区域）才够沉浸，返回按钮等自元素自行处理安全区偏移。
+        body: isLandscape
+            ? _buildLandscapeLayout()
+            : Stack(
+                children: [
+                  SingleChildScrollView(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.only(bottom: AppSpacing.lg),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // 【2026-11-20 视觉打磨】沉浸式 Hero 海报：
+                        //   海报铺满屏宽作为**背景**，底部叠加大标题 + 豆瓣评分 + 年代/类型，
+                        //   页面主体内容从其下方「浮」出（背景延伸），取代原先「居中小海报图」。
+                        _buildHeroSection(),
+                        // 【2026-11-30 风格美化】播放按钮上移到 Hero 正下方，
+                        //   与目标效果图一致（原来在简介/演职信息之后、页面很靠下）。
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.lg,
+                          ),
+                          child: _buildActionButtons(),
+                        ),
+                        const SizedBox(height: AppSpacing.lg),
+                        // 🔴🔴🔴 2026-12-02：简介等信息收进「简介」页签，
+                        //   与「选集」并列（点击才显示）。
+                        _buildDetailTabs(),
+                        const SizedBox(height: AppSpacing.md),
+                        _buildDetailTabBody(),
+                        const SizedBox(height: AppSpacing.lg),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.lg,
+                          ),
+                          child: _buildSourceSelector(),
+                        ),
+                        const SizedBox(height: AppSpacing.xl),
+                      ],
                     ),
                   ),
-                ),
-                const SizedBox(height: AppSpacing.lg),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.lg,
-                  ),
-                  child: _buildInfoSection(),
-                ),
-                const SizedBox(height: AppSpacing.lg),
-                _buildEpisodes(),
-                const SizedBox(height: AppSpacing.lg),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.lg,
-                  ),
-                  child: _buildSourceSelector(),
-                ),
-                const SizedBox(height: AppSpacing.xl),
-              ],
-            ),
-          ),
-        ),
+                ],
+              ),
       );
     }
 

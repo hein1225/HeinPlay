@@ -250,8 +250,9 @@ class _MobileSearchScreenState extends State<MobileSearchScreen> {
           spacing: AppSpacing.sm,
           runSpacing: AppSpacing.sm,
           children: _searchHistory.map((query) {
+            // 【2026-11-30 风格统一】历史词胶囊改用统一玻璃面板装饰。
             return ActionChip(
-              backgroundColor: AppColors.bgElevated,
+              backgroundColor: AppColors.bgElevated.withValues(alpha: 0.6),
               side: BorderSide(color: AppColors.border),
               label: Text(
                 query,

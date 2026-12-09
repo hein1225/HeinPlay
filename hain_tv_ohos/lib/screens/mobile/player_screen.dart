@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:hain_tv/services/screen_wake_ohos.dart';
+import 'package:hain_tv/services/video_refresh_rate_ohos.dart';
 import 'package:hain_tv/services/volume_ohos.dart';
 import 'package:hain_tv/models/play_record.dart';
 import 'package:hain_tv/models/source_option.dart';
@@ -18,11 +20,14 @@ import 'package:hain_tv/player/switch_gate.dart';
 import 'package:hain_tv/services/ad_filter_engine.dart';
 import 'package:hain_tv/services/cast_service.dart';
 import 'package:hain_tv/services/local_m3u8_proxy.dart';
+import 'package:hain_tv/widgets/player_debug_overlay.dart';
 import 'package:hain_tv/services/local_trimmed_m3u8.dart';
 import 'package:hain_tv/services/hain_tv_cache_manager.dart';
 import 'package:hain_tv/services/lunatv_service.dart';
 import 'package:hain_tv/services/play_record_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
+import 'package:hain_tv/services/glass_style_service.dart';
+import 'package:hain_tv/services/system_ui_mode_helper.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/common/tech_loading_indicator.dart';
 import 'package:hain_tv/widgets/mobile/cast_device_dialog.dart';
@@ -63,6 +68,19 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   // 导致播放源被重置到列表首位。
   String? _initialSourceKey;
   VideoPlayerBackend? _backend;
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // 🔍 播放调试信息浮层（2026-12-04：与 TV / 安卓移动版对齐）
+  //
+  //   · 网络参数：本地代理侧计数（分片请求数 / 回源次数 / 预取命中 / 速率）
+  //   · 播放参数：鸿蒙 mpv 走 ArkTS 侧通道，**暂未接入属性批量读取**
+  //     （ArkTS 已具备 getPropertyString，待加 getProperties 通道后补齐）
+  //
+  // 只读采样，开关在「我的 → 软件设置 → 其他设置 → 播放调试信息」，默认关闭。
+  // ═══════════════════════════════════════════════════════════════════════
+  bool _debugInfoEnabled = false;
+  DebugSnapshot _debugSnapshot = DebugSnapshot.empty;
+  Timer? _debugTimer;
 
   /// 🔴 2026-09-30：requiresEagerMount 后端（mpv）的常驻视频层实例。
   ///
@@ -154,6 +172,78 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   bool _skipConfigLoading = false;
   final Set<String> _skippedSegments = {};
   bool _autoNextTriggered = false;
+
+  /// 🔴 2026-12-01：本次播放会话**打开的时刻**（用于「假完成」判定）。
+  DateTime? _episodeOpenedAt;
+
+  /// 🔴 2026-12-01：判定「假完成」的两个阈值。
+  ///
+  /// · [_kFakeCompletionMinElapsedMs]：从开演到「完成」只隔了这么短，
+  ///   而本集时长又远大于它 ⇒ **不可能真的播完** ⇒ 是解码失败；
+  /// · [_kFakeCompletionMinDurationMs]：本集至少要这么长，
+  ///   才值得做「真播完 vs 假完成」的区分（短片不区分，避免误伤）。
+  static const int _kFakeCompletionMinElapsedMs = 20000;
+  static const int _kFakeCompletionMinDurationMs = 60000;
+
+  /// 🔴🔴 2026-12-01：处理播放器的「完成」事件，**先验真**再决定是否切下一集。
+  ///
+  /// 【为什么必须验真】
+  ///   mpv 的 `eof-reached` 在**解码失败**时也会被置位（ffmpeg 把无法解码的
+  ///   分片当作 fatal error ⇒ mpv 把 position 写成 duration ⇒ eof）。
+  ///   旧实现无条件 `_nextEpisode()` ⇒ 遇到「伪装成 PNG 的 TS 分片」这类源，
+  ///   每集都会在几秒内被判「播完」⇒ **无限跳下一集**（用户实报）。
+  ///
+  /// 【验真判据】
+  ///   用「从开演到『完成』经过的真实时间」与「本集时长」对比：
+  ///   真播完 ⇒ 经过时间接近本集时长；假完成 ⇒ 只过了几秒。
+  ///   ⇒ 判为假完成时**不切下一集**，改为提示用户换源（保留当前集可手动操作）。
+  ///
+  /// 【为什么不用「position ≈ duration」判】
+  ///   假完成时 mpv 报的 position **恰好等于 duration**（100%），
+  ///   与真播完无法区分；唯一能区分的是「有没有真的播过内容」。
+  ///
+  /// 【为什么不能只靠代理剥前缀】
+  ///   代理修的是**这一个源**的字节问题；而「解码失败被当成播完」
+  ///   是**所有源都可能遇到**的通用隐患（别的源也可能伪装扩展名、
+  ///   或用别的容器头）。这里做通用兜底 ⇒ 双保险。
+  void _handlePlaybackCompleted() {
+    if (!mounted) return;
+    if (_autoNextTriggered) return;
+    if (_currentEpisodeIndex >= _currentVideoDetail.episodes.length - 1) return;
+
+    // 🔴 2026-12-01：判定「真播完」还是「解码失败被当成播完」。
+    //
+    // 【为什么不能用位置推进量当判据】
+    //   假完成时 mpv 把 position 直接写成 duration ⇒ 位置流也会报「已到片尾」
+    //   ⇒ 用位置推进量判断反而会误判成「真播完」。
+    //
+    // 【可靠判据：墙上时间】
+    //   真播完 ⇒ 从开演到播完必然接近本集时长；
+    //   假完成 ⇒ 从开演到「播完」只隔了几秒（本集却长达几十分钟）。
+    //   ⇒ 用「经过的真实时间 vs 本集时长」对比，结论唯一且不受位置流污染。
+    final openedAt = _episodeOpenedAt;
+    final elapsedMs = openedAt == null
+        ? -1
+        : DateTime.now().difference(openedAt).inMilliseconds;
+    final durationMs = _duration.inMilliseconds;
+    final looksFake = elapsedMs >= 0 &&
+        durationMs >= _kFakeCompletionMinDurationMs &&
+        elapsedMs < _kFakeCompletionMinElapsedMs;
+
+    if (looksFake) {
+      debugPrint('[HeinPlay] 收到播放完成事件，但开演仅 ${elapsedMs}ms '
+          '（本集时长 ${durationMs}ms）⇒ 判定为解码失败，不切下一集');
+      setState(() {
+        _error = '当前源解码失败，请手动更换播放源';
+        _initialized = true;
+      });
+      return;
+    }
+
+    _autoNextTriggered = true;
+    debugPrint('播放器报告播放完成，触发下一集');
+    _nextEpisode();
+  }
 
   /// 记录最近一次触发片头片尾跳过 seek 的时间，避免 seek 后位置未立即更新导致重复触发。
   DateTime? _lastSkipSeekAt;
@@ -464,7 +554,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _captureOriginalOrientation();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    // 🔍 播放调试信息浮层（与 TV / 安卓移动版一致）：读取开关并开始 1 秒采样。
+    unawaited(_loadDebugSetting());
+    // 🔴 2026-12-01：改用安全封装（鸿蒙引擎不回消息，见
+    //   services/system_ui_mode_helper.dart 的说明）。
+    unawaited(setSystemUIModeSafe(SystemUiMode.immersiveSticky));
     _currentVideoDetail = widget.videoDetail;
     _currentEpisodeIndex = widget.episodeIndex;
     _currentSourceIndex = widget.initialSourceIndex.clamp(
@@ -488,6 +582,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     // 播放页一打开就可能在拉流（open→initialize→play），
     // 起播加载阶段同样需要带宽，先行标记为取流中。
     PlaybackActivity.instance.reportPlaying(_playbackSessionId ?? -1, true);
+    // 🔴🔴 2026-11-30：请求合成器在播放期间跑 120Hz。
+    //   24fps 源在 60Hz 下每帧占 2.5 个采样槽 ⇒ 3:2 judder（用户反馈的
+    //   「播放视频帧数有问题、不流畅」）；120Hz 下每帧正好占 5 个槽 ⇒ 无 judder。
+    //   退出播放页时在 dispose 里恢复 60Hz。
+    VideoRefreshRateOhos.enable();
     _initBackend();
     _initWakelock();
     _initBrightnessAndVolume();
@@ -846,13 +945,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       )
       ..add(
         backend.completedStream.listen((_) {
-          if (mounted &&
-              !_autoNextTriggered &&
-              _currentEpisodeIndex < _currentVideoDetail.episodes.length - 1) {
-            _autoNextTriggered = true;
-            debugPrint('播放器报告播放完成，触发下一集');
-            _nextEpisode();
-          }
+          _handlePlaybackCompleted();
         }),
       )
       // 🔴 首帧信号：纹理真正出帧，是「画面可以显示」最硬的判据。
@@ -945,13 +1038,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       ..add(
         backend.completedStream.listen((_) {
           // 播放器原生完成事件作为兜底，防止 position 流未精确到片尾时漏切。
-          if (mounted &&
-              !_autoNextTriggered &&
-              _currentEpisodeIndex < _currentVideoDetail.episodes.length - 1) {
-            _autoNextTriggered = true;
-            debugPrint('播放器报告播放完成，触发下一集');
-            _nextEpisode();
-          }
+          _handlePlaybackCompleted();
         }),
       )
       // 🔴 首帧信号：纹理真正出帧，是「画面可以显示」最硬的判据。
@@ -1420,6 +1507,10 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       _lastSkipSeekAt = null;
       _autoNextTriggered = false;
     });
+
+    // 🔴 2026-12-01：换集 ⇒ 记录本次会话的**开演时刻**
+    //   （用于「假完成」判定，见 [_handlePlaybackCompleted]）。
+    _episodeOpenedAt = DateTime.now();
 
     // 记录切换时间，用于跳过逻辑冷却。
     _episodeSwitchAt = DateTime.now();
@@ -2330,6 +2421,20 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     final previousBackend = _backend;
     _backend = null;
     _eagerVideoLayer = null;
+    // 🔴🔴🔴 2026-11-17：**先停播（pause）再释放**（与主工程 Windows/TV/手机
+    //   播放页同语义，全平台统一）。
+    //   【为什么】旧后端此刻正从本地代理拉流；直接 dispose 会让原生释放
+    //   （AVPlayer 的 stop / libmpv 的 `mpv_terminate_destroy`）去等读线程退出
+    //   ⇒ 释放耗时不可控（历史实测切集/换源卡死）。先 pause 让原生停止
+    //   拉流/解码，dispose 就能快速返回。
+    if (previousBackend != null) {
+      try {
+        await previousBackend.pause().timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // 忽略暂停异常（控制器尚未 attach / 后端异常），继续释放。
+      }
+      await Future.delayed(const Duration(milliseconds: 150));
+    }
     // 🔴 2026-10-23：必须先让视频层（PlatformView）从树上卸载、等一帧，
     //    再释放原生播放器。
     //    切集现在会「释放 → 重建后端」，若旧 PlatformView 还没卸干净就 dispose
@@ -2951,11 +3056,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
 
     // 4. 立即恢复系统 UI 与方向，不等待完成
     unawaited(
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge)
-          .timeout(Duration(seconds: 2))
-          .catchError((e) {
-        debugPrint('MobilePlayerScreen: 恢复系统 UI 模式失败: $e');
-      }),
+      setSystemUIModeSafe(SystemUiMode.edgeToEdge),
     );
     unawaited(
       _restoreOrientation(_originalOrientation)
@@ -3037,8 +3138,38 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       remaining < const Duration(seconds: 3),
     );
   }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // 🔍 播放调试信息（2026-12-04：与 TV 版同源实现）
+  // ═══════════════════════════════════════════════════════════════════════
+
+  Future<void> _loadDebugSetting() async {
+    final enabled = await UserDataService.getPlayerDebugInfo();
+    if (!mounted) return;
+    setState(() => _debugInfoEnabled = enabled);
+    if (enabled) _startDebugSampling();
+  }
+
+  void _startDebugSampling() {
+    _debugTimer?.cancel();
+    _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      _sampleDebugInfo();
+    });
+    _sampleDebugInfo();
+  }
+
+  Future<void> _sampleDebugInfo() async {
+    if (!mounted || !_debugInfoEnabled) return;
+    final net = LocalM3u8Proxy.currentInstance?.debugStats() ?? const {};
+    if (!mounted) return;
+    setState(() {
+      _debugSnapshot = DebugSnapshot(play: const {}, network: net);
+    });
+  }
+
   @override
   void dispose() {
+    _debugTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _longPressSeekTimer?.cancel();
     _continuousSeekTimer?.cancel();
@@ -3069,6 +3200,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
       debugPrint('MobilePlayerScreen: 禁用屏幕常亮失败: $e');
     });
 
+    // 退出播放页：恢复 60Hz 合成节奏（否则后台一直跑高刷耗电）。
+    VideoRefreshRateOhos.disable();
+
     widget.sourcesNotifier?.removeListener(_onSourcesChanged);
 
     // 若已经由 [_handleBack] 触发退出，则所有资源释放、方向/UI 恢复均已在该路径中
@@ -3090,11 +3224,7 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await Future.delayed(Duration(milliseconds: 300));
       unawaited(
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge)
-            .timeout(Duration(seconds: 2))
-            .catchError((e) {
-          debugPrint('MobilePlayerScreen: 恢复系统 UI 模式失败: $e');
-        }),
+        setSystemUIModeSafe(SystemUiMode.edgeToEdge),
       );
       unawaited(
         _restoreOrientation(original)
@@ -3666,153 +3796,290 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     );
   }
 
+  /// 播放页底部控制区：**悬浮磨砂玻璃卡**（2026-11-20 视觉打磨）。
+  ///
+  /// 【与旧版的区别】旧版是「贴边通栏 + 上下黑色渐变遮罩」，观感上仍是一条
+  ///   压在画面上的实心带；新版改为独立圆角玻璃卡（左右 10、离底 10、圆角 24），
+  ///   画面从其下方穿过并被真实模糊 → 内容「浮」在玻璃之上，沉浸感更强。
+  ///
+  /// 【实现要点】
+  /// · 单层 [BackdropFilter]，模糊半径沿用 [GlassStyleService] 档位（不新增开销）。
+  /// · 玻璃底色为**暗色**半透明白（播放页恒为暗底，不随明暗主题切换）。
+  /// · 进度条加粗到 6dp 并带白色滑块，光晕强调当前位置。
   Widget _buildBottomControls() {
     final size = MediaQuery.of(context).size;
     final isPortrait = size.width < size.height;
 
-    return Container(
-      padding: EdgeInsets.all(AppSpacing.lg),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.bottomCenter,
-          end: Alignment.topCenter,
-          colors: [Color(0xD90A0A0F), Colors.transparent],
+    final glass = GlassStyleService.instance;
+    final glassOn = glass.enabled;
+    // 播放页恒为暗底，玻璃叠加统一按暗色档取值（与导航栏的明暗自适应不同）。
+    final tintAlpha = glass.alphaFor(isLight: false);
+    final sigma = glass.sigma;
+
+    final List<Color> glassColors = glassOn
+        ? [
+            const Color(0xFF0A0A0F).withValues(alpha: 0.52 + tintAlpha * 0.35),
+            const Color(0xFF0A0A0F).withValues(alpha: 0.34 + tintAlpha * 0.28),
+          ]
+        : [const Color(0xE60A0A0F), const Color(0xD90A0A0F)];
+
+    Widget content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildProgressBar(),
+        SizedBox(height: AppSpacing.sm),
+        Center(
+          child: Text(
+            '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 12,
+              color: const Color(0xCCFFFFFF),
+              fontFeatures: const [ui.FontFeature.tabularFigures()],
+            ),
+          ),
         ),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            GestureDetector(
-              onTapUp: (details) {
-                final box = context.findRenderObject() as RenderBox?;
-                if (box == null) return;
-                final width = box.size.width;
-                final percent = details.localPosition.dx / width;
-                _seekToPercent(percent.clamp(0.0, 1.0));
-              },
-              child: Container(
-                height: 12,
-                color: Colors.transparent,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      LinearProgressIndicator(
-                        value: _duration.inMilliseconds > 0
-                            ? _buffered.inMilliseconds /
-                                _duration.inMilliseconds
-                            : 0.0,
-                        backgroundColor: Color(0x14FFFFFF),
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          Colors.white24,
-                        ),
-                      ),
-                      LinearProgressIndicator(
-                        value: _duration.inMilliseconds > 0
-                            ? _position.inMilliseconds /
-                                _duration.inMilliseconds
-                            : 0.0,
-                        backgroundColor: Colors.transparent,
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          AppColors.primary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            SizedBox(height: AppSpacing.md),
-            Center(
-              child: Text(
-                '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 13,
-                  color: Color(0xFFF0F0F5),
-                ),
-              ),
-            ),
-            SizedBox(height: AppSpacing.xs),
-            if (isPortrait)
-              Column(
-                mainAxisSize: MainAxisSize.min,
+        SizedBox(height: AppSpacing.xs),
+        if (isPortrait)
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _buildControlsRow(
                 children: [
-                  _buildControlsRow(
-                    children: [
-                      IconButton(
-                        onPressed: _togglePlay,
-                        icon: Icon(
-                          _playing ? Icons.pause : Icons.play_arrow,
-                          color: Color(0xFFF0F0F5),
-                          size: 32,
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: _previousEpisode,
-                        icon: Icon(
-                          Icons.skip_previous,
-                          color: Color(0xFFF0F0F5),
-                          size: 28,
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: _nextEpisode,
-                        icon: Icon(
-                          Icons.skip_next,
-                          color: Color(0xFFF0F0F5),
-                          size: 28,
-                        ),
-                      ),
-                      SizedBox(width: AppSpacing.sm),
-                    ],
-                  ),
-                  SizedBox(height: AppSpacing.sm),
-                  // 🔴 2026-11-04：竖屏宽度有限，功能按钮（音量/跳过/倍速/画面/
-                  //   后端/换源/选集/旋转）共 8 个，Row + spaceEvenly 必然溢出，
-                  //   最后一个「旋转」被挤到屏幕外点不到 ⇒ 改为**自动换行平铺**
-                  //   （两行内全部可见，无需横滑即可点到「旋转」）。
-                  _buildWrapFunctionRow(),
-                ],
-              )
-            else
-              Row(
-                children: [
-                  IconButton(
-                    onPressed: _togglePlay,
-                    icon: Icon(
-                      _playing ? Icons.pause : Icons.play_arrow,
-                      color: Color(0xFFF0F0F5),
-                      size: 32,
-                    ),
-                  ),
                   IconButton(
                     onPressed: _previousEpisode,
                     icon: Icon(
                       Icons.skip_previous,
-                      color: Color(0xFFF0F0F5),
+                      color: const Color(0xCCFFFFFF),
                       size: 28,
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: _togglePlay,
+                    icon: Icon(
+                      _playing ? Icons.pause : Icons.play_arrow,
+                      color: const Color(0xF2FFFFFF),
+                      size: 32,
                     ),
                   ),
                   IconButton(
                     onPressed: _nextEpisode,
                     icon: Icon(
                       Icons.skip_next,
-                      color: Color(0xFFF0F0F5),
+                      color: const Color(0xCCFFFFFF),
                       size: 28,
                     ),
                   ),
-                  Spacer(),
-                  ..._buildFunctionButtons(),
+                  SizedBox(width: AppSpacing.sm),
                 ],
               ),
-          ],
+              SizedBox(height: AppSpacing.sm),
+              // 🔴 2026-11-04：竖屏宽度有限，功能按钮（音量/跳过/倍速/画面/
+              //   后端/换源/选集/旋转）共 8 个，Row + spaceEvenly 必然溢出，
+              //   最后一个「旋转」被挤到屏幕外点不到 ⇒ 改为**自动换行平铺**
+              //   （两行内全部可见，无需横滑即可点到「旋转」）。
+              _buildWrapFunctionRow(),
+            ],
+          )
+        else
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              IconButton(
+                onPressed: _previousEpisode,
+                icon: Icon(
+                  Icons.skip_previous,
+                  color: const Color(0xCCFFFFFF),
+                  size: 28,
+                ),
+              ),
+              IconButton(
+                onPressed: _togglePlay,
+                icon: Icon(
+                  _playing ? Icons.pause : Icons.play_arrow,
+                  color: const Color(0xF2FFFFFF),
+                  size: 32,
+                ),
+              ),
+              IconButton(
+                onPressed: _nextEpisode,
+                icon: Icon(
+                  Icons.skip_next,
+                  color: const Color(0xCCFFFFFF),
+                  size: 28,
+                ),
+              ),
+              // 🔴 2026-11-30（用户真机反馈「横屏控制栏各图标间隔应该合理，
+              //   现在都挤在一起」）：横屏把 9 个功能按钮平铺在**一行**，
+              //   Row 无间距 → 「原始比例」与「AVPlayer」两个标签直接叠字，
+              //   「推送到 TV」还被挤出卡片右缘。
+              //   改为**定宽单元格 + 固定间距**的网格（放不下时自动折两排），
+              //   见 [_buildLandscapeFunctionGrid]。
+              //
+              // 【为什么用 Expanded 而不是 Spacer】功能区需要 LayoutBuilder
+              //   拿到「剩余可用宽度」来算单元格宽度；Row 的非 flex 子节点拿到的是
+              //   无界宽度，LayoutBuilder 会直接抛布局异常。
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: _buildLandscapeFunctionGrid(),
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+
+    // 【层级顺序】投影在最外层（不被圆角裁掉）→ 圆角裁切 → 高斯模糊 → 玻璃底色。
+    Widget card = DecoratedBox(
+      decoration: const BoxDecoration(
+        borderRadius: BorderRadius.all(
+          Radius.circular(AppGlass.radiusLarge),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 28,
+            spreadRadius: -6,
+            offset: Offset(0, 10),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: const BorderRadius.all(
+          Radius.circular(AppGlass.radiusLarge),
+        ),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: glassColors,
+              ),
+              borderRadius: const BorderRadius.all(
+                Radius.circular(AppGlass.radiusLarge),
+              ),
+              border: Border.all(color: const Color(0x1FFFFFFF), width: 0.8),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+              child: content,
+            ),
+          ),
         ),
       ),
+    );
+
+    return card;
+  }
+
+  /// 播放进度条：加粗（6dp 圆角）＋缓冲层＋进度层＋白色滑块。
+  ///
+  /// 【为什么加粗】原 4dp 细条在手机上几乎看不见，当前播放位置缺乏锚点；
+  ///   加粗并加白色滑块 + 主色光晕后，视觉焦点明确，且更贴合原型。
+  ///
+  /// 【宽度测量】进度条位于悬浮玻璃卡内，实际宽度 = 屏宽 − 左右外边距 − 卡内边距，
+  ///   与屏宽并不相等，故用 [LayoutBuilder] 取真实宽度；点击换算也基于该宽度，
+  ///   否则会出现「点右边却跳不到末尾」的偏差。
+  Widget _buildProgressBar() {
+    final durationMs = _duration.inMilliseconds;
+    final progress = durationMs > 0
+        ? (_position.inMilliseconds / durationMs).clamp(0.0, 1.0)
+        : 0.0;
+    final buffered = durationMs > 0
+        ? (_buffered.inMilliseconds / durationMs).clamp(0.0, 1.0)
+        : 0.0;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final trackWidth = constraints.maxWidth;
+        // 滑块半径补偿：让滑块中心与进度端点对齐。
+        const thumbSize = 12.0;
+        final thumbInset = thumbSize / 2;
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (details) {
+            final usable = trackWidth - thumbInset * 2;
+            if (usable <= 0) return;
+            final percent =
+                (details.localPosition.dx - thumbInset) / usable;
+            _seekToPercent(percent.clamp(0.0, 1.0));
+          },
+          // 点击热区保持 24dp 高（视觉 6dp），便于手指精确点按。
+          child: SizedBox(
+            height: 24,
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.centerLeft,
+              children: [
+                // 轨道底
+                Container(
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: const Color(0x29FFFFFF),
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                ),
+                // 缓冲层
+                FractionallySizedBox(
+                  widthFactor: buffered,
+                  child: Container(
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: const Color(0x40FFFFFF),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                ),
+                // 进度层
+                FractionallySizedBox(
+                  widthFactor: progress,
+                  child: Container(
+                    height: 6,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFF00C8E0), Color(0xFF4ADE80)],
+                      ),
+                      borderRadius: BorderRadius.circular(3),
+                      boxShadow: [
+                        BoxShadow(
+                          color: AppColors.primary.withValues(alpha: 0.5),
+                          blurRadius: 10,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                // 白色滑块（当前播放位置锚点）
+                Positioned(
+                  left: progress *
+                          (trackWidth - thumbSize) +
+                      0,
+                  child: Container(
+                    width: thumbSize,
+                    height: thumbSize,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.35),
+                          blurRadius: 5,
+                          offset: const Offset(0, 1),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -3844,6 +4111,75 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: children,
+    );
+  }
+
+  /// 横屏播放控制卡右侧的**功能按钮网格**。
+  ///
+  /// 🔴 2026-11-30（用户真机反馈「横屏控制栏各图标间隔应该合理，现在都挤在
+  ///   一起」）：横屏把 9 个功能按钮直接 `..._buildFunctionButtons()` 平铺在
+  ///   **一行**且没有任何间距与定宽 ⇒ 「原始比例」与「AVPlayer」两个标签
+  ///   互相叠字，「推送到 TV」还被挤出玻璃卡右缘。
+  ///
+  /// 【现在的排布】
+  ///   · 每个按钮占**固定宽度**的单元格（标签居中、单行省略号），
+  ///     单元格之间留固定间距 ⇒ 任何两个标签都不会叠字；
+  ///   · 单元格宽度按可用宽度自适应：能一排放下就是一排（横屏本来就宽），
+  ///     放不下（窄屏 / 按钮变多）时**自动折成两排**，绝不溢出。
+  Widget _buildLandscapeFunctionGrid() {
+    final buttons = _buildFunctionButtons();
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 6.0;
+        const minCell = 46.0;
+        const maxCell = 68.0;
+        final n = buttons.length;
+
+        var cell = (constraints.maxWidth - gap * (n - 1)) / n;
+        if (cell > maxCell) cell = maxCell;
+
+        // 放不下一排（每个按钮至少要 minCell 宽才不至于挤成一团）⇒ 折两排。
+        if (cell < minCell && n > 1) {
+          final firstRowCount = (n / 2).ceil();
+          final rows = [
+            buttons.sublist(0, firstRowCount),
+            buttons.sublist(firstRowCount),
+          ];
+          final cell2 =
+              ((constraints.maxWidth - gap * (firstRowCount - 1)) / firstRowCount)
+                  .floorToDouble();
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              for (var r = 0; r < rows.length; r++)
+                Padding(
+                  padding: EdgeInsets.only(bottom: r == rows.length - 1 ? 0 : 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < rows[r].length; i++) ...[
+                        if (i > 0) const SizedBox(width: gap),
+                        SizedBox(width: cell2, child: rows[r][i]),
+                      ],
+                    ],
+                  ),
+                ),
+            ],
+          );
+        }
+
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < n; i++) ...[
+              if (i > 0) const SizedBox(width: gap),
+              SizedBox(width: cell, child: buttons[i]),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -3989,6 +4325,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
     }
   }
 
+  /// 功能按钮：圆形玻璃底 + 半透明白图标/文字（2026-11-20 视觉打磨）。
+  ///
+  /// 【与旧版的区别】旧版只有激活态才有底色（primaryTint 实心块），未激活态是
+  ///   裸图标在深色遮罩上，显得杂乱；新版统一给每个按钮一枚**通透的圆形玻璃底**，
+  ///   图标与背景融合、层级清晰，同时保留激活态的主色高亮。
   Widget _buildControlButton({
     required VoidCallback onTap,
     required IconData icon,
@@ -3998,37 +4339,51 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
   }) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.md),
+      borderRadius: BorderRadius.circular(20),
       // 🔴 2026-11-04：加大点击热区（原先只有图标+文字大小，容易点不中）。
-      child: Container(
-        constraints: const BoxConstraints(minWidth: 52, minHeight: 44),
-        padding: EdgeInsets.symmetric(
-          horizontal: AppSpacing.sm,
-          vertical: AppSpacing.xs,
-        ),
-        decoration: BoxDecoration(
-          color: active ? AppColors.primaryTint : Colors.transparent,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-        ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (loading)
-              SizedBox(
-                width: 20,
-                height: 20,
-                child: TechLoadingIndicator(
-                  size: 20,
-                  strokeWidth: 2,
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: active
+                      ? [
+                          AppColors.primary.withValues(alpha: 0.34),
+                          AppColors.primary.withValues(alpha: 0.16),
+                        ]
+                      : const [
+                          Color(0x24FFFFFF),
+                          Color(0x12FFFFFF),
+                        ],
                 ),
-              )
-            else
-              Icon(
-                icon,
-                color: active ? AppColors.primary : Color(0xFFF0F0F5),
-                size: 22,
+                border: Border.all(
+                  color: active
+                      ? AppColors.primary.withValues(alpha: 0.55)
+                      : const Color(0x1FFFFFFF),
+                  width: 0.8,
+                ),
               ),
-            SizedBox(height: 2),
+              child: Center(
+                child: loading
+                    ? const TechLoadingIndicator(size: 18, strokeWidth: 2)
+                    : Icon(
+                        icon,
+                        color: active
+                            ? AppColors.primary
+                            : const Color(0xB8FFFFFF),
+                        size: 19,
+                      ),
+              ),
+            ),
+            const SizedBox(height: 4),
             Text(
               label,
               // 🔴 2026-11-04：单行 + 省略号 —— 竖屏按钮行里文案换行会把
@@ -4037,8 +4392,8 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
-                fontSize: 11,
-                color: active ? AppColors.primary : Color(0xFFF0F0F5),
+                fontSize: 10.5,
+                color: active ? AppColors.primary : const Color(0x99FFFFFF),
               ),
             ),
           ],
@@ -4063,6 +4418,9 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
             // 最底层：纯黑背景，确保黑边区域由 Flutter 绘制，
             // 避免 PlatformView 在隐藏控制栏后仍残留影像。
             Positioned.fill(child: ColoredBox(color: Colors.black)),
+            // 🔍 播放调试信息浮层（默认关闭；与 TV / 安卓移动版同源）
+            if (_debugInfoEnabled)
+              PlayerDebugOverlay(snapshot: _debugSnapshot),
             // 视频层：只覆盖实际画面区域，黑边留给我 Flutter 背景。
             // IgnorePointer 避免 PlatformView 拦截触摸事件，确保手势层能正常工作。
             //
@@ -4113,10 +4471,11 @@ class _MobilePlayerScreenState extends State<MobilePlayerScreen>
                       right: 0,
                       child: _buildTopBar(),
                     ),
+                    // 悬浮玻璃控制卡：左右 10、离底 10 + 手势条安全区。
                     Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
+                      bottom: 10 + MediaQuery.paddingOf(context).bottom,
+                      left: 10,
+                      right: 10,
                       child: _buildBottomControls(),
                     ),
                   ],
@@ -4236,13 +4595,21 @@ class _SourceSelectorDialogState extends State<_SourceSelectorDialog> {
 
   @override
   Widget build(BuildContext context) {
+    // 【2026-11-30 风格统一】选源弹窗改为与影视播放页一致的玻璃面板：
+    //   圆角 22 + 半透明玻璃底 + 细描边，不再是默认 AlertDialog 灰底。
     return AlertDialog(
-      backgroundColor: Color(0xFF14141F),
+      backgroundColor: AppColors.bgElevated.withValues(alpha: 0.92),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppGlass.radius),
+        side: BorderSide(color: AppGlass.borderColor, width: AppGlass.borderWidth),
+      ),
       title: Text(
         '切换播放源',
         style: TextStyle(
           fontFamily: 'NotoSansSC',
-          color: Color(0xFFF0F0F5),
+          fontSize: 17,
+          fontWeight: FontWeight.w700,
+          color: AppColors.textPrimary,
         ),
       ),
       content: SizedBox(
@@ -4303,7 +4670,7 @@ class _SourceSelectorCard extends StatelessWidget {
 
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
+      borderRadius: BorderRadius.circular(12),
       child: SizedBox(
         width: 140,
         child: AspectRatio(
@@ -4312,7 +4679,7 @@ class _SourceSelectorCard extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               ClipRRect(
-                borderRadius: BorderRadius.circular(AppRadius.sm),
+                borderRadius: BorderRadius.circular(12),
                 child: CachedNetworkImage(
                   imageUrl: source.poster?.isNotEmpty == true
                       ? source.poster!
@@ -4321,9 +4688,9 @@ class _SourceSelectorCard extends StatelessWidget {
                   cacheManager: HainTvCacheManager(),
                   memCacheWidth: 300,
                   memCacheHeight: 450,
-                  placeholder: (_, __) => Container(color: Color(0xFF14141F)),
+                  placeholder: (_, __) => Container(color: AppColors.bgSurface),
                   errorWidget: (_, __, ___) => Container(
-                    color: Color(0xFF14141F),
+                    color: AppColors.bgSurface,
                     child: Center(
                       child: Text(
                         source.title.isNotEmpty
@@ -4332,7 +4699,7 @@ class _SourceSelectorCard extends StatelessWidget {
                         style: TextStyle(
                           fontFamily: 'NotoSansSC',
                           fontSize: 24,
-                          color: Color(0xFF6B7280),
+                          color: AppColors.textMuted,
                         ),
                       ),
                     ),
@@ -4346,7 +4713,7 @@ class _SourceSelectorCard extends StatelessWidget {
                 bottom: 0,
                 child: ClipRRect(
                   borderRadius: BorderRadius.vertical(
-                    bottom: Radius.circular(AppRadius.sm),
+                    bottom: Radius.circular(12),
                   ),
                   child: Container(
                     padding: EdgeInsets.fromLTRB(

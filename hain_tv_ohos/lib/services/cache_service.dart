@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -6,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../utils/windows_logger.dart';
+import 'lunatv_service.dart';
 import 'local_cache_store.dart';
 import 'portable_storage_windows.dart';
 
@@ -129,11 +131,38 @@ class CacheService {
     await _checkVersion();
     if (!_maintenanceDone) {
       _maintenanceDone = true;
-      try {
-        await _runMaintenance();
-      } catch (e) {
-        WindowsLogger.log('CacheService', '启动维护失败: $e');
-      }
+      // 🔴🔴🔴 2026-12-01：**启动维护不再阻塞首次 [init]**。
+      //
+      // 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+      //   App 启动时序：
+      //     22:50:07.150 豆瓣海报批量匹配超时（3s 预算）
+      //     22:50:07.150 → 22:50:11.446  **4.3 秒完全空档**（App 自身零日志）
+      //     22:50:11.446 复用共享 HTTP 客户端（豆瓣热门请求才继续）
+      //   ⇒ 首屏至少 10.5 秒才出内容（用户报「十几秒」）。
+      //
+      // 【根因】[_runMaintenance] → [_migrateFromPrefs] 会遍历**偏好表全部键**
+      //   （播放记录缓存、收藏、各类海报缓存，通常数百项），每项都
+      //   `await portable.write()`（真写文件）+ `await prefs.remove()`
+      //   ⇒ **几百次串行文件 IO** 全部发生在**首屏渲染路径**上
+      //   （DoubanService._initCache → CacheService.init → 首个 get()）。
+      //   而 [_migrateFromPrefs] 里每个键还要 `await _looksLikeCacheEntry()`
+      //   → `_decodeOffMain`（一次 isolate 往返）⇒ 又放大数倍。
+      //
+      // 【修法】维护**照做，但改成后台跑**，不阻塞首屏：
+      //   · 维护是**幂等**的（搬过的键已从偏好表移除）⇒ 延后执行无副作用；
+      //   · 首屏只读缓存，缓存 miss 时会自行回源 ⇒ 迁移延后不影响正确性；
+      //   · 用户在维护完成前退出 ⇒ 下次启动继续（_maintenanceDone 只在本次进程内
+      //     标记为 true，但未搬完的键还在偏好表里，下次照样能搬）。
+      unawaited(_runMaintenanceInBackground());
+    }
+  }
+
+  /// 后台执行启动维护（失败只记日志，绝不影响首屏）。
+  Future<void> _runMaintenanceInBackground() async {
+    try {
+      await _runMaintenance();
+    } catch (e) {
+      WindowsLogger.log('CacheService', '启动维护失败: $e');
     }
   }
 
@@ -322,6 +351,9 @@ class CacheService {
 
   Future<void> clear() async {
     await init();
+    // 🔴 2026-12-02：清缓存通常伴随**换服务器** ⇒ 主域名可能已变
+    //   ⇒ DNS 缓存必须一并作废，否则会连到旧 IP。
+    LunaTVService.invalidateDnsCache();
     // 便携缓存目录整目录清空（里面只有可再生成的派生缓存）。
     await _portableStore?.clear();
     // 偏好表里只删 CacheService 自己创建的缓存条目（value 为包含 expiresAt 的 JSON），

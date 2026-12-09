@@ -2,10 +2,10 @@ import 'package:flutter/widgets.dart';
 
 import 'package:hain_tv/services/user_data_service.dart';
 
-// 🔴 2026-10-23：本文件由 `hain_tv_ohos` 同名文件移植而来（Android 手机版对齐
+// 🔴 2026-10-23：本文件由 `hain_tv_ohos` 同名文件移植而来（Android 移动版对齐
 //    鸿蒙版的毛玻璃设计）。两处实现保持同源同参数，改动时应同步：
 //    · `hain_tv_ohos/lib/services/glass_style_service.dart`（鸿蒙版）
-//    · `hain_tv/lib/services/glass_style_service.dart`（本文件，Android 手机版）
+//    · `hain_tv/lib/services/glass_style_service.dart`（本文件，Android 移动版）
 //    档位语义、sigma/alpha 取值由鸿蒙版真机调校确定，改动时应同步。
 //    ⚠️ 唯一例外：`navBarContentHeight` 两工程刻意不同（主 56 / 鸿蒙 68），
 //    见该常量自身的详细说明，不要互相"对齐"。
@@ -80,7 +80,7 @@ extension GlassLevelX on GlassLevel {
 /// 变更时 `notifyListeners()` 广播。底部导航栏（MobileShell）与分类顶栏
 /// （MobileCategoryScreen）监听它实时刷新；设置页切换后即时生效、无需重启。
 ///
-/// 【当前应用范围】仅 **Android 手机版**（主工程 mobile 分支）使用。
+/// 【当前应用范围】仅 **Android 移动版**（主工程 mobile 分支）使用。
 /// TV / Windows / Linux 版与 tvLegacy 不接入 —— 那些平台以实体按键/鼠标操作为主，
 /// 毛玻璃的沉浸观感收益有限，而 Blur 的开销是实打实的。
 class GlassStyleService extends ChangeNotifier {
@@ -90,7 +90,7 @@ class GlassStyleService extends ChangeNotifier {
 
   /// 底部磨砂导航栏**内容区**高度（dp），不含系统手势条安全区。
   ///
-  /// 【主工程取值：56】Android 手机版按用户 2026-09-28 的三轮反馈定在 56
+  /// 【主工程取值：56】Android 移动版按用户 2026-09-28 的三轮反馈定在 56
   /// （"背景矮一些、安全区留足"）。M3 默认 80 偏松；56 能放下 64×32 指示器与
   /// label，仍满足 48dp 最小可点区域。
   ///

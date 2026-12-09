@@ -18,7 +18,7 @@ class _ThemeSettingsPageState extends State<ThemeSettingsPage> {
   late bool _followSystem;
   late GlassLevel _glassLevel;
 
-  /// 磨砂玻璃仅 **Android 手机版** 提供（MobileShell / MobileCategoryScreen 接入）。
+  /// 磨砂玻璃仅 **Android 移动版** 提供（MobileShell / MobileCategoryScreen 接入）。
   /// TV / 桌面版以实体按键/鼠标操作为主，毛玻璃的沉浸收益有限而 Blur 开销实在，
   /// 故整块 UI 对它们隐藏。
   bool get _showGlassSettings => DeviceUtils.isMobile;
@@ -103,7 +103,7 @@ class _ThemeSettingsPageState extends State<ThemeSettingsPage> {
               style: TextStyle(fontSize: 12, color: AppColors.textMuted),
             ),
           ),
-          // 🔴 2026-10-23：磨砂玻璃档位（仅手机版显示）。
+          // 🔴 2026-10-23：磨砂玻璃档位（仅移动版显示）。
           //    实现与鸿蒙版同源，见 GlassStyleService 与 MobileShell。
           if (_showGlassSettings) ...[
             const SizedBox(height: AppSpacing.md),

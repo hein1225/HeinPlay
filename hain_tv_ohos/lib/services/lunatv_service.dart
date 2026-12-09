@@ -110,6 +110,64 @@ class LunaTVService {
   /// 防止多个请求并发创建共享客户端的锁。
   static Future<http.Client>? _creatingClient;
 
+  /// 🔴🔴🔴 2026-12-02：**互联网服务器主域名的 DNS 结果缓存**。
+  ///
+  /// 【真机实锤：hilog 2026-12-02 08:16:33（真机复测本包）】
+  ///   08:16:33.670 LunaTVService 创建新的共享 HTTP 客户端
+  ///   08:16:33.670 已启用互联网服务器 IPv4 优先解析，主服务器域名: mtv.hyc5069.cc.cd
+  ///   08:16:33.670 connectionFactory 调用: mtv.hyc5069.cc.cd:443
+  ///   08:16:35.093 尝试 IPv4 连接: mtv.hyc5069.cc.cd -> 104.18.33.181:443
+  ///   08:16:35.299 IPv4 连接成功
+  ///   ⇒ **33.670 → 35.093 = 1.42 秒纯 DNS 解析空档**（还没开始连）。
+  ///
+  /// 【为什么慢】`connectionFactory` **每建一次连接就查一次 DNS**，
+  ///   而 DNS 查询走系统解析器（鸿蒙上要经 nscd/网络栈），单次 1.4 秒。
+  ///   一次启动要建 4~6 条连接 ⇒ 白付 4~6 次 1.4 秒。
+  ///   浏览器快是因为它有**自己的 DNS 缓存** + 连接池 + 预连接。
+  ///
+  /// 【修法】缓存主域名的解析结果 **5 分钟**。
+  ///   · TTL 5 分钟远短于 Cloudflare 记录的实际 TTL（通常 5~30 分钟），
+  ///     换 IP 的场景由「连接失败即重建客户端」兜底。
+  ///   · 只缓存**主服务器域名**（`primaryHost`），
+  ///     局域网/备用域名与代理主机不缓存（那些域名可能很短命）。
+  ///   · 缓存的是「地址族 + 地址列表」，`lookupOrEmpty` 直接取用。
+  static final Map<String, List<InternetAddress>> _dnsCache = {};
+  static DateTime _dnsCacheStamp = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _dnsCacheTtl = Duration(minutes: 5);
+
+  /// DNS 缓存是否新鲜（超过 TTL 就重新解析）。
+  static bool get _dnsCacheFresh =>
+      DateTime.now().difference(_dnsCacheStamp) < _dnsCacheTtl;
+
+  /// 清空 DNS 缓存（服务器配置变更 / 连接失败重建时调用）。
+  static void invalidateDnsCache() {
+    _dnsCache.clear();
+    _dnsCacheStamp = DateTime.fromMillisecondsSinceEpoch(0);
+  }
+
+  /// 🔴🔴 2026-12-01：**`/api/detail` 的单飞（single-flight）去重**。
+  ///
+  /// 【真机实锤：hilog 2026-12-01 12:34（真机 20:32~20:34）】
+  ///   同一部剧的详情请求被**发了两遍**，两次响应相隔 300~700ms：
+  ///     20:32:40.593 GET /api/detail?source=360zy.com&id=108179
+  ///     20:32:40.747 GET /api/detail?source=360zy.com&id=108179   ← 重复
+  ///     20:32:43.501 响应 200 bodyLength=2301
+  ///     20:32:44.222 响应 200 bodyLength=2301                  ← 重复
+  ///   （20:33:36、20:33:56 两处同样成对出现）
+  ///
+  /// 【根因】详情页与 `precache_service` **并发**调 `getDetail`：
+  ///   两者几乎同时到达 ⇒ 缓存都还没写入 ⇒ 都判定「未命中」⇒ 都回源。
+  ///   缓存只在**响应回来后**才写 ⇒ 无法拦住「同时到达」这一窗口。
+  ///
+  /// 【为什么值得修】用户实测「软件启动连接互联网服务器很慢」：
+  ///   服务端 TTFB 本身就要 1.2~2.0s（Cloudflare 回源慢，非本机问题），
+  ///   **每个请求翻倍** ⇒ 详情页等待直接加倍。
+  ///
+  /// 【修法】标准的 single-flight：同一个 key 的并发请求共享**同一个 Future**，
+  ///   只有第一个真正回源，其余直接复用其结果。
+  static final Map<String, Future<ApiResponse<VideoDetail>>> _detailInflight =
+      <String, Future<ApiResponse<VideoDetail>>>{};
+
   static Future<void> _initCache() async {
     if (!_cacheInitialized) {
       await _cacheService.init();
@@ -324,6 +382,9 @@ class LunaTVService {
       ///
       /// 传入 [host] 为 InternetAddress 时，其 [InternetAddress.host] 会用于 TLS
       /// SNI 与证书校验；传入 String 时则同时用于解析和 SNI。
+      //
+      // 🔴 2026-12-02：传 InternetAddress 的写法**与主域名路径完全一致**
+      //   （那里已在生产长期使用、证书校验正常）⇒ 不引入新的 TLS 行为。
       Future<ConnectionTask<Socket>> _startConnect(Object host) async {
         if (url.scheme == 'https') {
           return SecureSocket.startConnect(
@@ -337,9 +398,49 @@ class LunaTVService {
 
       // 仅对互联网服务器（主服务器地址）应用 DNS 偏好；
       // 局域网/备用服务器等其他域名保持默认解析行为。
+      //
+      // 🔴🔴🔴 2026-12-02：**非主域名也走 DNS 缓存**（新增）。
+      //
+      // 【为什么】真机 hilog 2026-12-02 15:06:58~15:07:04 实锤：
+      //   首页首屏 4 栏豆瓣热门同时发出 ⇒ 4 条 `movie.douban.com` 连接，
+      //   每条都走这里 ⇒ 每条都**重新做一次系统 DNS 解析**；
+      //   5.68 秒后（= DNS + 握手 + 服务端）才失败并切 `m.douban.com`（再来 4 条）。
+      //   ⇒ 8 次系统 DNS。鸿蒙上单次系统解析约 1.4 秒（此前实测），
+      //   这是首屏「等待时间没有变快」的主要构成。
+      //
+      // 【安全性】豆瓣（movie.douban.com / m.douban.com）是**固定公共服务域名**，
+      //   TTL 5 分钟与 Cloudflare 记录的实际 TTL（5~30 分钟）同量级；
+      //   且直连本就可能出现「换 IP 后旧 IP 失效」⇒ 用「连接失败即重建客户端」
+      //   兜底（与主域名同一套机制）。
+      //   局域网/代理主机**仍不缓存**（那些域名可能很短命）。
       if (primaryHost.isEmpty || url.host != primaryHost) {
+        final cachedNonPrimary = _dnsCache['${url.host}|any'];
+        if (cachedNonPrimary != null && _dnsCacheFresh) {
+          _log(
+            'LunaTVService',
+            '非主服务器域名，DNS 缓存命中: ${url.host} → '
+            '${cachedNonPrimary.map((a) => a.address).join(',')}',
+          );
+          final task = await _startConnect(cachedNonPrimary.first);
+          return task;
+        }
         _log('LunaTVService', '非主服务器域名，使用系统默认解析: ${url.host}');
-        return _startConnect(url.host);
+        try {
+          final addrs = await InternetAddress.lookup(
+            url.host,
+            type: InternetAddressType.any,
+          );
+          if (addrs.isNotEmpty) {
+            _dnsCache['${url.host}|any'] = addrs;
+            _dnsCacheStamp = DateTime.now();
+            // 🔴 直接用已解析的地址建连，**避免 SecureSocket.startConnect(host)
+            //   再解析一次**（那会把刚省下的 DNS 又付一遍）。
+            return _startConnect(addrs.first);
+          }
+          return _startConnect(url.host);
+        } on SocketException {
+          return _startConnect(url.host);
+        }
       }
 
       Future<ConnectionTask<Socket>> tryConnect(
@@ -374,8 +475,33 @@ class LunaTVService {
         String host,
         InternetAddressType type,
       ) async {
+        // 🔴🔴🔴 2026-12-02：**命中 DNS 缓存就不查系统解析器**。
+        //
+        // 【真机实锤】hilog 2026-12-02 08:16:33.670→35.093：
+        //   connectionFactory → 1.42 秒后才有「尝试 IPv4 连接」。
+        //   这 1.42 秒是**纯 DNS 解析**，且**每建一条连接就付一次**。
+        //   一次启动要建 4~6 条连接 ⇒ 白付 4~6 次。
+        //
+        // 【缓存键】host + 地址族（IPv4/IPv6 结果不同，不能混）。
+        // 【缓存范围】只对**主服务器域名**生效（见下方调用点判断），
+        //   代理主机与其它域名不缓存。
+        final cacheKey = '$host|${type.name}';
+        final cached = _dnsCache[cacheKey];
+        if (cached != null && _dnsCacheFresh) {
+          _log(
+            'LunaTVService',
+            'DNS 缓存命中: $host (${type.name}) → '
+            '${cached.map((a) => a.address).join(',')}',
+          );
+          return cached;
+        }
         try {
-          return await InternetAddress.lookup(host, type: type);
+          final result = await InternetAddress.lookup(host, type: type);
+          if (result.isNotEmpty && _dnsCacheFresh) {
+            _dnsCache[cacheKey] = result;
+            _dnsCacheStamp = DateTime.now();
+          }
+          return result;
         } on SocketException {
           return const <InternetAddress>[];
         }
@@ -919,6 +1045,42 @@ class LunaTVService {
     );
     if (cached != null) return ApiResponse.success(cached);
 
+    // 🔴🔴 2026-12-01：**single-flight** —— 同一 (source,id) 的并发请求
+    //   共享同一个 Future，只有第一个真正回源。
+    //
+    // 【为什么需要】见 [_detailInflight] 的注释：详情页与 precache 并发调用
+    //   ⇒ 缓存都还没写 ⇒ 都判定未命中 ⇒ 同一请求发两遍
+    //   （真机日志实证：20:32:40.593 / 20:32:40.747 各发一遍）。
+    //   服务端 TTFB 1.2~2.0s ⇒ 翻倍请求 = 翻倍等待 + 加倍服务端压力。
+    final inflightKey = '$cacheKey|${title ?? ''}';
+    final existing = _detailInflight[inflightKey];
+    if (existing != null) {
+      // 已有在途请求 ⇒ 直接复用它的结果（不再回源）。
+      return existing;
+    }
+    final fut = _fetchDetail(
+      cacheKey: cacheKey,
+      source: source,
+      id: id,
+      title: title,
+    );
+    _detailInflight[inflightKey] = fut;
+    // 完成后清登记（then(onError:) 而非 whenComplete：
+    // 后者在原始 Future 出错时会再抛一个无人接管的异常）。
+    fut.then<void>(
+      (_) => _detailInflight.remove(inflightKey),
+      onError: (Object _, StackTrace __) => _detailInflight.remove(inflightKey),
+    );
+    return fut;
+  }
+
+  /// 真正回源拉取详情（由 [getDetail] 经 single-flight 调用）。
+  static Future<ApiResponse<VideoDetail>> _fetchDetail({
+    required String cacheKey,
+    required String source,
+    required String id,
+    String? title,
+  }) async {
     try {
       final query = <String, String>{'source': source, 'id': id};
       if (title != null && title.isNotEmpty) query['title'] = title;

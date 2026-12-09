@@ -130,6 +130,56 @@ struct MpvSurfaceHost {
 }
 
 /** 单视图桥接：持有 Player 实例 + 状态推送 sink。 */
+/**
+ * 🔴🔴 2026-11-30：视频播放期的**屏幕刷新率请求**（全局开关）。
+ *
+ * 【为什么需要】
+ *   本机面板硬件 120Hz，但 Flutter 引擎的 vsync 投票在**无触摸**时恒定落到
+ *   60Hz 分支（ohos_vsync_voting_mgr.cpp:314 `touch_voting == FPS_NO_VOTING`
+ *   → 60Hz → break，早于 platformview 的 120Hz 分支）。
+ *   于是无论 AVPlayer 还是 mpv，视频纹理都被 Flutter 以 **60Hz** 采样：
+ *   24fps 源在 60Hz 下每帧占 2.5 个采样槽（2-3-2-3 交替）⇒ **3:2 judder**，
+ *   观感就是用户说的「帧数有问题、不流畅」。
+ *   而 24fps 源在 **120Hz** 下每帧正好占 5 个槽 ⇒ 完全均匀 ⇒ 无 judder。
+ *
+ * 【本开关的语义】由 EntryAbility 通过 `hain_tv/video_refresh` 通道置位：
+ *   · true  → 引擎侧周期性请求 120Hz（ArkTS 调 LTPODispatchHighFrameRate），
+ *             同时 mpv 的 vsync 栅格也切到 120Hz（见 MpvPlayerView 构造）。
+ *   · false → 恢复 60Hz（退出播放页时调用）。
+ *
+ * 【为什么两侧必须同时切】
+ *   mpv 的栅格周期必须与**实际合成节奏**一致，否则会重演 2026-10-28 的
+ *   「mpv 以为 120Hz、合成器仍 60Hz」错位（vsync-ratio 冲到 20、A/V 失同步）。
+ *   本开关把两侧绑在一起，由同一次开关动作驱动。
+ */
+let videoRefreshEnabled: boolean = false;
+
+/** 置位/复位「视频播放期请求 120Hz」开关（由 EntryAbility 调用）。 */
+export function setVideoRefreshEnabled(enabled: boolean): void {
+  videoRefreshEnabled = enabled;
+  logI(`视频刷新率开关：${enabled ? '120Hz（与合成器同频）' : '60Hz（默认）'}`);
+}
+
+/** 当前是否处于「视频播放期 120Hz」状态。 */
+export function isVideoRefreshEnabled(): boolean {
+  return videoRefreshEnabled;
+}
+
+/**
+ * 计算 mpv 应当使用的 vsync 栅格频率。
+ *
+ * 【规则】
+ *   · 开关关闭 → 60Hz（与 Flutter 默认合成节奏一致，稳定路径）。
+ *   · 开关打开且硬件面板 ≥ 120Hz → 120Hz（与合成器同频，24fps 源无 judder）。
+ *   · 硬件面板只有 60/90Hz 等 → 仍用 60Hz（不制造单边错位）。
+ */
+export function resolveVideoRefreshRate(panelRefreshRate: number): number {
+  if (!videoRefreshEnabled) {
+    return 60;
+  }
+  return panelRefreshRate >= 120 ? 120 : 60;
+}
+
 export class MpvPlayerView extends PlatformView {
   private player: Player;
   private eventSink: EventSink | null = null;
@@ -281,6 +331,15 @@ export class MpvPlayerView extends PlatformView {
     //   这三��配置对 mpv 后端生效，探针（见 open 后的「插帧探针」日志）
     //   会在真机上明确告诉我们 mpv 的插帧到底有没有真跑起来。
     extra.set('interpolation-threshold', '0');
+    // 🔴🔴 2026-11-30（用户反馈「播放视频帧数有问题，不流畅」）：
+    //   上一轮真机 hilog 里**始终没有出现** mpv 的插帧决策日志
+    //   （vo_gpu_next 的「Interpolated frame」/「Detected fps ratio ...
+    //   enabling/disabling interpolation」），而该日志在 mpv 里是 MP_INFO 级
+    //   ⇒ 说明 24fps→60Hz 的 GPU 插帧**根本没有生效**，画面是按 2.5:1
+    //   重复帧硬插的（这正是「不流畅」的成因：3:2 judder）。
+    //   这里把 vo/gpu-next 的日志级别拉到 debug，让下一次真机日志能明确
+    //   回答「插帧到底有没有跑起来 / 为什么没跑」。
+    extra.set('msg-level', 'vo/gpu-next=debug');
     extra.set('interpolation-preserve', 'yes');
     // 插帧在 vsync 边界做混合，tscale 决定混合核；oversample 是 mpv 默认，
     // 开销最低且对 24→60 这种整数附近倍率足够。显式写出便于后续调参。
@@ -327,10 +386,43 @@ export class MpvPlayerView extends PlatformView {
     //   正是本轮抖动的来源。
     //
     //   硬件率仍保留在 this.refreshRate 里仅用于日志对照，不再下发给 mpv。
-    const EFFECTIVE_REFRESH_RATE = 60;
+    // 🔴🔴 2026-11-30（用户真机反馈「播放视频帧数有问题，不是很流畅」）：
+    //
+    //   【本轮结论（与 10-28 那轮的结论相反，理由如下）】
+    //   10-28 判定「override 必须用 60Hz（合成器实际锁 60）」，依据是当时
+    //   Flutter 引擎的 vsync 投票在**无触摸**时恒定落到 FPS_60 分支
+    //   （ohos_vsync_voting_mgr.cpp:314 的 touch_voting == FPS_NO_VOTING → 60Hz
+    //   → break，**早于** is_platformview_exist_ 的 120Hz 分支）。
+    //   于是当时喂 120Hz 给 mpv，而合成器实际 60Hz ⇒ 模型与现实错位 ⇒
+    //   vsync-ratio 冲到 20、mistimed 每秒 +24、A/V 失同步。
+    //
+    //   【现在的做法：两侧一起提到 120Hz】
+    //   ① 合成器侧：Dart 进入播放页时调 ArkTS 通道，由 entry 周期性调用
+    //      引擎的 LTPODispatchHighFrameRate()（= 投一次 touch-up 票，
+    //      使 touch_voting 保持 FPS_120，绕开上面那条 60Hz 分支）⇒
+    //      Flutter 合成器真的跑 120Hz。
+    //   ② mpv 侧：display-fps-override 与之对齐为 120Hz ⇒ mpv 的自造
+    //      vsync 栅格（C 侧 vo_ohos_get_vsync 按本选项算周期）也是 120Hz。
+    //   两侧同源后：**24fps × 120Hz = 5.0 整除** ⇒ 每源帧正好占 5 个
+    //   vsync，间隔完全均匀 ⇒ 3:2 judder 从根上消失。
+    //   （24fps × 60Hz = 2.5，非整数 ⇒ 必然 2-3-2-3 交替 ⇒ judder）
+    //
+    //   【为什么这次不会重演 10-28 的错位】那次错位的根因是「只有 mpv 是
+    //   120、合成器仍是 60」；本次两侧由同一处开关控制（同一个 Dart 调用
+    //   同时决定合成器投票与 mpv override），不会再出现单边 120 的状态。
+    //
+    //   【AVP（系统播放器）路径】它不经过 mpv，产帧节奏由系统决定，
+    //   只需合成器 120Hz（同一通道已覆盖）⇒ 24fps 源在 120Hz 合成下
+    //   同样按 5:1 均匀呈现。
+    //
+    //   【面板不是 120Hz 的机型】硬件面板率 < 120 时仍用 60Hz，
+    //   此时 24fps×60Hz=2.5 的 judder 依旧存在（插帧兜底），
+    //   但**不会错位**（两侧都是 60）。
+    const EFFECTIVE_REFRESH_RATE = resolveVideoRefreshRate(this.refreshRate);
     extra.set('display-fps-override', `${EFFECTIVE_REFRESH_RATE}`);
     logI(`display-fps-override 下发 ${EFFECTIVE_REFRESH_RATE}Hz`
-      + `（实际合成率；硬件面板率=${this.refreshRate > 0 ? this.refreshRate : '未知'}Hz 不下发）`);
+      + `（硬件面板率=${this.refreshRate > 0 ? this.refreshRate : '未知'}Hz；`
+      + `合成器已由 hain_tv/video_refresh 通道同步提到同频，避免单边错位）`);
 
     // 🔴🔴🔴 2026-10-28 第三次修正（真凶已定位，改在 C 侧）
     //
@@ -1212,7 +1304,17 @@ export class MpvPlayerView extends PlatformView {
               const interp: string = n.getPropertyString('interpolation');
               const thresh: number = n.getPropertyOrNaN('interpolation-threshold');
               const preserve: string = n.getPropertyString('interpolation-preserve');
-              const srcFps: string = n.getPropertyString('video-params/fps');
+              // 🔴🔴 2026-11-30 修正：`video-params/fps` 是**数值**属性，
+              //   用 getPropertyString 读必然得到空串 ⇒ 之前日志里 `srcFps=`
+              //   永远是空的，真机根本看不到源帧率（这是本轮排查帧率问题的
+              //   最大盲点）。改为数值读，并额外取 estimated-vf-fps 兜底。
+              let srcFpsNum: number = n.getPropertyOrNaN('video-params/fps');
+              if (Number.isNaN(srcFpsNum) || srcFpsNum <= 0) {
+                srcFpsNum = n.getPropertyOrNaN('estimated-vf-fps');
+              }
+              const srcFps: string = Number.isNaN(srcFpsNum)
+                ? 'N/A'
+                : srcFpsNum.toFixed(3);
               const dispFps: number = n.getPropertyOrNaN('display-fps');
               const ratio: number = n.getPropertyOrNaN('vsync-ratio');
               logI(`插帧探针: vo=${vo} gpu-api=${gpuApi} interpolation=${interp}`
@@ -1468,7 +1570,14 @@ export class MpvPlayerView extends PlatformView {
         //          ——本工程已把 interpolation-threshold 设为 0，
         //            即**永不禁用**，故插帧路径必然开启；
         //            再由「插帧探针」里的 vo=gpu-next 交叉确认。
-        const srcFps: string = n.getPropertyString('video-params/fps');
+        // 🔴 2026-11-30：同上，数值属性要用数值读法，否则日志里永远是空串。
+        let srcFpsNum: number = n.getPropertyOrNaN('video-params/fps');
+        if (Number.isNaN(srcFpsNum) || srcFpsNum <= 0) {
+          srcFpsNum = n.getPropertyOrNaN('estimated-vf-fps');
+        }
+        const srcFps: string = Number.isNaN(srcFpsNum)
+          ? 'N/A'
+          : srcFpsNum.toFixed(3);
         logI(`帧统计: display-fps=${displayFps.toFixed(2)} vf-fps=${vfFps.toFixed(2)}`
           + ` drop(vo)=${dropVo} drop(dec)=${dropDec} mistimed=${mistimed}`
           + ` vsync-ratio=${vsyncRatio.toFixed(2)} delayed=${delayed}`

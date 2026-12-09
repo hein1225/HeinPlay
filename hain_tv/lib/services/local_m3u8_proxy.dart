@@ -1,22 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+
+// 🔴 2026-11-09：代理侧的**全部回源 HTTPS** 已搬到常驻下载器 Isolate
+//   （见 services/segment_fetcher.dart）。原因：dart:io 的 TLS 握手在 isolate
+//   线程上同步执行，起播定位会并发拉十几段分片 ⇒ 主 isolate 被占满 ⇒ UI 冻结
+//   + ANR（真机 BA001 实锤，详见 segment_fetcher.dart 顶部注释）。
+
 import 'm3u8_ad_filter.dart';
-import 'prime_downloader.dart';
+import 'segment_fetcher.dart';
+import 'aes_decrypt_worker.dart';
+import 'detail_prefetcher.dart';
 import 'ts_pts_normalizer.dart';
-import '../utils/isolate_watchdog.dart';
-import '../utils/segment_worker.dart';
 import 'hls_prefetch_window.dart';
 import '../utils/windows_logger.dart';
 
 /// 本地 M3U8/TS 代理服务。
 ///
-/// 用于解决去广告后的 M3U8 在不同播放器后端（ExoPlayer / mpv / VLC）
+/// 用于解决去广告后的 M3U8 在不同播放器后端（ExoPlayer / FVP / VLC）
 /// 中播放时头部透传不一致的问题。所有资源请求统一走本地代理，由代理补全头部。
 class LocalM3u8Proxy {
   /// 🔴 2026-10-29：当前活动实例（供 mpv 后端在 open/seek 前调用
@@ -33,10 +38,10 @@ class LocalM3u8Proxy {
   bool _closing = false;
   bool _filterEnabled = false;
   bool _discontinuityCleanup = false;
-  // mpv 后端专属：给每个分段代理 URL 注入全局唯一序号（&hseg=N）并丢弃结构性
+  // fvp 专属：给每个分段代理 URL 注入全局唯一序号（&hseg=N）并丢弃结构性
   // #EXT-X-DISCONTINUITY，避免 libmdk 因跨断点复用同名分片（如 plist0.ts）
-  // 命中段缓存、停止续预取而卡死。仅 mpv 后端开启。
-  bool _segmentRenumber = false;
+  // 命中段缓存、停止续预取而卡死。仅 fvp 后端开启。
+  bool _fvpRenumber = false;
 
   /// ★ 2026-09-25：master playlist 展开缓存。
   ///
@@ -50,7 +55,7 @@ class LocalM3u8Proxy {
   ///
   /// 修复：代理在 `playlist.m3u8` 出口处把 master **就地展开为 media**——直接拉取
   /// 变体 media playlist、去广告、重写分片 URL 后作为响应体返回，让 libmdk 只看到
-  /// 一级结构（= 能播源的形态）。纯代理层改动，不碰 mpv 内核。
+  /// 一级结构（= 能播源的形态）。纯代理层改动，不碰 fvp/libmdk。
   ///
   /// 展开只做一次并缓存（libmdk 可能多次请求 playlist）；展开失败则**回退原 master**
   /// 保持旧行为，不使情况恶化。
@@ -63,20 +68,48 @@ class LocalM3u8Proxy {
   DateTime? _expandedAt;
   static const Duration _kExpandedTtl = Duration(seconds: 3);
 
+  /// 🔴🔴 2026-11-15：**点播**的展开结果缓存时长（60 秒）。
+  ///
+  /// 【为什么点播可以放宽到 60 秒】展开缓存 TTL 原为 3 秒，理由是
+  /// 「直播 media playlist 按 TARGETDURATION 滚动，缓存久了会拿到旧列表而卡住」。
+  /// 但对**点播**（media playlist 以 `#EXT-X-ENDLIST` 结尾、内容恒定），
+  /// 3 秒太短：Windows 真机 2026-11-15 实测同一次起播里 VLC 请求了两次
+  /// `/playlist.m3u8`（间隔 32 秒），第二次 TTL 已过期 ⇒ 又下载一遍
+  /// 413226 字节的变体列表（3072ms），白白压在起播关键路径上。
+  /// 故：点播 60 秒、直播保持 3 秒（由 [_expandedIsVod] 区分）。
+  static const Duration _kExpandedVodTtl = Duration(seconds: 60);
+
+  /// 展开结果是否为点播（media playlist 含 `#EXT-X-ENDLIST`）。
+  bool _expandedIsVod = false;
+
+  /// 🔴🔴🔴 2026-11-16：当前播放列表的「分片重编号」模式
+  /// （mpv 模式 = true，VLC/其它 = false）。
+  ///
+  /// 用途：同源复用展开缓存时，校验展开产物与本次的模式是否一致
+  /// （见 `setPlaylist` 里 reuseState 分支的注释）。
+  bool _playlistRenumbered = false;
+
+  /// 🔴 2026-11-14：**正在进行的 master 展开**（用于并发去重）。
+  ///
+  /// 播放器会反复请求 `/playlist.m3u8`（起播、seek、清晰度切换…），
+  /// 若不加锁，每次都可能重新下载同一份变体列表（白下载 + 白等 2.5s）。
+  /// 这里保存「当前正在跑的那次展开」的 Future，让后续请求复用同一结果。
+  Future<String?>? _expanding;
+
   /// 播放列表代次：`setPlaylist`（换源/换集）时自增。
   ///
   /// 展开是异步的（含一次 CDN 往返），若期间发生换源，旧源的展开结果绝不能写回
   /// `_expandedPlaylist`——否则新源会拿到**上一个源的 media playlist** 而播错内容。
   int _playlistGen = 0;
 
-  /// mpv 后端专属：AES-128 解密用到的 key 缓存（按 key URI 缓存，避免每段重复拉取）。
+  /// fvp 专属：AES-128 解密用到的 key 缓存（按 key URI 缓存，避免每段重复拉取）。
   final Map<String, Uint8List> _aesKeyCache = {};
 
   // ===== HLS 并发分片预取（移植自 hain_tv_ohos，借鉴 LunaTV OptimizedHlsLoader）=====
   //
   // 命门：分片必须流经本 Dart 本地代理，才能被预取（mpv/avplayer 直连 CDN 时
   // 请求在 native 层，Dart 侧不可见）。故仅在 AdFilterEngine 强制透传（预取
-  // 开关开启，或 mpv 后端）时生效。
+  // 开关开启，或 fvp 后端）时生效。
   //
   // 做法：playlist 出口处按出现顺序收集所有「媒体分片 CDN URL」到 _segmentUrls；
   // 每次 _proxySegment 命中某分片时，定位其在列表中的下标，预取其后的 N 个分片
@@ -93,9 +126,7 @@ class LocalM3u8Proxy {
   bool _prefetchEnabled = false;
   /// 用于「_segmentUrls 为空 → 预取未启动」警告的去重，避免每分片刷屏。
   bool _prefetchEmptyWarned = false;
-  static const int _kMaxPrefetchCount = 8; // 预取后续分片数
   static const int _kMaxPrefetchCacheBytes = 50 * 1024 * 1024; // 50MB
-
   static const int _kMaxPrefetchFailures = 3; // 连续失败熔断
 
   /// 🔴🔴 2026-10-29：预取**并发**路数（移植鸿蒙的 `_kPrefetchConcurrency`）。
@@ -129,29 +160,134 @@ class LocalM3u8Proxy {
   ///   落点段是 seek 的目标，必须**连它自己**一起预取（见 primePrefetchAt）。
   static const int _kPrimeDepth = 12;
 
+  /// 🔴 2026-11-09：普通段批量下载的批大小（同一批在 isolate 内串行下载，
+  ///   复用一条连接 ⇒ 整批只握手 1 次）。落点段始终单独成批。
+  static const int _kPrimeBatchSize = 4;
+
+  /// 🔴 2026-11-09：预热队列长度上限（播放器疯狂重试时兜底）。
+  static const int _kPrimeQueueMax = 32;
+
+  /// 🔴 2026-11-09：单个预热 worker 单轮最多处理的段数（防忙循环）。
+  static const int _kPrimeWorkerMaxIterations = 8;
+
   final Map<String, Uint8List> _prefetchCache = {};
+
+  /// 🔴🔴 2026-11-14：**变体播放列表文本**的复用缓存（键 = CDN 变体绝对地址）。
+  ///
+  /// 【为什么需要】同一份变体列表此前会被下载**两次**：
+  ///   ① `AdFilterEngine` 为重建 PTS 元数据，先展开 master 取变体文本；
+  ///   ② 代理侧 `_doExpandMaster` → `_fetchAndRewriteM3u8` 再下一次。
+  ///
+  /// Windows 真机日志 2026-11-14（mpv 后端）：
+  ///   11:24:41  master 已展开用于元数据重建：1565 个片段   ← 第 1 次
+  ///   11:24:46  master 展开：下载 1606ms ... 125451 字节   ← 第 2 次（同一份）
+  ///
+  /// 125KB 白下一遍，且这次**串行压在播放器 open 之前** ⇒ 直接拖慢起播。
+  /// 这里让 AdFilterEngine 把已下载的变体文本交给代理复用。
+  final Map<String, String> _variantTextCache = {};
+
+  /// 交出已下载的变体列表文本（供代理展开时复用，避免重复下载）。
+  ///
+  /// [cdnUrl] 必须是**原始 CDN 绝对地址**（不是本地代理形式）。
+  void cacheVariantText(String cdnUrl, String text) {
+    if (cdnUrl.isEmpty || text.isEmpty) return;
+    _variantTextCache[cdnUrl] = text;
+  }
+
+  /// 🔴🔴 2026-11-14：清空变体文本缓存（**换源**时由上游调用）。
+  ///
+  /// 【为什么不能放在 setPlaylist 里清】
+  ///   上游的调用顺序是：
+  ///     `AdFilterEngine` 下载变体文本 → `cacheVariantText()` → `setPlaylist()`
+  ///   而 `setPlaylist()` 是**换源/换集**的入口，它一进来就清缓存 ⇒
+  ///   **刚交进来的那份被当场删掉** ⇒ 代理展开 master 时又下一次（白下载 125KB）。
+  ///
+  ///   Windows 真机日志 2026-11-14（mpv 后端）实测：
+  ///     20:40:13  master 已展开用于元数据重建：1565 个片段   ← 上游已下载
+  ///     20:40:22  master 展开：下载 2447ms ... 125451 字节   ← 又下了一遍
+  ///
+  ///   改为由上游在**每次处理新源之前**显式清（此时旧源的条目作废，
+  ///   新源的条目随后写入，不受 setPlaylist 影响）。
+  void clearVariantTextCache() {
+    _variantTextCache.clear();
+  }
+
+  /// 取走缓存的变体列表文本。
+  ///
+  /// 【为什么要按「路径后缀」兜底匹配】上游与代理拿到的 URL 形态可能不同：
+  ///   · 上游给的是 `resolveRelativeUrls(相对路径, masterUrl)` 的结果；
+  ///   · 代理给的是从**重写后**的 master 里解包出来的原始 CDN 地址。
+  /// 两者通常是同一串，但一旦 master 的相对路径写法不同（如 `./` 前缀），
+  /// 精确匹配就会落空 ⇒ 白白再下一遍。故加一层后缀匹配兜底。
+  String? _takeVariantText(String targetUrl) {
+    final exact = _variantTextCache.remove(targetUrl);
+    if (exact != null) return exact;
+    if (_variantTextCache.isEmpty) return null;
+    String pathOf(String u) {
+      final i = u.indexOf('://');
+      final rest = i >= 0 ? u.substring(i + 3) : u;
+      final slash = rest.indexOf('/');
+      return slash >= 0 ? rest.substring(slash) : rest;
+    }
+    final want = pathOf(targetUrl);
+    String? hit;
+    for (final k in _variantTextCache.keys) {
+      if (pathOf(k) == want) {
+        hit = k;
+        break;
+      }
+    }
+    if (hit == null) return null;
+    return _variantTextCache.remove(hit);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // 📊 调试统计（2026-11-09）：供「播放调试信息」面板显示网络参数。
+  //   只读计数，不影响播放行为。
+  // ═══════════════════════════════════════════════════════════════════════
+
+  /// 播放器向代理发起的分片请求数。
+  int _statSegmentRequests = 0;
+
+  /// 代理回源成功取到的分片数。
+  int _statOriginFetched = 0;
+
+  /// 命中预取缓存（本地字节，无需回源）的请求数。
+  int _statCacheHits = 0;
+
+  /// 累计回源下载字节数。
+  int _statDownloadBytes = 0;
+
+  /// 累计回源耗时（毫秒）。
+  int _statDownloadMs = 0;
+
+  /// 代理启动时刻。
+  DateTime? _statStartedAt;
+
+  /// 网络统计快照（供调试面板读取）。
+  Map<String, String> debugStats() {
+    final started = _statStartedAt;
+    final elapsed = started == null
+        ? 0
+        : DateTime.now().difference(started).inMilliseconds;
+    final secs = elapsed / 1000.0;
+    final avgKbps =
+        secs <= 0 ? 0 : (_statDownloadBytes * 8 / 1000) / secs;
+    return {
+      '分片请求': '$_statSegmentRequests 次',
+      '回源成功': '$_statOriginFetched 次',
+      '预取命中': '$_statCacheHits 次',
+      '已下载': '${(_statDownloadBytes / 1024 / 1024).toStringAsFixed(1)} MB',
+      '平均速率': '${avgKbps.toStringAsFixed(0)} kbps',
+      '回源耗时': '$_statDownloadMs ms',
+      '运行时长': '${(elapsed / 1000).toStringAsFixed(0)} s',
+      '代理地址': baseUrl ?? '-',
+    };
+  }
   /// 🔴 预取缓存**只存原始 CDN 字节**，PTS 平移改在出口
   /// （`_servePrefetched` / 直连路径）施加。本表记录每个 key 对应的 delta，
   /// 避免出口处再异步调 `_deltaFor`（该函数会走网络探测，出口是同步路径）。
   final Map<String, int> _prefetchDelta = {};
-  /// 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：**平移结果缓存**。
-  ///
-  /// 【为什么需要 —— 鸿蒙真机实锤：hilog 2026-11-04 22:13~22:16】
-  ///   播放器对同一分片会发**多次 Range 请求**（mpv 对大分片分段拉）：
-  ///   实测 **40 个唯一分片被请求了 260 次**（平均 6.5 次/分片），
-  ///   而每次都会执行「平移 + 自校验」⇒ 同一分片的平移被**重复算了 6.5 次**
-  ///   ⇒ 每分片 ~2.4MB 的重复扫描 ⇒ 主 isolate 周期性被占
-  ///   ⇒ Flutter 取纹理缓冲失败（40601000）⇒ **规律性卡顿**。
-  ///
-  /// 【本表语义】key = 分片 URL，value = **已平移**的字节。
-  ///   · 只在「自校验通过」时写入；
-  ///   · 与 [_prefetchCache] / [_prefetchDelta] 同生命周期。
-  final Map<String, Uint8List> _prefetchShifted = {};
-  /// [_prefetchShifted] 的字节总量（LRU 淘汰用）。
-  int _prefetchShiftedTotalBytes = 0;
-  /// 平移结果缓存的独立容量上限（与 [_kMaxPrefetchCacheBytes] 分开算，
-  ///   否则总内存会翻倍，鸿蒙上容易被系统回收）。
-  static const int _kMaxPrefetchShiftedBytes = 20 * 1024 * 1024; // 20MB
   final List<String> _prefetchQueue = [];
 
   // ===== 🔴🔴 2026-10-29：起播预热（落点窗口 + 建索引头部段） =====
@@ -213,28 +349,15 @@ class LocalM3u8Proxy {
   final Set<String> _primeQueued = {};
   int _primeWorkers = 0;
 
-  /// 🔴 2026-11-02：预热 worker 的**启动**是否已经排到事件循环后面。
-  ///
-  /// 【为什么延后启动】
-  ///   `primePrefetchAt()` 是由 mpv 后端在 `open()` **之前**调用的；若在它
-  ///   里面同步把 worker 拉起来，worker 的启动开销（+ 早期版本的下载开销）
-  ///   就挡在「把 open 命令发给原生」之前。TV 版 mpv 起播卡死的直接症状正是
-  ///   **native `open url=` 从未下发**（代理端口零连接、mpv 无 vo/vd 线程）。
-  ///   ⇒ 改成：入队照旧，**启动延后一个事件循环回合**，让 open 先出去。
-  bool _primePumpScheduled = false;
-
-  /// 🔴 2026-11-02：预热的**总时限**（毫秒）。
-  ///
-  ///   预热是「锦上添花」，绝不能无限期占用带宽与内存；超时后直接清队列，
-  ///   播放器照常回源播放（宁可不预热，也不要拖累播放）。
-  static const int _kPrimeDeadlineMs = 30000;
-
-  /// 本轮预热的起始时刻（毫秒，null = 未开始）。
-  int? _primeStartedAtMs;
-
   int _prefetchTotalBytes = 0;
   int _prefetchFailCount = 0;
-  bool _prefetchRunning = false;
+  /// 🔴🔴 2026-11-14：预取**在途**下载表（分片 URL → 下载 Future）。
+  ///
+  /// 【为什么需要】
+  ///   播放器（VLC）请求某段时，若该段**恰好正在被预取下载**，
+  ///   代理此前会**另起一次下载**（重复消耗带宽，且播放器要多等一个 RTT）。
+  ///   这里登记在途 Future ⇒ 播放器**等它下完**并复用同一份字节。
+  final Map<String, Future<Uint8List?>> _prefetchInflight = {};
   /// 当前 playlist 的媒体分片 CDN URL（顺序）。
   ///
   /// ⚠️ 存的是**解码后的 CDN 原始 URL**，与 `_proxySegment` 里的 `targetUrl`
@@ -252,16 +375,175 @@ class LocalM3u8Proxy {
   ///   平移到名义轴）⇒ 两者落在同一根轴上，与鸿蒙口径一致。
   List<int> _segmentStartMs = const [];
 
+  /// 🔴🔴🔴 2026-11-21：**本地已就绪的最大分片下标**（用于 VLC 缓存条）。
+  ///
+  /// 【为什么需要它】
+  ///   libvlc **不提供**「缓冲右端位置」这种 API：`bufferingProgress` 只是
+  ///   *当前这一次缓冲动作*的百分比（0~100），不是时间轴上的位置 ⇒ 把它
+  ///   乘以 duration 当成位置是错的（那是「正在缓冲的百分比」，随时会变回 0）。
+  ///   而 mpv 侧有 `demuxer-cache-end`（缓冲右端在文件里的秒数）可用，
+  ///   所以 **mpv 有缓存条、VLC 没有**（用户实测反馈）。
+  ///
+  /// 【本字段的口径】
+  ///   「本地已就绪」= 该分片的字节**已经在本机**（三种来源都算）：
+  ///     ① 已下发给播放器（[_proxySegment] 命中）；
+  ///     ② 已被连续预取下载并入缓存（[_prefetchCache]）；
+  ///     ③ 已被起播预热下载并入缓存（[_primeCache]）。
+  ///   由于播放器按播放顺序请求分片，且代理的预取窗口（12 段）跑在播放器
+  ///   前面 ⇒ 「已就绪的最大下标」≈ **播放器可以无停顿播到的位置**。
+  ///   换算成时间轴位置 = `_segmentStartMs[idx] + 该分片时长`，
+  ///   与 mpv 的 `demuxer-cache-end` 语义一致（都是「缓冲覆盖到的时间点」）。
+  ///
+  ///   ⚠️ 归一化轴：`_segmentStartMs` 是**名义轴**（EXTINF 累加）；本工程
+  ///   代理返回给播放器的字节已做 PTS 归一化（`_ptsNormalize`）⇒ 播放器的
+  ///   position 与本字段落在同一根轴上，可直接比较。
+  int _maxReadySegmentIndex = -1;
+
+  /// 本地已就绪的数据右端（**名义轴** ms）；无数据时为 null。
+  int? get deliveredEndMs => computeDeliveredEndMs(
+        _segmentStartMs,
+        _maxReadySegmentIndex,
+      );
+
+  /// 🔴🔴🔴 2026-11-21：把「已就绪的最大分片下标」换算成时间轴右端。
+  ///
+  /// 抽成静态方法便于**单测**（字段是私有的，无法从外部构造状态）。
+  ///
+  /// · [segmentStartMs]：每个分片在名义轴上的起点（与分片表同序等长）；
+  /// · [maxReadyIndex]：本地已就绪的最大分片下标（-1 表示无）。
+  ///
+  /// 返回该分片**结束**的位置（= 下一分片起点；最后一段按 +2s 估）。
+  /// 下标越界或无数据时返回 null。
+  static int? computeDeliveredEndMs(
+    List<int> segmentStartMs,
+    int maxReadyIndex,
+  ) {
+    if (maxReadyIndex < 0 || segmentStartMs.isEmpty) return null;
+    if (maxReadyIndex >= segmentStartMs.length) return null;
+    final start = segmentStartMs[maxReadyIndex];
+    final end = (maxReadyIndex + 1 < segmentStartMs.length)
+        ? segmentStartMs[maxReadyIndex + 1]
+        : start + 2000;
+    return end;
+  }
+
+  /// 🔴🔴🔴 2026-11-21：分片表覆盖的**名义轴总时长**（ms）；未知时 null。
+  ///
+  /// 【用途：轴一致性校验】
+  ///   代理的分片表是**名义轴**（EXTINF 累加）；而播放器的 position 走
+  ///   **真实 PTS 轴**（本工程仅对 mpv 开启 PTS 归一化，见
+  ///   AdFilterEngine 的 effectivePtsNormalize）。⇒ 两者**可能不同轴**，
+  ///   直接把名义轴的「缓冲右端」当作播放器的位置轴来用会错位。
+  ///
+  ///   校验办法：名义轴总时长与播放器上报的 duration **接近** ⇒ 两轴一致
+  ///   （差异只可能是末段估算误差）；差距大 ⇒ 不同轴，调用方不可用该值。
+  int? get nominalDurationMs {
+    if (_segmentStartMs.isEmpty) return null;
+    final last = _segmentStartMs.last;
+    // 末段时长估算 2 秒（与 computeDeliveredEndMs 同口径）。
+    return last + 2000;
+  }
+
+  /// 记录「第 index 个分片的数据已在本地就绪」。
+  ///
+  /// 三处调用：分片下发给播放器时、预取入缓存时、起播预热入缓存时。
+  /// 保证该下标单调不减。
+  ///
+  /// 🔴 2026-11-21：**改为主动推送**（见 [deliveredEndStream]）。
+  ///   此前播放器的 value 回调每次都来问一次「缓冲右端是多少」，把这段查询
+  ///   放进了**播放热路径**（原生 → Dart 的每帧/每次位置回调都会走一遍）。
+  ///   现在改为代理在「右端变化」时**主动推**给播放器，播放器侧零查询开销。
+  void _noteSegmentReady(int index) {
+    if (index > _maxReadySegmentIndex) {
+      _maxReadySegmentIndex = index;
+      _pushDeliveredEnd();
+    }
+  }
+
+  /// 🔴 2026-11-21：**缓冲右端变更推送**（供 VLC 后端画缓存条）。
+  ///
+  /// libvlc 没有「缓冲右端位置」API ⇒ 由代理统计本地已就绪的最大分片下标，
+  /// 换算成时间轴位置后推给播放器（语义对齐 mpv 的 demuxer-cache-end）。
+  ///
+  /// 【为什么用推送而不是查询】
+  ///   查询式（播放器每次回调来问）会把查询放进**播放热路径**：原生 → Dart
+  ///   的位置回调（Windows 上约 200ms 一跳）每次都要读代理状态 + 做轴一致性
+  ///   校验。起播阶段回调最密集，风险最高 ⇒ 改为**事件驱动**：只有右端真的
+  ///   变了才推，且做节流，避免预取风暴时刷屏。
+  final StreamController<int> _deliveredEndController =
+      StreamController<int>.broadcast();
+
+  /// 缓冲右端（名义轴 ms）变更流；关闭后不再推送。
+  Stream<int> get deliveredEndStream => _deliveredEndController.stream;
+
+  /// 上次推送的右端（用于去重）。
+  int? _lastPushedEndMs;
+
+  /// 上次推送时刻（用于节流）。
+  DateTime _lastDeliveredEndPushAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 推送节流间隔：250ms。
+  ///
+  /// 预取/预热在起播瞬间可能连续就绪十几个分片 ⇒ 不节流会刷出十几条事件；
+  /// 但节流间隔也不能太大，否则缓存条跟不上实际缓冲推进。
+  static const Duration _kDeliveredEndPushInterval = Duration(milliseconds: 250);
+
+  /// 推进缓冲右端（必要时推送）。
+  void _pushDeliveredEnd({bool force = false}) {
+    final end = deliveredEndMs;
+    if (end == null) return;
+    if (!force && end == _lastPushedEndMs) return;
+    final now = DateTime.now();
+    if (!force &&
+        now.difference(_lastDeliveredEndPushAt) < _kDeliveredEndPushInterval) {
+      // 🔴🔴🔴 2026-11-21：**节流窗口内的变化不能丢**。
+      //   此前直接 return ⇒ 这一版右端永远推不出去（除非后面又有一个更大的
+      //   下标就绪才顺带带出去）⇒ 缓存条停在旧位置，甚至在「播放位置超过旧
+      //   右端」时看起来像没有缓存条。
+      //   改法：记下待推值，用一个短定时器在窗口结束后补推。
+      _pendingEndMs = end;
+      _schedulePendingPush();
+      return;
+    }
+    _lastDeliveredEndPushAt = now;
+    _lastPushedEndMs = end;
+    _pendingEndMs = null;
+    _pendingPushTimer?.cancel();
+    _pendingPushTimer = null;
+    if (!_deliveredEndController.isClosed) {
+      _deliveredEndController.add(end);
+    }
+  }
+
+  /// 待补推的右端（节流窗口内产生、尚未推送）。
+  int? _pendingEndMs;
+
+  /// 补推定时器。
+  Timer? _pendingPushTimer;
+
+  /// 在节流窗口结束后补推被压下的右端。
+  void _schedulePendingPush() {
+    if (_pendingPushTimer != null) return;
+    _pendingPushTimer = Timer(
+      _kDeliveredEndPushInterval,
+      () {
+        _pendingPushTimer = null;
+        final pending = _pendingEndMs;
+        if (pending == null) return;
+        if (pending == _lastPushedEndMs) {
+          _pendingEndMs = null;
+          return;
+        }
+        _pushDeliveredEnd(force: true);
+      },
+    );
+  }
+
   /// 🔴 2026-10-29：分片表尚未就绪时挂起的预热目标（ms）。
   ///   mpv 的 `open(startAt)` 发生在 master 展开完成之前（展开要 1.1~2.8s），
   ///   此刻连分片表都还没有 ⇒ 先记下位置，待 `_collectSegmentUrls` 收集完成后
   ///   自动补做（与鸿蒙同逻辑）。
   int? _pendingPrefetchTargetMs;
-
-  /// 🔴🔴 2026-11-04（1.4.2 F1）：分片表尚未就绪时挂起的「起播落点」（ms）。
-  ///   详情页首段预取会在起播前调用 `primeStartSegments(position: ...)`，
-  ///   若此刻分片表还没收集好 ⇒ 先记下落点，待 `_collectSegmentUrls` 完成后补做。
-  int? _pendingStartPositionMs;
 
   /// 🔴 2026-10-29：建索引头部段数量（插队首）。
   ///
@@ -402,15 +684,15 @@ class LocalM3u8Proxy {
     _filterEnabled = enabled;
   }
 
-  /// 设置去广告后是否清理孤立的 EXT-X-DISCONTINUITY 标记（Windows/mpv 需要）。
+  /// 设置去广告后是否清理孤立的 EXT-X-DISCONTINUITY 标记（Windows/fvp 需要）。
   void setDiscontinuityCleanup(bool enabled) {
     _discontinuityCleanup = enabled;
   }
 
-  /// 设置 mpv 后端专属分段重编号 + 结构性 discontinuity 丢弃开关。
-  /// 仅 mpv 后端开启：让每个分段代理 URL 全局唯一，规避同名分片复用卡死。
-  void setSegmentRenumber(bool enabled) {
-    _segmentRenumber = enabled;
+  /// 设置 fvp 专属分段重编号 + 结构性 discontinuity 丢弃开关。
+  /// 仅 fvp 后端开启：让每个分段代理 URL 全局唯一，规避 libmdk 段名复用卡死。
+  void setFvpRenumber(bool enabled) {
+    _fvpRenumber = enabled;
   }
 
   /// 设置是否启用 PTS 归一化（进度偏移根治）。
@@ -471,9 +753,13 @@ class LocalM3u8Proxy {
     _ptsUnreadableStreak = 0;
   }
 
+
   void _log(String message) {
     WindowsLogger.log('LocalM3u8Proxy', message);
   }
+
+
+
 
   /// 节流日志：同一 key 在窗口内只打一次。用于高频路径（每段都会走）避免刷屏。
   final Map<String, DateTime> _throttleStamps = {};
@@ -508,9 +794,6 @@ class LocalM3u8Proxy {
   ///    ⇒ 整条时间轴错位。基准只能由**播放器真实请求路径**（直连）建立。
   Future<int> _deltaFor(String segUrl, List<int> bytes,
       {bool establishBase = true}) async {
-    // 🔴 2026-11-08 同步段打点：卡死复现时「最后一条日志」= 卡点之前。
-    final _swDelta = Stopwatch()..start();
-    _log('▶ PES 扫描开始 len=${bytes.length} url=${segUrl.length > 80 ? segUrl.substring(0, 80) : segUrl}');
     // 🔴 探测模式也必须走完整流程：它的全部价值就在「算出 delta 但不施加」，
     //   提前返回会让「源 PTS 是否可信」永远无法判断（这正是 2026-10-17 真机
     //   进度条乱跳的成因）。
@@ -530,39 +813,7 @@ class LocalM3u8Proxy {
     }
 
     final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
-    // 🔴🔴 2026-11-08：PES 扫描（几百 KB 的字节遍历）**搬到后台 isolate**。
-    //   此前它在主 isolate 上逐分片同步执行 ⇒ Android 上 UI isolate 与主线程
-    //   同线程 ⇒ 主线程被占满 ⇒ 系统判 ANR（2026-11-08 真机日志：
-    //   `ANR in com.heinplay.hain_tv ... 21206ms`）。这是 TV 版「播放时卡死」的
-    //   直接成因之一。
-    // 🔴🔴🔴 2026-11-08：PES 扫描改走**长驻后台 worker isolate**
-    //   （此前是 `Isolate.run`：每片 spawn 一个新 isolate，且 `data`
-    //   走 isolate 消息机制整块复制 ⇒ 几百 MB 拷贝 + 几百次 spawn，
-    //   主 isolate 被占住十几秒 ⇒ Android ANR，真机日志 flutter 零输出）。
-    //   现在：长驻 isolate + TransferableTypedData 零拷贝。
-    int? first;
-    int _scanJob = 0;
-    try {
-      final job = await SegmentWorker.instance.prepare(
-        bytes: TransferableTypedData.fromList(<Uint8List>[data]),
-        key: const <int>[],
-        iv: const <int>[],
-        decrypt: false,
-      );
-      _scanJob = job.jobId;
-      first = job.pts;
-    } catch (e) {
-      // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步扫描**。
-      //   `firstPesPtsMs` 要遍历整段（0.3~2.5MB）字节，在 Android 上 UI isolate
-      //   与主线程同线程 ⇒ 一段就能占死主线程数十秒 ⇒ 系统判 ANR
-      //   （2026-11-08 真机：主线程无响应、输入事件超时、进程被杀）。
-      //   用户口径：**「播放失败就播放失败，不要卡死就行」** ⇒ 宁可读不出 PTS
-      //   （delta=0 ⇒ 不平移，源时间轴原样，播放仍能出画），也不在主线程上跑重活。
-      _log('PES 扫描 worker 不可用，跳过扫描（delta=0，不在主 isolate 上跑重活）：$e');
-      first = null;
-    } finally {
-      if (_scanJob != 0) SegmentWorker.instance.release(_scanJob);
-    }
+    final first = firstPesPtsMs(data, videoOnly: true);
 
     if (first == null) {
       // 🔴🔴 2026-10-16 新增：连续读不出 PTS 时，判定「本源 PTS 不可读」，
@@ -590,7 +841,6 @@ class LocalM3u8Proxy {
       _logThrottled('PTS skip: no-pts filtered=${filtered}ms url=$segUrl');
       return 0;
     }
-    _log('◀ PES 扫描完成 ${_swDelta.elapsedMilliseconds}ms pts=$first');
     // 读到 PTS 即证明本源可读，清零计数器并恢复改写路径。
     _ptsUnreadableStreak = 0;
     if (_ptsReadable == null) _ptsReadable = true;
@@ -718,49 +968,6 @@ class LocalM3u8Proxy {
 
   /// 对一段**明文** TS 做 PTS 平移，带自校验；校验失败一律返回原字节。
   ///
-  /// 🔴🔴 2026-11-04（1.4.2）：AES 分片解密放**后台 isolate**。
-  ///
-  /// 【为什么】主 isolate 上的同步 AES-CBC 逐块解密会周期性占死 UI 线程
-  ///   （单段 0.3~1.47MB），实测导致掉帧。详见 [aes_segment_decryptor]。
-  ///
-  /// 【边界】后台 isolate 不可用时回退主 isolate 同步解密（行为等价，只是慢）。
-  Future<Uint8List> _decryptInBackground(
-    Uint8List cipherBlock,
-    Uint8List key,
-    Uint8List iv,
-    int firstProcessedOffset,
-  ) async {
-    // 🔴 2026-11-08 同步段打点。
-    final _swDec = Stopwatch()..start();
-    _log('▶ AES 解密开始 len=${cipherBlock.length}');
-    try {
-      // 🔴🔴🔴 2026-11-08：解密改走**长驻后台 worker isolate**（零拷贝）。
-      //   旧实现 `Isolate.run` 每次 spawn 新 isolate + 整段密文消息复制。
-      final job = await SegmentWorker.instance.prepare(
-        bytes: TransferableTypedData.fromList(<Uint8List>[cipherBlock]),
-        key: key,
-        iv: iv,
-        firstProcessedOffset: firstProcessedOffset,
-        decrypt: true,
-        returnBytes: true,
-      );
-      final plain = job.bytes;
-      if (plain == null) {
-        throw StateError('worker 未返回解密结果');
-      }
-      SegmentWorker.instance.release(job.jobId);
-      _log('◀ AES 解密完成 ${_swDec.elapsedMilliseconds}ms');
-      return plain;
-    } catch (e) {
-      // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步解密**。
-      //   纯 Dart 的 AES-CBC 逐块解密 2.5MB 在手机上要数秒，且发生在 UI isolate
-      //   = Android 主线程 ⇒ 直接 ANR（用户口径：宁可播放失败也不要卡死）。
-      //   这里抛出 ⇒ 代理返回 500 ⇒ mpv 报错退出，而不是把 App 拖死。
-      _log('AES 解密 worker 不可用，本次分片解密失败（不再在主 isolate 上同步解密）：$e');
-      throw StateError('分片解密失败（后台 worker 不可用）: $e');
-    }
-  }
-
   /// 🔴 自校验不可省：[normalizeTsPts] 只改 PTS/DTS/PCR、**不改
   ///    continuity_counter**，一旦包边界判断错位，输出长度不变、无异常、
   ///    无日志 —— 属于静默损坏，播放器只会表现为花屏/音画不同步/时长异常，
@@ -781,88 +988,24 @@ class LocalM3u8Proxy {
   ///
   ///   `_audioShiftOk()` 已随之删除：它会在音视频 PTS 基准正常不同源时
   ///   放弃平移，反而让进度条偏移回归，属净负面改动。
-  ///
-  /// 🔴🔴🔴 2026-11-04（1.4.2 三轮修正）：**平移 + 自校验整体放后台 isolate**。
-  ///
-  /// 【为什么必须做 —— 鸿蒙真机实锤：hilog 2026-11-04 22:13~22:16】
-  ///   · **两个播放器都规律性卡顿**，换源后规律依旧
-  ///     ⇒ 根因在**共用代理层**，不在解码器/渲染器。
-  ///   · 代理每 ~1 秒处理一个分片（p50 ≈ 376KB），每 2 秒**固定**爆发一次
-  ///     `OH_NativeImage_AcquireNativeWindowBuffer() failed ... ret = 40601000`
-  ///     （真机累计 565 次），且爆发时刻与代理的 `proxySegment request`
-  ///     **同一毫秒** ⇒ 代理每处理一个分片，Flutter 就取不到纹理缓冲
-  ///     ⇒ 显示上一帧 ⇒ 观感 = **规律性卡一下**。
-  ///   · 漏网的元凶是 [verifyPtsShift]：它内部**又同步调了两次**
-  ///     [firstPesPtsMs]（各扫一遍整段 376KB）⇒ 每次取分片，
-  ///     主 isolate 就要同步扫描 ~750KB ⇒ 足以挤掉渲染帧提交。
-  ///     （平移本身与 PES 探测早已隔离，唯独这个自校验漏了。）
-  ///
-  /// 【本方法做了什么】
-  ///   在**一次**后台 isolate 调用里完成「平移 → 自校验」，
-  ///   既把 2 次全段扫描合并为 1 次，又避免 376KB×2 的跨 isolate 搬运。
-  ///
-  /// 【失败回退】isolate 不可用 ⇒ 主 isolate 同步执行（行为等价，只是慢）。
-  Future<Uint8List> _shiftPtsChecked(Uint8List plain, int deltaMs) async {
+  Uint8List _shiftPtsChecked(Uint8List plain, int deltaMs) {
     if (deltaMs == 0) return plain;
-    // 🔴 2026-11-08 同步段打点。
-    final _swShift = Stopwatch()..start();
-    _log('▶ PTS 平移开始 len=${plain.length} delta=${deltaMs}ms');
-    // 🔴🔴🔴 2026-11-08：平移 + 自校验改走**长驻后台 worker isolate**。
-    //   旧实现 `Isolate.run(() => shiftAndVerifyInBackground(plain, deltaMs))`
-    //   每次 spawn 新 isolate 且整段字节走消息复制（进+出两次），
-    //   几百片累计把主 isolate 占满 ⇒ ANR。现在零拷贝、零 spawn。
-    try {
-      final job = await SegmentWorker.instance.prepare(
-        bytes: TransferableTypedData.fromList(<Uint8List>[plain]),
-        key: const <int>[],
-        iv: const <int>[],
-        decrypt: false,
+    final shifted = normalizeTsPts(plain, deltaMs);
+    final check = verifyPtsShift(plain, shifted, deltaMs, videoOnly: true);
+    if (!check.ok) {
+      _log(
+        'PTS 平移自校验失败，回退原始字节：delta=${deltaMs}ms '
+        'before=${check.beforeMs} after=${check.afterMs} reason=${check.reason}',
       );
-      try {
-        final shifted = await SegmentWorker.instance.shift(job.jobId, deltaMs);
-        _log('◀ PTS 平移完成 ${_swShift.elapsedMilliseconds}ms');
-        if (shifted == null) {
-          _log('PTS 平移自校验失败，回退原始字节：delta=${deltaMs}ms');
-          return plain;
-        }
-        return shifted;
-      } finally {
-        SegmentWorker.instance.release(job.jobId);
-      }
-    } catch (e) {
-      // 🔴🔴🔴 2026-11-08：**不再回退主 isolate 同步平移**（含自校验的两次全段扫描）。
-      //   宁可**不平移**（原样输出 ⇒ 播放照常，只是时间轴可能与名义轴不一致），
-      //   也不在主 isolate 上跑 3 遍全段扫描（Android 主线程 ⇒ ANR）。
-      _log('PTS 平移 worker 不可用，本次不平移（原样输出）：$e');
       return plain;
-      /*
-      final shifted = normalizeTsPts(plain, deltaMs);
-      final check = verifyPtsShift(plain, shifted, deltaMs, videoOnly: true);
-      if (!check.ok) {
-        _log(
-          'PTS 平移自校验失败，回退原始字节：delta=${deltaMs}ms '
-          'before=${check.beforeMs} after=${check.afterMs} reason=${check.reason}',
-        );
-        return plain;
-      }
-      return shifted;
-      */
     }
+    return shifted;
   }
 
   String? get baseUrl {
     final server = _server;
     if (server == null) return null;
     return 'http://${server.address.host}:${server.port}';
-  }
-
-  /// 当前代理对外提供的播放列表地址（未设置播放列表时为 null）。
-  ///
-  /// 供 [AdFilterEngine.disposeIfUnchanged] 判断「代理是否还停在本次播放列表上」。
-  String? get playlistUrl {
-    final base = baseUrl;
-    if (base == null || _playlistContent == null) return null;
-    return '$base/playlist.m3u8';
   }
 
   /// 启动本地代理服务器。
@@ -875,6 +1018,7 @@ class LocalM3u8Proxy {
     _server!.listen(_handleRequest);
     _client ??= http.Client();
     currentInstance = this;
+    _statStartedAt = DateTime.now();
     _log('LocalM3u8Proxy started at $baseUrl');
     return baseUrl!;
   }
@@ -894,67 +1038,168 @@ class LocalM3u8Proxy {
   ///     而 mpv 的 plist0 恰恰是整条起播链的阻塞项。
   ///   本次把分片表收集 + 头部段预热**提前到 setPlaylist**（= open 前约 2s），
   ///   plist0 在 mpv 开口前就已备好 ⇒ mpv 首次请求直接命中本地缓存。
+  ///
+  /// 🔴🔴🔴 2026-11-16：新增 [reuseState] —— **同源复用**（切播放器后端时用）。
+  ///
+  ///   【背景：为什么切后端必须复用状态】
+  ///     Windows 上把播放器从 mpv 切到 VLC 时，上游会重新走一遍
+  ///     `AdFilterEngine.filterM3u8` ⇒ 重新下载 master、重新展开变体、
+  ///     重新收集 1490 段分片表、重新预热。实测（Windows 真机 2026-11-16）：
+  ///       20:55:50 用户点击切换
+  ///       20:56:04 新后端才 attach          ← 中间 **14 秒**（假死）
+  ///       20:56:08 open
+  ///       20:56:15 首个 proxySegment request ← 又 **7 秒**才开始拉流
+  ///     其中被白白丢掉的东西是**大量可复用的成果**：
+  ///       · 已展开的 media playlist（125KB，展开要 2.4 秒）
+  ///       · 1490 段的分片表与每段的名义轴起点
+  ///       · 已预热下载好的分片字节（落点窗口 13 段 + 头部段）
+  ///
+  ///   【reuseState=true 时的行为】
+  ///     保留：`_expandedPlaylist`（展开结果）、`_expandedAt`/`_expandedIsVod`、
+  ///           `_segmentUrls`/`_segmentStartMs`（分片表）、`_primeCache`
+  ///           （已预热字节）、`_prefetchCache`（已预取字节）、`_variantTextCache`。
+  ///     重置：换源语义上必须作废的**队列**（预热队列/预取队列）与落点挂起标记。
+  ///
+  ///   【安全性】
+  ///     · 分片表与字节缓存的 key 都是**解码后的 CDN 原始地址**（不含
+  ///       `hseg` 这类重写参数），故 mpv（重编号）与 VLC（不重编号）之间
+  ///       **可以互相复用**。
+  ///     · PTS 平移是在**出口处**按 `_ptsNormalize` 判定的（关闭时
+  ///       `_deltaFor` 直接返回 0），缓存里存的始终是**未平移的原始字节**，
+  ///       故换后端不会把「已平移的字节」喂给另一个后端。
   void setPlaylist(String content, Map<String, String> headers,
-      {bool prefetch = false, bool primeHead = false}) {
-    // 🔴🔴 2026-11-04（1.4.2 F1）：**同源同内容时保留预热/预取缓存**。
+      {bool prefetch = false,
+      bool primeHead = false,
+      bool reuseState = false,
+      bool renumberSegments = false}) {
+    // 🔴🔴 2026-11-14：变体文本缓存**不在这里清**。
     //
-    // 【为什么需要】1.4.2 新增「详情页首段预取」后，同一个源的播放列表会被
-    //   解析两次：详情页预取一次、真正起播时再一次（换集/换源也会再解析）。
-    //   而本方法此前**无条件**清空预热缓存 ⇒ 详情页辛苦预热的头部段在起播前
-    //   全部作废，首段预取等于白做（甚至白耗一份流量）。
+    //   上游顺序：`AdFilterEngine` 下载变体文本 → `cacheVariantText()`
+    //            → `setPlaylist()`。
+    //   若在方法入口清缓存，会把**刚交进来的那份当场删掉** ⇒
+    //   代理展开 master 时又下一次（白下载 125KB）。
+    //   Windows 真机日志 2026-11-14（mpv 后端）：
+    //     20:40:13  master 已展开用于元数据重建：1565 个片段   ← 上游已下载
+    //     20:40:22  master 展开：下载 2447ms ... 125451 字节   ← 又下了一遍
     //
-    // 【为什么可以复用】缓存键是**分片的绝对 CDN URL**：
-    //   · 播放列表内容逐字节相同 ⇒ 分片 URL 集合相同 ⇒ 缓存项依然有效；
-    //   · 请求头相同 ⇒ CDN 返回内容相同（否则必须重下）。
-    //   判定同源需要**内容与请求头同时相同**（与鸿蒙工程 setPlaylist 一致）。
-    //
-    // 【边界】内容或请求头变了 ⇒ 走下面的正常路径，清空全部缓存，绝不串源。
-    final sameHeaders = _baseHeaders.length == headers.length &&
-        headers.entries.every((e) => _baseHeaders[e.key] == e.value);
-    final samePlaylist = content == _playlistContent && sameHeaders;
-    if (samePlaylist) {
-      _prefetchEnabled = prefetch;
-      _baseHeaders
-        ..clear()
-        ..addAll(headers);
-      // 复用已展开的 media playlist 与已收集的分片表（幂等守卫内部再判一次）。
-      _collectSegmentUrls(content);
-      if (primeHead) {
-        _primeHeadSegments(force: true);
-      }
-      _log('LocalM3u8Proxy: 播放列表内容未变，复用已预热的分片缓存'
-          '（跳过清空，详情页首段预取的成果得以保留）');
-      return;
-    }
+    //   改为由上游在**每次处理新源之前**显式调 `clearVariantTextCache()`，
+    //   此时旧源条目作废、新源条目随后写入，互不干扰。
     _playlistContent = content;
     _prefetchEnabled = prefetch;
-    // 换源/换集必须重置展开缓存，否则会沿用上一个源展开出的 media playlist。
-    _expandedPlaylist = null;
-    _expandedAt = null;
+    // 🔴🔴🔴 2026-11-16：**同源复用**（切播放器后端）时保留展开结果/分片表/
+    //   已预热字节，只作废「队列」类状态。
+    if (!reuseState) {
+      // 换源/换集必须重置展开缓存，否则会沿用上一个源展开出的 media playlist。
+      _expandedPlaylist = null;
+      _expandedAt = null;
+      _expandedIsVod = false;
+      // 🔴 换源/换集必须清空预取缓存，否则新源会命中旧源分片（内容错误）。
+      //    与 _playlistGen 自增同理，这里额外清 _segmentUrls 防止旧源分片表污染。
+      _clearPrefetchCache();
+    } else {
+      // 复用：分片表与展开结果继续有效（同一个源），但**队列**必须作废 ——
+      // 旧队列里的分片下标属于上一个后端的节奏，续着跑会抢新后端的带宽。
+      _log('复用既有状态（同源切换后端）：'
+          '展开缓存=${_expandedPlaylist != null ? "有" : "无"}，'
+          '分片表=${_segmentUrls.length} 段，'
+          '已预热=${_primeCache.length} 段');
+      _prefetchQueue.clear();
+      _primeQueue.clear();
+      _primeQueued.clear();
+      _primePriority.clear();
+      _prefetchAnchorIndex = -1;
+      // 🔴🔴🔴 2026-11-16：**展开结果的「重编号模式」必须与本次一致**。
+      //
+      //   mpv 模式会丢掉 `#EXT-X-DISCONTINUITY`、剥离 AES key 标签并注入
+      //   `hseg`/`decrypt` 参数；VLC 模式则原样保留。展开结果里带着
+      //   **另一种模式**的产物时（例如 VLC 复用 mpv 的展开结果），
+      //   播放列表形态与本次后端不匹配。
+      //
+      //   处理：**作废展开缓存**（强制重新展开），但**保留**分片表与
+      //   字节缓存 —— 后两者的 key 都是「解码后的 CDN 原始地址」，
+      //   与重编号模式无关，跨模式完全可复用。
+      //   重新展开并不贵：变体文本已由上游交到代理手里（见
+      //   `cacheVariantText`），展开只需「过滤 + 重写」（约 120ms），
+      //   不再有 2.4 秒的下载。
+      if (_expandedPlaylist != null && _playlistRenumbered != renumberSegments) {
+        _log('展开缓存的重编号模式不同（$_playlistRenumbered → $renumberSegments）'
+            '，作废展开缓存并重新展开（分片表与字节缓存保留）');
+        _expandedPlaylist = null;
+        _expandedAt = null;
+        _expandedIsVod = false;
+        _collectedFrom = null;
+      }
+    }
+    _playlistRenumbered = renumberSegments;
     // 代次自增，让仍在途的旧源展开结果作废（见 _playlistGen 注释）。
     _playlistGen++;
     _baseHeaders
       ..clear()
       ..addAll(headers);
-    // 🔴🔴 2026-11-04（1.4.2）：**切播放器后端**时，列表内容会变
-    //   （`rewriteToLocalProxy` 注入的 `&decrypt=…` 参数随后端而异），
-    //   但**底层的 CDN 分片 URL 集合是同一个** ⇒ 预热的**分片字节仍然有效**。
-    //   原实现在这里把字节缓存全清 ⇒ 用户一切换播放器，预取成果全废。
-    //   ⇒ 先收集新分片集合，算出交集，只清「不再共有」的那些字节。
-    final oldCdnUrls = _segmentUrls.toSet();
-    _collectSegmentUrls(content);
-    final sharedCdnUrls = oldCdnUrls.intersection(_segmentUrls.toSet());
-
-    // 🔴 换源/换集必须清空预取缓存，否则新源会命中旧源分片（内容错误）。
-    //    与 _playlistGen 自增同理，这里额外清 _segmentUrls 防止旧源分片表污染。
-    _clearPrefetchCache(keepBytes: sharedCdnUrls);
     // 🔴 2026-10-29：换源后预热目标作废（新源的分片表/下标都不同了）。
-    _pendingPrefetchTargetMs = null;
-    // 🔴 2026-10-29：**立刻**收集分片表（纯解析，零网络开销），
-    //   这样头部段预热能比 mpv 的 open 提前约 2s 开始。
-    //   （上面的 _collectSegmentUrls(content) 已完成收集，此处不再重复调用。）
-    if (primeHead) {
+    //    同源复用时**保留**它：新后端 open 时会重新登记落点，
+    //    保留旧值可让「挂起的落点」不至于丢掉。
+    if (!reuseState) _pendingPrefetchTargetMs = null;
+    // 🔴🔴 2026-11-14：**master 不能按 media 收集分片**。
+    //
+    //   master 里唯一一行"媒体行"其实是**变体子列表**（`.../4390kb/hls/index.m3u8`），
+    //   而 `rewriteToLocalProxy` 会把这一行也改写成 `/segment?url=...` 形态，
+    //   于是 `_collectSegmentUrls` 把它当成**第 1 个媒体分片**收进来。
+    //
+    //   后果（Windows 真机日志 2026-11-14 实锤）：
+    //     11:24:01  Prefetch: 收集分片 1 个，首片=.../4390kb/hls/index.m3u8
+    //     11:24:03  Prime: 预热就绪 125451 bytes .../4390kb/hls/index.m3u8
+    //                ← 把**变体播放列表本身**当下好的分片预热了一遍
+    //     11:24:20  master 展开：下载 2531ms + ... 125451 字节
+    //                ← 同一份 125451 字节**又被下载了一遍**（变体列表）
+    //   即：白下载一次 125KB，且预热队列里躺着一个永远不会被播放的分片。
+    //
+    //   真正的分片表只能在**展开之后**收集（见 `_resolvePlaylistContent`
+    //   末尾的 `_collectSegmentUrls(expanded)`），那里拿到的才是 1490 个媒体分片。
+    if (!_isMasterPlaylist(content)) {
+      // 🔴 2026-10-29：**立刻**收集分片表（纯解析，零网络开销），
+      //   这样头部段预热能比 mpv 的 open 提前约 2s 开始。
+      _collectSegmentUrls(content);
+    } else {
+      // master ⇒ 分片表要等展开后再收集，先清空以免残留上一个源的分片表。
+      // 🔴🔴 2026-11-16：同源复用时**不清**分片表 —— 它对同一个源依然有效，
+      //   清掉会让新后端从零重建（1490 段重新收集 + 落点重新定位）。
+      if (!reuseState) {
+        _collectedFrom = null;
+        _segmentUrls = const [];
+        _segmentStartMs = const [];
+        // 🔴 2026-11-21：换源 ⇒ 清掉「已交付分片」记录，否则缓存条右端
+        //   会残留上一个源的下标（换源后播放器从 0 开始请求 ⇒ 右端反而
+        //   停在旧源的高位，缓存条会画满整条）。
+        _maxReadySegmentIndex = -1;
+        // 推送去重状态一并重置（否则新源首个右端会被误判为「没变化」）。
+        _lastPushedEndMs = null;
+        _lastDeliveredEndPushAt = DateTime.fromMillisecondsSinceEpoch(0);
+        _pendingEndMs = null;
+        _pendingPushTimer?.cancel();
+        _pendingPushTimer = null;
+      }
+      // 🔴 2026-11-14：**提前预热展开**。
+      //   播放器（VLC/mpv）拿到代理地址后会立刻请求 `/playlist.m3u8`，
+      //   而展开（下载变体列表 + 去广告过滤）要 2.5s+ —— 若等到这次请求
+      //   才做，下载就**串行压在播放器的首帧之前**（起播延迟的直接来源）。
+      //   这里在 setPlaylist 时就异步开始展开，让它与播放器的准备动作并行。
+      unawaited(_prewarmExpandedPlaylist());
+    }
+    if (primeHead && !_isMasterPlaylist(content)) {
       _primeHeadSegments(force: true);
+    }
+  }
+
+  /// 🔴 2026-11-14：提前预热 master 展开（与播放器的起播准备并行）。
+  ///
+  /// 只触发一次；真正的展开逻辑与结果缓存见 [_resolvePlaylistContent]。
+  /// 失败一律吞掉（展开失败本就会回退原 master，不该影响起播）。
+  Future<void> _prewarmExpandedPlaylist() async {
+    try {
+      await _resolvePlaylistContent();
+    } catch (e) {
+      _log('master 预热展开失败（忽略）: $e');
     }
   }
 
@@ -962,11 +1207,19 @@ class LocalM3u8Proxy {
     _closing = true;
     // 停止时清空预取缓存并让在途队列退出（_drainPrefetchQueue 会检查 _closing）。
     _clearPrefetchCache();
+    // 关闭缓冲右端推送流（订阅方需自行处理 stream 结束）。
+    _pendingPushTimer?.cancel();
+    _pendingPushTimer = null;
+    _pendingEndMs = null;
+    if (!_deliveredEndController.isClosed) {
+      await _deliveredEndController.close();
+    }
     await _server?.close(force: true);
     _server = null;
     _playlistContent = null;
     _expandedPlaylist = null;
     _expandedAt = null;
+    _expandedIsVod = false;
     _playlistGen++;
     _baseHeaders.clear();
     // HttpClient.close() 会等待 pending 请求结束，这里不阻塞关闭流程，
@@ -996,7 +1249,15 @@ class LocalM3u8Proxy {
 
       if (path == '/playlist.m3u8') {
         await _servePlaylist(request, isHead: method == 'HEAD');
-      } else if (path == '/segment') {
+      } else if (path.startsWith('/s/') ||
+          path == '/segment' ||
+          path == '/segment.ts') {
+        // 🔴 2026-12-03：`/s/<base64url>.ts` 是**主路径**。
+        //   ffmpeg 的 `av_match_ext` 用 `strrchr(url,'.')` 取扩展名
+        //   ⇒ 扩展名必须在整条 URL 最末尾，且中途不能有点号 ⇒ 必须 base64url。
+        //   详见 [encodeBase64Url] 的源码级分析。
+        //   `/segment` 保留兼容旧缓存列表（老列表里还是旧形态）。
+        _statSegmentRequests++;
         await _proxySegment(request, isHead: method == 'HEAD');
       } else {
         request.response
@@ -1116,6 +1377,13 @@ class LocalM3u8Proxy {
   /// 把 `$baseUrl/segment?url=<encoded CDN>` 还原为原始 CDN 绝对地址。
   /// 非代理形态（例如已是裸 URL）则原样返回；无法解析返回 null。
   static String? _realUrlOfProxySegment(String line) {
+    // 🔴 2026-12-03：先按统一入口解析（`/s/<b64>.ts` 主形态 + 两种旧形态）。
+    if (line.startsWith('http://127.0.0.1') ||
+        line.startsWith('http://localhost') ||
+        line.contains('/s/')) {
+      final v = extractCdnUrlFromProxyUrl(line);
+      if (v.isNotEmpty) return v;
+    }
     final idx = line.indexOf('url=');
     if (idx < 0) {
       // 不是代理形态：仅接受绝对 http(s) 地址，其余（相对路径）放弃。
@@ -1134,7 +1402,6 @@ class LocalM3u8Proxy {
 
   /// 返回 `playlist.m3u8` 的响应体：master 就地展开为 media（见 `_expandedPlaylist` 注释）。
   Future<String> _resolvePlaylistContent() async {
-    IsolateWatchdog.markStage('代理:解析播放列表');
     final content = _playlistContent ?? '#EXTM3U\n#EXT-X-ENDLIST\n';
 
     if (!_isMasterPlaylist(content)) {
@@ -1149,15 +1416,40 @@ class LocalM3u8Proxy {
 
     // TTL 窗口内直接复用（展开成功用展开结果；失败则退回原 master，不做重试风暴）。
     final at = _expandedAt;
-    if (at != null && DateTime.now().difference(at) < _kExpandedTtl) {
+    final ttl = _expandedIsVod ? _kExpandedVodTtl : _kExpandedTtl;
+    if (at != null && DateTime.now().difference(at) < ttl) {
       return _expandedPlaylist ?? content;
     }
 
+    // 🔴 2026-11-14：**并发去重**。
+    //   播放器（尤其是 VLC）会反复请求 `/playlist.m3u8`（起播、seek、换清晰度…），
+    //   若每次都在 TTL 窗口外重新展开，就会**重复下载同一份变体列表**。
+    //   Windows 真机日志 2026-11-14：同一次起播里 125451 字节被下了两遍
+    //   （一遍当"分片"预热、一遍当 master 展开）。
+    //   这里用同一个 Future 复用「正在进行的展开」。
+    final inflight = _expanding;
+    if (inflight != null) {
+      final result = await inflight;
+      return result ?? content;
+    }
+
+    final future = _doExpandMaster(content);
+    _expanding = future;
+    try {
+      final result = await future;
+      return result ?? content;
+    } finally {
+      _expanding = null;
+    }
+  }
+
+  /// 执行一次 master 展开（下载变体列表 → 过滤 → 重写 → 重建元数据/分片表）。
+  Future<String?> _doExpandMaster(String content) async {
     final variantUrl = _extractFirstVariantUrl(content);
     if (variantUrl == null) {
       _log('master 展开：未找到变体 URL，保持原样');
       _expandedAt = DateTime.now();
-      return content;
+      return null;
     }
 
     final gen = _playlistGen;
@@ -1167,15 +1459,17 @@ class LocalM3u8Proxy {
       // 写进缓存，导致新源播错内容。
       if (gen != _playlistGen) {
         _log('master 展开结果作废（期间已换源）: $variantUrl');
-        return _playlistContent ?? content;
+        return _playlistContent;
       }
       _expandedAt = DateTime.now();
       if (expanded == null || expanded.trim().isEmpty) {
         _log('master 展开失败（下载/重写为空），回退原 master: $variantUrl');
-        return _expandedPlaylist ?? content;
+        return _expandedPlaylist;
       }
       _expandedPlaylist = expanded;
-      _log('master 展开为 media（单级）成功: $variantUrl');
+      _expandedIsVod = expanded.contains('#EXT-X-ENDLIST');
+      _log('master 展开为 media（单级）成功: $variantUrl '
+          '(vod=${_expandedIsVod}, ttl=${_expandedIsVod ? _kExpandedVodTtl.inSeconds : _kExpandedTtl.inSeconds}s)');
 
       // 🔴🔴 2026-10-15 点播「快进快退越往后越偏」根因修复点。
       //
@@ -1213,7 +1507,7 @@ class LocalM3u8Proxy {
     } catch (e) {
       _log('master 展开异常，回退原 master: $e');
       if (gen == _playlistGen) _expandedAt = DateTime.now();
-      return _expandedPlaylist ?? content;
+      return _expandedPlaylist;
     }
   }
 
@@ -1258,14 +1552,14 @@ class LocalM3u8Proxy {
         'Range': '',
         ...headers,
       }..removeWhere((k, v) => k == 'Range' || v.isEmpty);
-      final resp =
-          await client.get(Uri.parse(url), headers: reqHeaders).timeout(timeout);
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      // 🔴 2026-11-09：同样搬到下载器 Isolate（主 isolate 不做 TLS 握手）。
+      final resp = await SegmentFetcher.instance.fetchResponse(url, reqHeaders);
+      if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
         WindowsLogger.log('LocalM3u8Proxy',
-            ' 播放列表拉取失败 status=${resp.statusCode}: $url');
+            ' 播放列表拉取失败 status=${resp?.statusCode}: $url');
         return null;
       }
-      final text = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      final text = utf8.decode(resp.body, allowMalformed: true);
       return text.trim().isEmpty ? null : text;
     } catch (e) {
       WindowsLogger.log('LocalM3u8Proxy', ' 播放列表拉取异常: $e');
@@ -1320,7 +1614,6 @@ class LocalM3u8Proxy {
     // 播放列表必须取完整内容，不能带 Range（否则拿到 206 部分内容，时长计算错误）。
     headers.remove('Range');
 
-    final client = _client ?? http.Client();
     // 超时必须**远小于**播放器的 open 超时（`openTimeout`，默认 15s）：本方法是
     // libmdk 打开 playlist 时的**同步等待**调用，展开耗时会被原样加到起播耗时里。
     // 实测（2026-09-26 日志）：源1（944 分片）展开仅 1s，但源4（1401 分片）展开
@@ -1335,22 +1628,63 @@ class LocalM3u8Proxy {
     //    （见 mobile/player_screen.dart:1265），且超时仍回退原 master，
     //    行为不劣于引入展开之前。
     final sw = Stopwatch()..start();
-    final resp = await client
-        .get(Uri.parse(targetUrl), headers: headers)
-        .timeout(const Duration(seconds: 8));
+    // 🔴 2026-11-09：变体下载搬到**常驻下载器 Isolate**。
+    //   主 isolate 直连 HTTPS 会被 TLS 握手同步阻塞（弱机上数秒~数十秒），
+    //   而 mpv 此刻正等着 playlist 响应 ⇒ 直接表现为「起播慢 30 秒」。
+    // 🔴🔴 2026-11-14：**优先复用 AdFilterEngine 已下载的变体文本**。
+    //   上游为了重建 PTS 元数据已经把变体列表下过一遍（1565 个片段），
+    //   这里若再下一次就是纯浪费（125KB + 一个 RTT），而且串行压在
+    //   播放器 open 之前 ⇒ 直接拖慢起播。
+    //
+    //   Windows 真机日志 2026-11-14（mpv 后端）：
+    //     11:24:41  master 已展开用于元数据重建：1565 个片段   ← 第 1 次
+    //     11:24:46  master 展开：下载 1606ms ... 125451 字节   ← 第 2 次（同一份）
+    final cachedText = _takeVariantText(targetUrl);
+    // 🔴🔴 2026-11-14：再查**详情页预载**缓存（跨会话，不被 setPlaylist 清）。
+    //   详情页本来就要展开 master 拿首段 ⇒ 顺手把 125KB 变体列表文本存下来，
+    //   播放时直接复用 ⇒ 代理展开 master 的下载耗时归零。
+    //   Windows 真机日志 2026-11-14（VLC 后端）：
+    //     20:39:22 open → 20:39:32 master 展开：下载 10343ms（干等 10 秒）
+    final detailText = cachedText == null
+        ? DetailPlaylistCache.instance.get(targetUrl)
+        : null;
+    final reusableText = cachedText ?? detailText;
+    if (reusableText != null) {
+      final cachedSource = cachedText != null ? '上游变体缓存' : '详情预载缓存';
+      _log('master 展开：复用$cachedSource（${reusableText.length} 字节，0ms）');
+      final filterSw0 = Stopwatch()..start();
+      final filtered0 = _filterEnabled
+          ? _filterM3u8(
+              targetUrl,
+              reusableText,
+              cleanDiscontinuities: _discontinuityCleanup,
+            )
+          : reusableText;
+      final filterMs0 = filterSw0.elapsedMilliseconds;
+      final resolved0 = resolveRelativeUrls(filtered0, targetUrl);
+      final rewritten0 = rewriteToLocalProxy(
+        resolved0,
+        baseUrl!,
+        renumberSegments: _fvpRenumber,
+      );
+      _log('master 展开：复用 + 过滤 ${filterMs0}ms + 重写 '
+          '${sw.elapsedMilliseconds - filterMs0}ms，${reusableText.length} 字节');
+      return rewritten0;
+    }
+    final resp = await SegmentFetcher.instance.fetchResponse(
+      targetUrl,
+      headers,
+    );
     final dlMs = sw.elapsedMilliseconds;
-    if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      _log('master 展开：拉取变体 $targetUrl 返回 ${resp.statusCode}');
+    if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
+      _log('master 展开：拉取变体 $targetUrl 返回 ${resp?.statusCode}');
       return null;
     }
 
-    final decoded = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    final decoded = utf8.decode(resp.body, allowMalformed: true);
     final filterSw = Stopwatch()..start();
-    // 🔴 2026-11-08：过滤（实测 400~500ms，1490 段）搬到后台 isolate，
-    //   不再占用主 isolate（Android 主线程）。
-    IsolateWatchdog.markStage('代理:过滤 M3U8');
     final filtered = _filterEnabled
-        ? await _filterM3u8Async(
+        ? _filterM3u8(
             targetUrl,
             decoded,
             cleanDiscontinuities: _discontinuityCleanup,
@@ -1361,7 +1695,7 @@ class LocalM3u8Proxy {
     final rewritten = rewriteToLocalProxy(
       resolved,
       baseUrl!,
-      renumberSegments: _segmentRenumber,
+      renumberSegments: _fvpRenumber,
     );
     // 分开记录「下载」「过滤」「重写」三段耗时：慢在网络还是慢在本地处理
     // （分片数越多处理越久），下次据此判断该收紧超时还是该优化重写。
@@ -1370,28 +1704,26 @@ class LocalM3u8Proxy {
     //    `处理 410ms` 中 `M3u8AdFilter cost: 391ms` 占 95%，证明处理耗时的
     //    主体是**过滤**而非重写；不拆开就无法判断该优化哪一步。
     _log('master 展开：下载 ${dlMs}ms + 过滤 ${filterMs}ms + 重写 '
-        '${sw.elapsedMilliseconds - dlMs - filterMs}ms，${resp.bodyBytes.length} 字节');
+        '${sw.elapsedMilliseconds - dlMs - filterMs}ms，${resp.body.length} 字节');
     return rewritten;
   }
 
-  /// 把本地代理形式的 URL（`$baseUrl/segment?url=...`）还原为真实 CDN URL。
+  /// 把本地代理形式的 URL 还原为真实 CDN URL。
+  /// 兼容三种形态：`/s/<b64>.ts`（主）、`/s.ts?u=`、`/segment?url=`（旧）。
   String _unwrapProxyUrl(String url) {
     final base = baseUrl;
     if (base == null) return url;
-    if (!url.startsWith('$base/segment')) return url;
-    try {
-      final inner = Uri.parse(url).queryParameters['url'];
-      if (inner != null && inner.isNotEmpty) return inner;
-    } catch (_) {
-      // 解析失败则按原样使用
-    }
-    return url;
+    if (!url.startsWith(base)) return url;
+    final inner = extractCdnUrlFromProxyUrl(url);
+    return inner.isNotEmpty ? inner : url;
   }
 
   Future<void> _proxySegment(HttpRequest request, {bool isHead = false}) async {
-    IsolateWatchdog.markStage('代理:分片转发');
-    final urlParam = request.uri.queryParameters['url'];
-    if (urlParam == null || urlParam.isEmpty) {
+    // 🔴 2026-12-03：优先从 `/s/<base64url>.ts` 路径解出 CDN 地址（主形态）；
+    //   旧形态 `/segment?url=` 仍兼容。
+    var urlParam = extractCdnUrlFromProxyUrl('${request.requestedUri}');
+    if (urlParam.isEmpty) urlParam = request.uri.queryParameters['url'] ?? '';
+    if (urlParam.isEmpty) {
       request.response
         ..statusCode = HttpStatus.badRequest
         ..write('Missing url')
@@ -1401,21 +1733,47 @@ class LocalM3u8Proxy {
 
     final targetUrl = Uri.decodeComponent(urlParam);
 
+    // 🔴🔴🔴 2026-11-21：记录「播放器已请求到第几个分片」⇒ VLC 缓存条右端。
+    //   libvlc 没有「缓冲右端位置」API（bufferingProgress 只是本次缓冲动作的
+    //   百分比，不是时间轴位置）⇒ 只能由代理侧按「已请求/已交付的最大分片
+    //   下标」统计，见 [deliveredEndMs] 的口径说明。
+    //   ⚠️ 必须放在**所有提前 return 之前**（预取缓存命中、AES 分支都会
+    //      提前返回），故置于 urlParam 解码之后。
+    {
+      final segIdx = _segmentUrls.indexOf(targetUrl);
+      if (segIdx >= 0) _noteSegmentReady(segIdx);
+    }
+
     // 🔴 预取缓存命中：直接返回，不再回源（HEAD 请求不消费缓存，
     //    因为预取存的是 GET 整段语义，且 HEAD 常用于探测，回源更安全）。
     if (!isHead && _prefetchEnabled) {
-      if (await _servePrefetched(request, targetUrl)) {
+      if (_servePrefetched(request, targetUrl)) {
+        _statCacheHits++;
         return;
       }
     }
 
-    // mpv 后端专属：若分片被标记为 AES-128 加密（由 rewriteToLocalProxy 注入
+    // fvp 专属：若分片被标记为 AES-128 加密（由 rewriteToLocalProxy 注入
     // &decrypt=aes128&key=&iv=），代理侧取 key 并逐段做 AES-128-CBC 解密，
-    // 把明文吐给 mpv，绕过 mpv 对“经本地代理的 AES-128 HLS”解密卡死的缺陷。
-    final decryptParam = request.uri.queryParameters['decrypt'];
+    // 把明文吐给 fvp，绕过 libmdk 对“经本地代理的 AES-128 HLS”解密卡死的缺陷。
+    // 🔴 2026-12-03：解密参数改从**路径**取 `/s/<b64>/k/<keyB64>/<ivHex>.ts`
+    //   （query 会毁掉 `av_match_ext` 的扩展名判据，见 `_proxyUrlWithPathParams`）。
+    //   旧 query 形态保留兼容。
+    String? pathKeyB64;
+    String? pathIvHex;
+    final kMatch =
+        RegExp(r'^/s/[A-Za-z0-9_-]+(?:/h/[0-9]+)?/k/([A-Za-z0-9_-]+)/([0-9a-fA-F]+)\.ts$')
+            .firstMatch(request.uri.path);
+    if (kMatch != null) {
+      pathKeyB64 = kMatch.group(1);
+      pathIvHex = kMatch.group(2);
+    }
+    final decryptParam = request.uri.queryParameters['decrypt'] ??
+        (pathKeyB64 != null ? 'aes128' : null);
     if (decryptParam == 'aes128') {
-      final keyParam = request.uri.queryParameters['key'];
-      final ivParam = request.uri.queryParameters['iv'];
+      final keyParam =
+          request.uri.queryParameters['key'] ?? pathKeyB64;
+      final ivParam = request.uri.queryParameters['iv'] ?? pathIvHex;
       if (keyParam == null || ivParam == null) {
         request.response
           ..statusCode = HttpStatus.badRequest
@@ -1427,7 +1785,10 @@ class LocalM3u8Proxy {
         request,
         isHead: isHead,
         targetUrl: targetUrl,
-        keyUri: Uri.decodeComponent(keyParam),
+        // 路径里的 key 是 base64url，query 形态是 percent-encoding。
+        keyUri: pathKeyB64 != null
+            ? decodeBase64Url(keyParam)
+            : Uri.decodeComponent(keyParam),
         iv: _hexToBytes(ivParam),
       );
       return;
@@ -1438,31 +1799,145 @@ class LocalM3u8Proxy {
     // 因缺头被拒，表现为“出一下声音后无画面、卡死”（首段常已被放行/缓存）。
     final headers = _segmentRequestHeaders(targetUrl);
 
-        // 透传 Range，但 M3U8 播放列表必须获取完整内容才能正确计算总时长，
-        // 否则播放器收到 206 部分响应会导致进度条/时长显示异常。
-        // ⚠️ 旧逻辑用 contains('/hls/') 判定 playlist，会把 /hls/ 下的 .ts 分片
-        // 误判为 playlist 而丢弃 Range → mpv 无法在分片内 seek/续拉，弱机每次
-        // 重缓冲都要整段重下，是 tvLegacy 等弱机「幻灯片式卡顿」的诱因之一。
-        // 改为按扩展名精确判定：playlist(.m3u8/.m3u 或无扩展名)才跳过 Range，
-        // 媒体分片(.ts/.mp4/.m4s/...)一律透传 Range。
-        final isPlaylistUrl = _isPlaylistUrl(targetUrl);
-        final range = request.headers.value('range');
-        if (range != null && range.isNotEmpty && !isPlaylistUrl) {
-          headers['Range'] = range;
-        }
+        // 🔴🔴 2026-11-14：媒体分片**不再把 Range 透传给 CDN**。
+        //
+        //   【为什么】透传 Range 会让上游回 206（部分内容），而：
+        //   ① 代理侧要做 PTS 平移必须拿到**整段**（平移依赖分片内所有 PES
+        //      的连续性），部分内容无法正确平移；
+        //   ② mpv 收到「206 + Content-Range」但响应体长度/范围与它预期不一致
+        //      时会**丢弃并重试** ⇒ 同一分片被反复回源。
+        //
+        //   Windows 真机日志 2026-11-14（mpv 后端）：
+        //     11:24:50 proxySegment request: .../4aW5VYp0.ts
+        //     11:24:55 proxySegment request: .../4aW5VYp0.ts   ← 重试
+        //     11:24:58 proxySegment request: .../4aW5VYp0.ts   ← 再重试
+        //     11:24:59 proxySegment pts-shift: ... status=200    ← 才拿到
+        //   同一段 620KB 被下载 3 遍，白白吃掉三倍带宽。
+        //
+        //   改法：代理侧一律**下整段**并缓存（见下），再按请求的 Range
+        //   本地切片返回 —— 语义与 HTTP 允许的「忽略 Range 返回 200 完整」
+        //   一致，播放器能正常处理，且后续同段请求直接命中缓存。
+        //
+        //   ⚠️ fvp 曾依赖「分片内 Range seek」，但 fvp 已于 2026-10-16
+        //   从主工程彻底移除；tvLegacy 是独立工程、不受影响。
 
       try {
         final requestMethod = isHead ? 'HEAD' : 'GET';
-        final requestUri = Uri.parse(targetUrl);
-        final client = _client ?? http.Client();
+        // 🔴 2026-11-09：回源改走**常驻下载器 Isolate**（主 isolate 不碰 TLS）。
+        //   dart:io 的 TLS 握手在 isolate 线程上同步执行，弱机上单次 0.5~3 秒；
+        //   起播定位会并发拉十几段 ⇒ 主 isolate 被占满 ⇒ UI 冻结 + ANR。
         // 🔴 2026-10-29：起播预热命中 ⇒ 用本地字节伪造响应顶替回源（省一次 RTT）。
         //   字节完全相同，下面的 PTS 归一化 / Range / 状态码逻辑一行不改。
         final primed = await _primedSegmentResponse(targetUrl);
         _log('proxySegment request: $targetUrl${primed != null ? ' (预热命中)' : ''}');
-        final streamed = primed ??
-            await client
-                .send(http.Request(requestMethod, requestUri)..headers.addAll(headers))
-                .timeout(const Duration(seconds: 30));
+
+        http.StreamedResponse? streamed = primed;
+        // 🔴🔴🔴 2026-12-03：伪装容器前缀剥离的**统一入口标记**。
+        //
+        //   【问题】本源 `play.ly166.com:65` 的分片扩展名是 `.png`、上游
+        //   `content-type: image/png`，内容是「181 字节完整 PNG + 188 对齐的
+        //   TS 栅格」。ffmpeg 的 hls demuxer **按内容探测**选 demuxer ⇒ 判成
+        //   PNG ⇒ 用 png 解码器解 TS ⇒ `treating it as fatal error` ⇒ mpv 把
+        //   position 直接写成 duration、`eof-reached` 置位。
+        //   真机表现（Windows 2026-12-03）：`dur=95444038`（≈2^33/90000，
+        //   MPEG-TS 33 位 PTS 回绕周期）⇒「总时长不对、无法快进」。
+        //   同一源 vlc 后端正常（VLC 不做内容探测）。
+        //
+        //   【为什么在取回处就剥，而不是在出口】剥完的字节才是「可缓存、
+        //   可平移、可校验」的纯 TS：预取缓存、PTS 归一化、Content-Length
+        //   自校验全都基于它。若在出口才剥，缓存里存的仍是带 PNG 头的字节，
+        //   各处判定都会偏（鸿蒙侧 2026-12-01 已踩过）。
+        // 📊 调试统计：回源耗时与字节数（仅统计非预热命中的回源）。
+        final _sw = Stopwatch()..start();
+        var _didOriginFetch = false;
+        /// 本次分片是否**真的剥掉了伪装容器前缀**（PNG/JPEG 头 + TS 负载）。
+        /// 只有为 true 时才改写下游 `content-type`，见下方响应头处的说明。
+        var _didStripDisguise = false;
+        if (streamed == null) {
+          // 🔴🔴 2026-11-14：该段**正在被预取下载** ⇒ 等它下完并复用同一份字节。
+          //   否则播放器会另起一次下载：既重复消耗带宽（CDN 单连接本就只有
+          //   164~240 KB/s），又多等一个 RTT —— 两者叠加就是「VLC 无缓冲」。
+          final inflight = _prefetchInflight[targetUrl];
+          if (inflight != null) {
+            try {
+              final body = await inflight.timeout(const Duration(seconds: 20));
+              if (body != null) {
+                _log('Prefetch: 复用预取在途下载 ${body.length} bytes $targetUrl');
+                streamed = http.StreamedResponse(
+                  Stream<List<int>>.value(body),
+                  200,
+                  headers: const {'content-type': 'video/mp2t'},
+                );
+              }
+            } catch (e) {
+              _log('Prefetch: 等待在途预取失败（改为自行回源） $targetUrl: $e');
+            }
+          }
+        }
+        if (streamed == null) {
+          // 🔴 2026-11-09：**流式**回源（边下边转发）——整段缓冲会让播放器
+          //   干等一整段（3 秒/段），画面出现方块感。
+          // 🔴 2026-11-09：整段字节（**不跨 isolate 流式**）。
+          //   跨 isolate 分块流式实测会导致分片字节被截断 ⇒ mpv 报
+          //   `mpegts: Packet corrupt` ⇒ 画面方块/花屏（官方版 0 条该告警）。
+          final fetched = await SegmentFetcher.instance.fetchResponseParallel(
+            targetUrl,
+            headers,
+            method: requestMethod,
+            // 🔴🔴 2026-11-14：**播放器正在等这一段** ⇒ 插队优先。
+            //   下载器只有 4 条连接，预取/预热与播放器共用。若不给优先，
+            //   预取压满队列后播放器每段要等十几秒 ⇒ 缓冲恒为 0（VLC 实测）。
+            priority: true,
+            // 🔴🔴🔴 2026-11-21：**并行分块下载**（3 块）。
+            //   真机日志：mpv 快退后目标段 2.78MB 单连接回源耗时 5 秒（画面
+            //   全停），而同机 4 连接并发预取聚合 750KB/s、单连接仅约
+            //   190~250KB/s ⇒ 瓶颈在**单连接带宽** ⇒ 用 3 条连接并行拉
+            //   同一段可把等待压到约 1/3。源站不支持 Range 时自动退回
+            //   单请求（见 SegmentFetcher.fetchResponseParallel 注释）。
+            parts: 3,
+          );
+          _didOriginFetch = fetched != null;
+          // 🔴🔴🔴 2026-12-03：回源字节**就地剥掉伪装容器前缀**（PNG/JPEG 头
+          //   + TS 负载）。见上方 `streamed` 声明处的完整说明。
+          //   只对**媒体分片**生效：`fetched.body` 此处一定是分片字节（m3u8
+          //   走的是另一条 `fetchResponse` 分支），故可无条件尝试剥离；
+          //   非伪装内容 `stripDisguisedContainerPrefix` 原样返回，零副作用。
+          final originBody = fetched == null
+              ? null
+              : stripDisguisedContainerPrefix(fetched.body);
+          if (fetched != null &&
+              originBody!.length != fetched.body.length) {
+            _didStripDisguise = true;
+            _log('Proxy: 剥掉伪装容器前缀 ${fetched.body.length} → '
+                '${originBody.length} bytes（PNG/JPEG 头 + TS 负载） $targetUrl');
+          }
+          streamed = fetched == null
+              ? null
+              : http.StreamedResponse(
+                  Stream<List<int>>.value(originBody!),
+                  fetched.statusCode,
+                  headers: fetched.headers,
+                );
+        }        if (streamed == null) {
+          // 🔴 2026-11-10：失败时记录目标 URL 与耗时（原先只有一句
+          // "Segment fetch failed"，无法判断是哪一段、卡了多久）。
+          _log('proxySegment 回源失败 target=$targetUrl '
+              'elapsed=${_sw.elapsedMilliseconds}ms');
+          request.response
+            ..statusCode = HttpStatus.badGateway
+            ..write('Segment fetch failed')
+            ..close();
+          return;
+        }
+        if (_didOriginFetch) {
+          _sw.stop();
+          _statOriginFetched++;
+          _statDownloadMs += _sw.elapsedMilliseconds;
+          // 流式响应的字节数走 content-length（分片长度固定且已知）。
+          final len = int.tryParse(
+              streamed.headers['content-length'] ?? '') ?? 0;
+          _statDownloadBytes += len;
+        }
 
         final out = request.response;
         out.statusCode = streamed.statusCode;
@@ -1490,6 +1965,18 @@ class LocalM3u8Proxy {
         // 仅按 content-type 判定 M3U8（可靠且无需缓冲整段）：是则缓冲后重写分片地址，
         // 否则（裸流/媒体分片）流式转发，避免整段缓冲导致内存暴涨或卡死。
         final isM3u8 = _isM3u8ContentType(contentType);
+        // 🔴🔴🔴 2026-12-03：伪装分片的 `content-type` 必须**改写**成 video/mp2t。
+        //
+        //   本源上游对 `.png` 伪装分片返回 `image/png`（实测）。虽然 ffmpeg 的
+        //   hls demuxer 主要靠**内容探测**选 demuxer（这也是必须先剥字节的原因），
+        //   但 `Content-Type` 在部分路径仍参与判断，且 exo / vlc 的嗅探会拿它
+        //   做候选排序。剥完前缀后字节已是纯 TS，头却没改 ⇒ 头体不一致，
+        //   属于自己制造的新隐患。故**仅对真正剥过的分片**改写。
+        //   ⚠️ 判据必须是「本次确实剥了」，不能用「非 mp2t 就改」——
+        //   后者会把 fmp4（`video/mp4`）等合法源一并误改成 mp2t。
+        if (!isM3u8 && _didStripDisguise) {
+          out.headers.contentType = ContentType('video', 'mp2t');
+        }
         if (streamed.statusCode >= 200 &&
             streamed.statusCode < 300 &&
             isM3u8) {
@@ -1509,7 +1996,7 @@ class LocalM3u8Proxy {
           final rewritten = rewriteToLocalProxy(
             resolved,
             baseUrl!,
-            renumberSegments: _segmentRenumber,
+            renumberSegments: _fvpRenumber,
           );
           out.headers.contentType =
               ContentType('application', 'vnd.apple.mpegurl');
@@ -1582,12 +2069,42 @@ class LocalM3u8Proxy {
             //    会与直连分片 PTS 轴不一致 —— 表现为「预取命中后进度条跳变」。
             //    且 `_deltaFor` 会走网络探测，出口是同步路径不能再调，故必须缓存 delta。
             _prefetchDelta[targetUrl] = delta;
-            final shifted = await _shiftPtsChecked(buffered, delta);
+            // 🔴🔴 2026-11-14：把这一段**存进预取缓存**。
+            //   此前只有「连续预取」那条路径会写缓存，播放器**实际请求**到的
+            //   分片用完即弃 ⇒ mpv 因 206 语义不符而重试时，每次都要重新回源
+            //   （Windows 真机日志：同一段 620KB 被下载 3 遍）。
+            //   写进缓存后，后续同段请求（含 Range）直接命中本地字节，
+            //   既省带宽也省一次 RTT。
+            if (_prefetchEnabled) {
+              _storePrefetched(targetUrl, Uint8List.fromList(buffered));
+            }
+            final shifted = _shiftPtsChecked(buffered, delta);
+            // 🔴🔴 2026-11-14：**本地按请求的 Range 切片**返回。
+            //   代理不再把 Range 透传给 CDN（见上方说明），此处补齐 206 语义，
+            //   让播放器（mpv/exo）拿到与它请求一致的长度与 Content-Range，
+            //   避免「收到 200 整段却按 206 解析」导致的重试。
+            final reqRange = request.headers.value('range');
+            if (reqRange != null && reqRange.isNotEmpty) {
+              final parsed = _parseRange(reqRange, shifted.length);
+              if (parsed != null) {
+                final (rs, re) = parsed;
+                out.statusCode = HttpStatus.partialContent;
+                out.headers
+                  ..set('Content-Length', (re - rs + 1).toString())
+                  ..set('Content-Range', 'bytes $rs-$re/${shifted.length}')
+                  ..set('Accept-Ranges', 'bytes');
+                out.add(shifted.sublist(rs, re + 1));
+                _logThrottled(
+                  'proxySegment pts-shift(range): $targetUrl '
+                  'bytes=$rs-$re/${shifted.length}',
+                );
+                _schedulePrefetch(targetUrl);
+                await out.close();
+                return;
+              }
+            }
             out.headers.set('Content-Length', shifted.length.toString());
-            // 🔴🔴 2026-11-08：分块写出 + 每块之间让出事件循环。
-            //   一次性 add(几十万字节) + 连续多片不出 ⇒ 主 isolate 长期无空闲
-            //   ⇒ Android 主线程无响应（ANR）/ 画面停住。
-            await _writeChunked(out, shifted);
+            out.add(shifted);
             _logThrottled(
               'proxySegment pts-shift: $targetUrl status=${streamed.statusCode} '
               'len=${buffered.length}->${shifted.length}',
@@ -1596,6 +2113,29 @@ class LocalM3u8Proxy {
             _schedulePrefetch(targetUrl);
             await out.close();
             return;
+          }
+          // 🔴🔴 2026-11-14：流式转发分支同样**本地切片**。
+          //   代理不再把 Range 透传给 CDN ⇒ 这里拿到的是整段；
+          //   若播放器带了 Range（mpv/exo 会），按它请求的区间切出来，
+          //   保持 206 语义一致，避免播放器因长度不符而重试。
+          final reqRange2 = request.headers.value('range');
+          final fullLen2 = streamed.contentLength;
+          if (reqRange2 != null && reqRange2.isNotEmpty && fullLen2 != null) {
+            final parsed2 = _parseRange(reqRange2, fullLen2);
+            if (parsed2 != null) {
+              final (rs2, re2) = parsed2;
+              out.statusCode = HttpStatus.partialContent;
+              out.headers
+                ..set('Content-Length', (re2 - rs2 + 1).toString())
+                ..set('Content-Range', 'bytes $rs2-$re2/$fullLen2')
+                ..set('Accept-Ranges', 'bytes');
+              // 流式无法随机访问，只能整段读入后切片（分片通常几百 KB）。
+              final all = await streamed.stream.toBytes();
+              out.add(all.sublist(rs2, re2 + 1));
+              await out.close();
+              _schedulePrefetch(targetUrl);
+              return;
+            }
           }
           final len = streamed.contentLength;
           if (len != null) out.headers.set('Content-Length', len.toString());
@@ -1634,7 +2174,7 @@ class LocalM3u8Proxy {
     }
   }
 
-  // ===== mpv 后端专属：代理侧 AES-128-CBC 解密 =====
+  // ===== fvp 专属：代理侧 AES-128-CBC 解密 =====
 
   /// 构造分片请求头（与播放列表请求一致，含 Referer/Origin/User-Agent 等）。
   Map<String, String> _segmentRequestHeaders(String targetUrl) {
@@ -1675,10 +2215,10 @@ class LocalM3u8Proxy {
     return bytes;
   }
 
-  /// mpv 后端专属：代理侧对单个 AES-128 加密分片做 CBC 解密后吐明文。
+  /// fvp 专属：代理侧对单个 AES-128 加密分片做 CBC 解密后吐明文。
   ///
   /// 逻辑与 plan/aes_verify.py 离线验证逐字节对齐（地面真值 cryptography）：
-  /// - 支持非块对齐 Range：向前取一块密文作 IV 源，解密后按请求区间切片；
+  /// - 支持 fvp 的非块对齐 Range：向前取一块密文作 IV 源，解密后按请求区间切片；
   /// - 仅当 Range 覆盖段尾（最后一块）时做 PKCS7 去填充，恢复原始明文。
   Future<void> _proxyDecryptedSegment(
     HttpRequest request, {
@@ -1710,7 +2250,7 @@ class LocalM3u8Proxy {
       return;
     }
 
-    // 解析 Range（bytes=START-END / START- / -SUFFIX）。
+    // 解析 fvp 的 Range（bytes=START-END / START- / -SUFFIX）。
     final range = request.headers.value('range');
     final bool hasRange;
     int start;
@@ -1745,6 +2285,8 @@ class LocalM3u8Proxy {
     late final Uint8List cipher;
     if (primed != null) {
       _log('Prime: 解密分支命中预热密文 ${primed.length} bytes $targetUrl');
+      // 📊 调试统计（2026-12-04）：解密分支命中预热密文 ⇒ 计入「预取命中」。
+      _statCacheHits++;
       if (isHead) {
         // HEAD 仅回头部，不解密；长度取 Content-Length。
         final headTotal = primed.length;
@@ -1767,14 +2309,53 @@ class LocalM3u8Proxy {
       }
       cipher = primed;
     } else {
-      final streamed = await client
-          .send(http.Request(isHead ? 'HEAD' : 'GET', Uri.parse(targetUrl))
-            ..headers.addAll(_segmentRequestHeaders(targetUrl)))
-          .timeout(const Duration(seconds: 30));
-      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      // 🔴 2026-11-09：回源改走常驻下载器 Isolate（同上，主 isolate 不碰 TLS）。
+      // 🔴🔴🔴 2026-11-21：**并行分块下载 + 插队优先**。
+      //   ① 此前这条解密分支的回源**没有传 priority** ⇒ 落在下载器的低优先级
+      //      队列 ⇒ 预取压满队列时，**播放器正在等的那一段**要排在队尾 ⇒
+      //      快进/快退后画面长时间停住（真机：快退后卡 5 秒）。
+      //   ② 单连接带宽约 190~250KB/s（实测 4 连接聚合约 750KB/s）⇒ 分块并行
+      //      可把单段等待压到约 1/3（见 SegmentFetcher.fetchResponseParallel）。
+      final _swFetch = Stopwatch()..start();
+      final fetched = isHead
+          ? await SegmentFetcher.instance.fetchResponse(
+              targetUrl,
+              _segmentRequestHeaders(targetUrl),
+              method: 'HEAD',
+              priority: true,
+            )
+          : await SegmentFetcher.instance.fetchResponseParallel(
+              targetUrl,
+              _segmentRequestHeaders(targetUrl),
+              method: 'GET',
+              priority: true,
+              parts: 3,
+            );
+      _swFetch.stop();
+      // 🔴 2026-11-21：**回源耗时打点**（快进/快退卡顿的关键数据）。
+      //   用于判定「快进卡顿」到底是网络带宽、还是队列排队、还是加密处理。
+      if (fetched != null) {
+        _log('proxySegment 回源: ${_swFetch.elapsedMilliseconds}ms '
+            'bytes=${fetched.body.length} $targetUrl');
+        // 📊 调试统计（2026-12-04）：**AES 代理解密分支**的回源此前完全没计数
+        //   ⇒ 加密源在浮层上只显示「分片请求」，回源/字节/速率全是 0。
+        _statOriginFetched++;
+        _statDownloadBytes += fetched.body.length;
+        _statDownloadMs += _swFetch.elapsedMilliseconds;
+      }
+      final streamed = fetched == null
+          ? null
+          : http.StreamedResponse(
+              Stream<List<int>>.value(fetched.body),
+              fetched.statusCode,
+              headers: fetched.headers,
+            );
+      if (streamed == null ||
+          streamed.statusCode < 200 ||
+          streamed.statusCode >= 300) {
         out
           ..statusCode = HttpStatus.badGateway
-          ..write('Segment fetch failed ${streamed.statusCode}')
+          ..write('Segment fetch failed ${streamed?.statusCode}')
           ..close();
         return;
       }
@@ -1819,32 +2400,46 @@ class LocalM3u8Proxy {
     final firstProcessedOffset = (fetchStart == 0) ? 0 : bs;
     final ivFirst = (fetchStart == 0) ? iv : cipherBlock.sublist(0, bs);
 
-    // 🔴🔴 2026-11-04（1.4.2）：解密搬离**主 isolate**。
+    // 🔴🔴🔴 2026-11-21：AES-CBC 解密**搬到后台 isolate**。
     //
-    // 【为什么】原实现是主 isolate 上的**同步纯 Dart 逐 16 字节循环**，
-    //   单个分片 0.3~1.47MB ⇒ 全程占死 UI 线程 ⇒ 渲染帧提交被挤掉
-    //   ⇒ 鸿蒙真机实测 mpv 掉帧（est-fps 从 58 掉到 50、
-    //   drop(vo) 增量与 proxyDecryptedSegment 时间戳逐 2s 窗口一一对应）。
-    //   同类问题此前已在 PES 探测与 PTS 平移上用后台 isolate 解决过。
-    //
-    // 【失败语义不变】后台 isolate 不可用时回退主 isolate 同步解密；
-    //   解密本身失败仍抛错 ⇒ 播放器明确失败（不重试、不卡死）。
-    final plain = await _decryptInBackground(
-        cipherBlock, key, ivFirst, firstProcessedOffset);
+    //   原来这段纯 Dart 的 16 字节逐块解密跑在**主 isolate** 上：
+    //   1.7MB 分片要 1~2 秒 ⇒ 解密期间 UI 事件循环停摆 ⇒ 切换播放器时
+    //   界面「短暂卡死」（真机日志 2026-11-21：主 isolate 心跳停了 14 秒）。
+    //   现在交给 `AesDecryptWorker` 的常驻后台 isolate ⇒ 主 isolate 不再被占用。
+    //   解密结果与原来**逐字节一致**（同一套 pointycastle 代码、同样的块对齐规则）。
+    final plain = await AesDecryptWorker.instance.decryptCbc(
+      key: key,
+      iv: ivFirst,
+      cipherBlock: cipherBlock,
+      firstProcessedOffset: firstProcessedOffset,
+    );
+
+    // ⚠️ 2026-12-03：**AES 路径刻意不做「伪装容器前缀剥离」**，理由有二，
+    //   后人勿当成遗漏去「顺手补上」：
+    //     ① 剥离会让明文变短，而播放器的 Range 是按 HEAD 阶段声明的
+    //        `Content-Length` 算出来的；HEAD 时尚未下载+解密，无法预知
+    //        剥离后的长度 ⇒ `pStart/pEnd` 必然与播放器预期错位，
+    //        表现为 `Stream ends prematurely`（鸿蒙 2026-09-26 踩过的同款坑）。
+    //     ② 本轮的真实故障源 `play.ly166.com:65` **不走 AES 分支**
+    //        （Windows 日志证据：只有 `proxySegment pts-shift`，零条
+    //        `proxyDecryptedSegment`），它只靠 `.png` 扩展名伪装。
+    //   ⇒ 剥离统一放在**分片取回处**（`proxySegment` 回源分支 / 预热 / 预取），
+    //     那里拿到的是整段、无 Range 语义，是唯一安全的位置。
+    final strippedPlain = plain;
 
     // 请求区间映射到 plain 下标。
     var pStart = start - fetchStart - firstProcessedOffset;
     var pEnd = end - fetchStart - firstProcessedOffset;
     if (pStart < 0) pStart = 0;
-    if (pEnd >= plain.length) pEnd = plain.length - 1;
+    if (pEnd >= strippedPlain.length) pEnd = strippedPlain.length - 1;
 
     // 仅当覆盖段尾（最后一块）时做 PKCS7 去填充。记下填充长度，后面要把
     // Content-Range 的总长换算成**明文**总长（见下方注释）。
     int? removedPad;
-    if ((!hasRange || end >= total - 1) && plain.isNotEmpty) {
-      final pad = plain[plain.length - 1];
+    if ((!hasRange || end >= total - 1) && strippedPlain.isNotEmpty) {
+      final pad = strippedPlain[strippedPlain.length - 1];
       if (pad >= 1 && pad <= bs) {
-        final unpaddedLen = plain.length - pad;
+        final unpaddedLen = strippedPlain.length - pad;
         if (pEnd >= unpaddedLen) pEnd = unpaddedLen - 1;
         removedPad = pad;
       }
@@ -1857,9 +2452,13 @@ class LocalM3u8Proxy {
     //   去改局部，且切片边界会把 PES 头截断，结果是静默损坏（长度不变、无报错）。
     // 故：先对 plain 整段平移，再按原区间切片。平移长度不变，故下面的
     //   pStart/pEnd/bodyStartAbs/bodyEndAbs 全部仍然成立，无需调整坐标。
+    //
+    // 🔴🔴🔴 2026-12-03：delta 与平移都基于**已剥离**的 `strippedPlain`
+    //   （PNG 头会把栅格起点推后，带着头算首帧 PTS 会偏）。
     final shiftedPlain = _ptsNormalize
-        ? await _shiftPtsChecked(plain, await _deltaFor(targetUrl, plain))
-        : plain;
+        ? _shiftPtsChecked(
+            strippedPlain, await _deltaFor(targetUrl, strippedPlain))
+        : strippedPlain;
 
     final body = shiftedPlain.sublist(pStart, pEnd + 1);
 
@@ -1889,8 +2488,7 @@ class LocalM3u8Proxy {
       out.headers.add('Accept-Ranges', 'bytes');
     }
     out.headers.set('Content-Length', body.length.toString());
-    // 🔴 2026-11-08：解密分片同样分块写出 + 块间让出（此前一次性 add 整段）。
-    await _writeChunked(out, body);
+    out.add(body);
     await out.close();
     _log('proxyDecryptedSegment: $targetUrl -> '
         'decrypted bytes=${body.length} range=$hasRange '
@@ -1908,42 +2506,6 @@ class LocalM3u8Proxy {
 
   /// 判定目标地址是否为 HLS 播放列表（而非媒体分片）。
   ///
-  /// 仅播放列表需要获取完整内容以正确计算总时长，故代理跳过 Range；
-  /// 媒体分片（.ts/.m4s/.mp4/...）一律透传 Range，以支持分片内 seek/续拉，
-  /// 避免弱机每次重缓冲都整段重下（tvLegacy「幻灯片式卡顿」的诱因之一）。
-  /// ⚠️ 不可用 contains('/hls/') 粗判：/hls/ 下的 .ts 分片会被误判为 playlist 而
-  /// 丢弃 Range，导致 mpv/ExoPlayer 无法分片内 seek/续拉。
-  static bool _isPlaylistUrl(String url) {
-    final lower = url.toLowerCase();
-    // 明确的 playlist 扩展名。
-    if (lower.contains('.m3u8') || lower.contains('.m3u')) return true;
-    final uri = Uri.tryParse(url);
-    final path = uri?.path ?? '';
-    final lastSegment =
-        path.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => '');
-    // 无扩展名（如 master playlist 或 /hls/xxx 形式）→ 当作播放列表。
-    if (!lastSegment.contains('.')) return true;
-    // 已知媒体分片扩展名 → 不是播放列表，透传 Range。
-    const mediaExts = [
-      '.ts',
-      '.m4s',
-      '.mp4',
-      '.m4a',
-      '.aac',
-      '.vtt',
-      '.webm',
-      '.mkv',
-      '.flv',
-      '.avi',
-      '.mov',
-      '.key',
-    ];
-    for (final ext in mediaExts) {
-      if (lastSegment.endsWith(ext)) return false;
-    }
-    // 其他带扩展名的（未知类型），保守当作播放列表（跳过 Range）。
-    return true;
-  }
 
   /// 将 M3U8 内容中的相对 URL 根据 [baseUrl] 解析为绝对 URL。
   static String resolveRelativeUrls(String content, String baseUrl) {
@@ -2076,9 +2638,9 @@ class LocalM3u8Proxy {
 
   /// 将 M3U8 内容中的所有资源 URL 重写为本地代理地址。
   ///
-  /// [renumberSegments] 为 true 时（仅 mpv 后端）额外做两件事：
+  /// [renumberSegments] 为 true 时（仅 fvp 后端）额外做两件事：
   /// 1. 丢弃所有 `#EXT-X-DISCONTINUITY` 标记——结构性断点会让 libmdk 重置时间轴，
-  ///    且跨断点复用同名分片正是 mpv 卡死的根因；VOD/Live 均按连续时间轴播放更稳。
+  ///    且跨断点复用同名分片正是 fvp 卡死的根因；VOD/Live 均按连续时间轴播放更稳。
   /// 2. 给每个分段代理 URL 注入全局唯一序号 `&hseg=N`，使 libmdk 不会因
   ///    「跨 discontinuity 复用 plist0.ts」而命中段缓存、停止续预取。
   static String rewriteToLocalProxy(
@@ -2090,8 +2652,8 @@ class LocalM3u8Proxy {
     final result = <String>[];
     var segIndex = 0;
 
-    final bool isRenumberMode = renumberSegments;
-    // mpv 后端专属：AES-128 解密上下文。剥离 EXT-X-KEY 后把 key URI + IV 注入每个分片
+    final bool isFvp = renumberSegments;
+    // fvp 专属：AES-128 解密上下文。剥离 EXT-X-KEY 后把 key URI + IV 注入每个分片
     // 代理 URL，由 _proxySegment 取 key 逐段解密，绕开 libmdk 卡死。
     String? activeAesKeyUri;
     Uint8List? activeAesIv;
@@ -2102,7 +2664,7 @@ class LocalM3u8Proxy {
       final raw = lines[i];
       final trimmed = raw.trim();
 
-      // mpv 后端专属：丢弃结构性 #EXT-X-DISCONTINUITY（避免段缓存撞名卡死）。
+      // fvp 专属：丢弃结构性 #EXT-X-DISCONTINUITY（避免 libmdk 段缓存撞名卡死）。
       if (renumberSegments && trimmed == '#EXT-X-DISCONTINUITY') {
         continue;
       }
@@ -2113,24 +2675,24 @@ class LocalM3u8Proxy {
         if (m != null) mediaSequence = int.parse(m.group(1)!);
       }
 
-      // mpv 后端专属：AES-128 加密 HLS 经本地代理会被 mpv 解密卡死。
-      // 这里剥离 EXT-X-KEY 标签（mpv 不再需要拉 key），并把 key URI + IV 记录到
+      // fvp 专属：AES-128 加密 HLS 经本地代理会被 libmdk 解密卡死。
+      // 这里剥离 EXT-X-KEY 标签（fvp 不再需要拉 key），并把 key URI + IV 记录到
       // 上下文，供后续每个分片代理 URL 注入 &decrypt=aes128&key=&iv=。
-      // 仅 mpv 后端（renumberSegments==true）开启；ExoPlayer 自带解密，保持原样。
+      // 仅 fvp 后端（renumberSegments==true）开启；ExoPlayer 自带解密，保持原样。
       if (trimmed.startsWith('#EXT-X-KEY')) {
         final methodMatch = RegExp(r'METHOD=([A-Z0-9-]+)').firstMatch(trimmed);
         final method = methodMatch?.group(1);
-        if (isRenumberMode && method == 'AES-128') {
+        if (isFvp && method == 'AES-128') {
           activeAesKeyUri = RegExp(r'URI="([^"]+)"').firstMatch(trimmed)?.group(1);
           final ivMatch = RegExp(r'IV=0x([0-9A-Fa-f]+)').firstMatch(trimmed);
           activeAesIv = ivMatch != null ? _hexToBytes(ivMatch.group(1)!) : null;
           continue; // 剥离 EXT-X-KEY
-        } else if (isRenumberMode && method == 'NONE') {
+        } else if (isFvp && method == 'NONE') {
           activeAesKeyUri = null;
           activeAesIv = null;
           continue; // 无加密，剥离
         } else {
-          // 非重编号模式，或 SAMPLE-AES 等不支持方法：保留标签并改写 URI（原行为）。
+          // 非 fvp，或 SAMPLE-AES 等不支持方法：保留标签并改写 URI（原行为）。
           result.add(_rewriteUriAttributes(proxyBaseUrl, raw));
           continue;
         }
@@ -2140,19 +2702,31 @@ class LocalM3u8Proxy {
       if (trimmed.isNotEmpty &&
           !trimmed.startsWith('#') &&
           !trimmed.startsWith('data:')) {
-        final proxySeg = _proxyUrl(proxyBaseUrl, trimmed);
-        // mpv 后端专属：注入全局唯一序号，规避同名分片段缓存冲突。
-        String finalSeg =
-            renumberSegments ? '$proxySeg&hseg=$segIndex' : proxySeg;
-        // mpv 后端专属：当前分片属于 AES-128 加密区间 → 注入解密参数，
-        // 由代理侧取 key 后逐段解密（绕过 libmdk 卡死）。
-        if (isRenumberMode && activeAesKeyUri != null) {
-          final ivHex = activeAesIv != null
-              ? _bytesToHex(activeAesIv)
-              : _bytesToHex(_ivFromSeq(mediaSequence + segEmitIndex));
-          finalSeg +=
-              '&decrypt=aes128&key=${Uri.encodeComponent(activeAesKeyUri)}&iv=$ivHex';
-          segEmitIndex++;
+        // 🔴🔴🔴 2026-12-03：`hseg` / AES 解密参数必须进**路径**，不能拼 query。
+        //
+        //   `av_match_ext` 取整条 URL 最后一个字面点：
+        //     · `/s/<b64>.ts?hseg=3`      ⇒ ext = "ts?hseg=3"  ✗ 不匹配 mpegts
+        //     · `/s/<b64>/h/3.ts`         ⇒ ext = "ts"        ✓
+        //   ⇒ 旧实现的 `'$proxySeg&hseg=$segIndex'` 会直接毁掉扩展名判据
+        //   （而且新形态本来没有 `?`，`&hseg=` 更会变成路径里的垃圾）。
+        final isAesSeg = isFvp && activeAesKeyUri != null;
+        final String finalSeg;
+        if (!renumberSegments && !isAesSeg) {
+          finalSeg = _proxyUrl(proxyBaseUrl, trimmed);
+        } else {
+          final ivHex = isAesSeg
+              ? (activeAesIv != null
+                  ? _bytesToHex(activeAesIv)
+                  : _bytesToHex(_ivFromSeq(mediaSequence + segEmitIndex)))
+              : null;
+          finalSeg = _proxyUrlWithPathParams(
+            proxyBaseUrl,
+            trimmed,
+            hseg: renumberSegments ? segIndex : null,
+            aesKeyUri: isAesSeg ? activeAesKeyUri : null,
+            aesIvHex: ivHex,
+          );
+          if (isAesSeg) segEmitIndex++;
         }
         result.add(finalSeg);
         segIndex++;
@@ -2199,58 +2773,138 @@ class LocalM3u8Proxy {
     });
   }
 
+  /// 🔴🔴🔴 2026-12-03：base64url 编码（RFC 4648 §5，去掉 `=` padding）。
+  ///
+  /// 【为什么必须用它，而不是 percent-encoding —— 这是「总时长仍然不对」的真凶】
+  ///   ffmpeg 选 demuxer 靠 `av_match_ext()`（libavformat/format.c）：
+  ///       ext = strrchr(filename, '.');   // ★ 整条字符串的**最后一个字面点**
+  ///       if (ext) return av_match_name(ext + 1, extensions);
+  ///   `strrchr` **不做 URL 解析**，只在整条 URL 里找最后一个字面 `.`。
+  ///   `hls.c` 的 `read_data()` 正是这么调：
+  ///       url = av_strdup(pls->segments[0]->url);
+  ///       ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
+  ///
+  ///   ⇒ **query 参数里的点号会毁掉一切**。本源分片后缀是 `.png`，旧 URL：
+  ///       http://127.0.0.1:6140/segment?url=https%3A%2F%2F…%2FindexXXX.png
+  ///   的最后一个点在 query 里的 `.png` ⇒ ext = "png"
+  ///   ⇒ image2 demuxer 拿到满分 ⇒ **把干净的 TS 又按 PNG 解**。
+  ///
+  ///   2026-12-03 实证：剥离伪装前缀后字节已精确为 188 对齐纯 TS
+  ///   （日志 15 条 `Prime: 剥掉伪装容器前缀`、10 条 `Prefetch: 剥掉…`），
+  ///   `lavf` 报错消失，**但 `dur` 仍一字不差 = 95444038**
+  ///   ⇒ 证明 duration 不由内容决定，而由 demuxer 选择决定 ⇒ 就是这里。
+  ///
+  ///   ⚠️ 两个已验证无效的改法（2026-12-02 鸿蒙侧踩过）：
+  ///      ① 路径 `/segment` → `/segment.ts`：点号在 query 里，位置更靠后，无效。
+  ///      ② `/s.ts?u=<base64url>`：ext 变成 `"ts?u=aHR0cHM6…"`，仍不匹配。
+  ///   ⇒ **扩展名必须在整条 URL 的最末尾，且中途不能有任何字面点**。
+  ///
+  ///   base64url 字符集是 `A-Za-z0-9-_`，**不含字面点**
+  ///   ⇒ 新形态 `/s/<b64>.ts` 让 `av_match_ext` 稳定得到 "ts" ⇒ mpegts demuxer。
+  static String encodeBase64Url(String plain) {
+    final b64 = base64Url.encode(utf8.encode(plain));
+    return b64.replaceAll('=', '');
+  }
+
+  /// base64url 解码（容忍缺失 padding；非法输入返回空串）。
+  static String decodeBase64Url(String encoded) {
+    if (encoded.isEmpty) return '';
+    try {
+      var s = encoded.replaceAll('-', '+').replaceAll('_', '/');
+      while (s.length % 4 != 0) {
+        s += '=';
+      }
+      return utf8.decode(base64.decode(s), allowMalformed: true);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 从代理分片 URL 解出 CDN 原始地址（纯函数，主/兼容形态都认）。
+  static String extractCdnUrlFromProxyUrl(String proxyUrl) {
+    try {
+      final uri = Uri.parse(proxyUrl);
+      final path = uri.path;
+      // 主形态：/s/<base64url>.ts
+      // 带路径参数：/s/<b64>/h/<n>.ts、/s/<b64>/k/<keyB64>/<ivHex>.ts
+      final m = RegExp(
+              r'^/s/([A-Za-z0-9_-]+)(?:/h/[0-9]+)?(?:/k/[A-Za-z0-9_-]+/[0-9a-fA-F]+)?\.ts$')
+          .firstMatch(path);
+      if (m != null) {
+        final d = decodeBase64Url(m.group(1)!);
+        if (d.isNotEmpty) return d;
+      }
+      // 兼容：/s.ts?u=<base64url>
+      final u = uri.queryParameters['u'];
+      if (u != null && u.isNotEmpty) {
+        final d = decodeBase64Url(u);
+        if (d.isNotEmpty) return d;
+      }
+      // 兼容：/segment(.ts)?url=<percent-encoded>
+      final legacy = uri.queryParameters['url'];
+      if (legacy != null && legacy.isNotEmpty) return legacy;
+      return '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static String _proxyUrl(String proxyBaseUrl, String originalUrl) {
     if (originalUrl.startsWith('http://') ||
         originalUrl.startsWith('https://')) {
-      return '$proxyBaseUrl/segment?url=${Uri.encodeComponent(originalUrl)}';
+      // 🔴 2026-12-03：改为主形态 `/s/<base64url>.ts`（见 [encodeBase64Url]）。
+      //   `av_match_ext` 取的是整条 URL 最后一个字面点 ⇒ 扩展名必须在最末尾。
+      return '$proxyBaseUrl/s/${encodeBase64Url(originalUrl)}.ts';
     }
     return originalUrl;
   }
 
-  /// 🔴 2026-11-08：过滤放到后台 isolate 执行（避免主 isolate 被 1490 段解析占满）。
-  static Future<String> _filterM3u8Async(
-    String baseUrl,
-    String content, {
-    bool cleanDiscontinuities = false,
-  }) async {
-    try {
-      return await Isolate.run(
-        () => _filterM3u8(
-          baseUrl,
-          content,
-          cleanDiscontinuities: cleanDiscontinuities,
-        ),
-      );
-    } catch (e) {
-      // 后台 isolate 不可用 ⇒ 回落同 isolate 过滤（宁可慢也不能不播）。
-      WindowsLogger.log(
-        'LocalM3u8Proxy',
-        '子 M3U8 过滤（后台 isolate 失败，回落主 isolate）: $e',
-      );
-      return _filterM3u8(
-        baseUrl,
-        content,
-        cleanDiscontinuities: cleanDiscontinuities,
-      );
+  /// 带**路径参数**的分片 URL 构造器（2026-12-03）。
+  ///
+  /// 形态：`/s/<b64>/h/<hseg>/k/<keyB64>/<ivHex>.ts`
+  ///   · `hseg`：fvp 分段重编号用的全局唯一序号（规避同名段缓存冲突）。
+  ///   · `k`+iv：AES-128 解密上下文（fvp 才用，主工程 mpv/exo 不走）。
+  ///
+  /// 🔴 为什么全部塞进路径：`av_match_ext` 用 `strrchr(url,'.')` 取最后一个
+  ///   字面点。任何 query（`?hseg=3`、`?decrypt=aes128…`）都会让
+  ///   ext 变成 `"ts?hseg=3"` 之类 ⇒ 不匹配 mpegts ⇒ 退化成其他 demuxer。
+  ///   路径段用 `/` 分隔不影响 ext 判定，且 `.ts` 稳定留在最末尾。
+  static String _proxyUrlWithPathParams(
+    String proxyBaseUrl,
+    String originalUrl, {
+    int? hseg,
+    String? aesKeyUri,
+    String? aesIvHex,
+  }) {
+    if (!originalUrl.startsWith('http://') &&
+        !originalUrl.startsWith('https://')) {
+      return originalUrl;
     }
+    final b = StringBuffer('$proxyBaseUrl/s/${encodeBase64Url(originalUrl)}');
+    if (hseg != null) b.write('/h/$hseg');
+    if (aesKeyUri != null && aesIvHex != null) {
+      b.write('/k/${encodeBase64Url(aesKeyUri)}/$aesIvHex');
+    }
+    b.write('.ts');
+    return b.toString();
   }
 
-  /// 🔴 2026-11-08：分块写出响应体，块间让出事件循环。
-  ///
-  /// 【为什么】Android 上 Dart UI isolate 与 Android 主线程同线程，
-  /// 主 isolate 长时间不做让出 ⇒ 平台线程（渲染/输入/MethodChannel）拿不到时间片
-  /// ⇒ 系统判 ANR（真机日志：ANR 持续 21206ms）。
-  static Future<void> _writeChunked(HttpResponse out, Uint8List data) async {
-    const chunk = 64 * 1024;
-    var off = 0;
-    while (off < data.length) {
-      final end = (off + chunk) < data.length ? off + chunk : data.length;
-      out.add(Uint8List.sublistView(data, off, end));
-      off = end;
-      // 让出一次事件循环，保证平台线程与渲染能插进来。
-      await Future<void>.delayed(Duration.zero);
-    }
-  }
+  // ---- 测试入口（仅测试可见；生产代码走内部同名私有实现） ----
+
+  @visibleForTesting
+  static String proxyUrlForTest(String proxyBaseUrl, String originalUrl) =>
+      _proxyUrl(proxyBaseUrl, originalUrl);
+
+  @visibleForTesting
+  static String proxyUrlWithPathParamsForTest(
+    String proxyBaseUrl,
+    String originalUrl, {
+    int? hseg,
+    String? aesKeyUri,
+    String? aesIvHex,
+  }) =>
+      _proxyUrlWithPathParams(proxyBaseUrl, originalUrl,
+          hseg: hseg, aesKeyUri: aesKeyUri, aesIvHex: aesIvHex);
 
   /// 对 M3U8 内容进行本地广告过滤。
   static String _filterM3u8(
@@ -2284,33 +2938,9 @@ class LocalM3u8Proxy {
   // ═══════════════════════════════════════════════════════════════════════
 
   /// 清空并发预取缓存（换源/换集/stop 时调用），避免旧源分片污染新源。
-  /// 🔴🔴 2026-11-04（1.4.2）：新增 [keepBytes] —— **保留仍然有效的分片字节**。
-  ///
-  /// 【为什么】`_prefetchCache` 存的是**原始 CDN 字节（密文）**，key = CDN URL，
-  ///   与后端**无关**（同一 CDN URL ⇒ 同一份字节）。
-  ///   所以「切播放器后端」时，列表内容会变（`rewriteToLocalProxy` 注入的
-  ///   `&decrypt=…` 参数随后端而异）⇒ 走「内容变了」分支 ⇒ 原实现把字节缓存
-  ///   **全清掉** ⇒ 之前预热好的分片白下载。
-  ///
-  /// 【安全边界】只保留**新旧分片集合的交集**（同一个 CDN URL ⇒ 同一份字节）
-  ///   ⇒ 换源/换集时不会把旧源的字节带过来（跨源串流风险不变）。
-  void _clearPrefetchCache({Set<String> keepBytes = const {}}) {
-    if (keepBytes.isEmpty) {
-      _prefetchCache.clear();
-    } else {
-      _prefetchCache.removeWhere((k, v) => !keepBytes.contains(k));
-      _prefetchTotalBytes = 0;
-      for (final b in _prefetchCache.values) {
-        _prefetchTotalBytes += b.length;
-      }
-      _log('LocalM3u8Proxy: 切换后端，保留 ${_prefetchCache.length} 段共有分片字节'
-          '（省掉重复下载）');
-    }
+  void _clearPrefetchCache() {
+    _prefetchCache.clear();
     _prefetchDelta.clear();
-    // 🔴 2026-11-04：平移结果缓存必须与原字节/delta **同寿命**，
-    //   否则淘汰后残留的「已平移字节」会配上新的 delta 被二次平移 ⇒ PTS 翻倍。
-    _prefetchShifted.clear();
-    _prefetchShiftedTotalBytes = 0;
     _prefetchQueue.clear();
     _prefetchTotalBytes = 0;
     // 🔴 2026-10-29：起播预热缓存同样属于「按源」状态，换源必须一并清掉，
@@ -2322,10 +2952,9 @@ class LocalM3u8Proxy {
     _primePriority.clear();
     _primeBytes = 0;
     _primeRequested = false;
-    _primeStartedAtMs = null;
-    _primePumpScheduled = false;
     _prefetchFailCount = 0;
-    _prefetchRunning = false;
+    _prefetchWorkers = 0;
+    _prefetchAnchorIndex = -1;
     _segmentUrls = const [];
     // 🔴 2026-10-29：名义轴起点表与解密上下文表必须与分片表**同生命周期**
     //   （否则下标与分片错位 ⇒ 预热定位到错误的段）。
@@ -2375,8 +3004,13 @@ class LocalM3u8Proxy {
         continue;
       }
       if (t.startsWith('#')) continue;
-      // 仅收录本地代理形式的媒体分片（/segment?url=...）；变体/sub-m3u8 行不收。
-      if (t.contains('/segment?url=') && !t.contains('manifest')) {
+      // 仅收录本地代理形式的媒体分片；变体/sub-m3u8 行不收。
+      // 🔴 2026-12-03：主形态改为 `/s/<base64url>.ts`，判据必须同时认
+      //   `/s/` 与旧的 `/segment?url=`，否则重写生效后分片表会收集为空
+      //   ⇒ 预取整源失效（此前踩过同类：条件写死导致静默失效）。
+      final isProxySeg = (t.contains('/s/') && t.endsWith('.ts')) ||
+          (t.contains('/segment?url=') && !t.contains('manifest'));
+      if (isProxySeg) {
         final cdn = _realUrlOfProxySegment(t);
         if (cdn != null) {
           urls.add(cdn);
@@ -2411,15 +3045,6 @@ class LocalM3u8Proxy {
       //   提前并发备好 ⇒ mpv 逐段取时基本命中本地缓存。
       _primeHeadSegments();
     }
-    // 🔴🔴 2026-11-04（1.4.2 F1）：分片表刚就绪 ⇒ 补做此前挂起的
-    //   「起播落点段」预热（详情页首段预取）。
-    if (_pendingStartPositionMs != null && urls.isNotEmpty) {
-      final pendingStart = _pendingStartPositionMs!;
-      _pendingStartPositionMs = null;
-      primeStartSegments(
-        position: Duration(milliseconds: pendingStart),
-      );
-    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -2442,7 +3067,6 @@ class LocalM3u8Proxy {
   ///   落点窗口 = `[落点下标, 落点下标 + _kPrimeDepth]`，**含落点自身**
   ///   （落点正是 seek 的目标段，它此刻还躺在 CDN 上）。
   void primePrefetchAt(Duration position) {
-    IsolateWatchdog.markStage('代理:prime 落点入队');
     // ⚠️ 不受「连续预取」开关（`_prefetchEnabled`）约束：
     //   连续预取是「播放过程中提前多拉几段」，可由用户关闭；
     //   而起播预热是**起播定位/seek 的前置条件**（不预热就得干等 CDN 往返），
@@ -2472,9 +3096,7 @@ class LocalM3u8Proxy {
     for (var i = idx + 1; i <= idx + _kPrimeDepth; i++) {
       _enqueuePrimeIndex(i);
     }
-    // 🔴 2026-11-02：启动**延后**一个事件循环回合（见 [_primePumpScheduled]），
-    //   保证「把 open 命令发给原生」不被预热挡在前面。
-    _schedulePrimePump();
+    _pumpPrimeWorkers();
   }
 
   /// 🔴 2026-10-29：预热「建索引头部段」（0.._kIndexHeadSegments-1）。
@@ -2495,51 +3117,7 @@ class LocalM3u8Proxy {
     for (var i = 0; i < _kIndexHeadSegments; i++) {
       _enqueuePrimeIndex(i);
     }
-    // 🔴 2026-11-02：同样延后启动，避免预热挡在 native open 之前。
-    _schedulePrimePump();
-  }
-
-  /// 🔴🔴 2026-11-04（1.4.2 F1）：**立即**预热「起播关键段」。
-  ///
-  /// 包含两部分（都进预热队列）：
-  ///   ① **落点段**（续播目标段）—— 播放器起播要拉的就是它；
-  ///   ② **建索引头部段 0..N-1** —— 播放器从头部起拉以建立播放列表索引，
-  ///      这是**阻塞项**：索引没建成，seek / 起播定位根本发不出去。
-  ///
-  /// 【为什么要有这个入口】1.4.2 的「详情页首段预取」在**起播前若干秒**
-  ///   就把播放列表解析好了（代理已起、分片表已收集），
-  ///   此时把落点段与头部段预热掉 ⇒ 起播时首次请求直接命中本地缓存。
-  ///
-  /// [position]：续播落点（毫秒）。为空表示只预热头部段。
-  void primeStartSegments({Duration? position}) {
-    if (_segmentUrls.isEmpty) {
-      // 分片表未就绪 ⇒ 记下落点，待收集完成后补做（见 `_collectSegmentUrls`）。
-      if (position != null) _pendingStartPositionMs = position.inMilliseconds;
-      return;
-    }
-    if (position != null && _segmentStartMs.isNotEmpty) {
-      final idx = indexForPosition(_segmentStartMs, position.inMilliseconds);
-      if (idx >= 0) _enqueuePrimeIndex(idx, priority: true);
-    }
-    _primeHeadSegments(force: true);
-  }
-
-  /// 🔴 2026-11-02：把「启动预热 worker」排到**下一个事件循环回合**。
-  ///
-  /// 目的：让调用方（mpv 后端的 `open()`）先把 native 命令发出去。
-  /// 在 Android 上 Dart UI isolate 与 platform 线程同线程，只要 UI isolate
-  /// 还在忙，原生就拿不到 `open`（TV 版 mpv 起播卡死的直接症状）。
-  void _schedulePrimePump() {
-    if (_primePumpScheduled) return;
-    _primePumpScheduled = true;
-    // 🔴 2026-11-08：原为 scheduleMicrotask（仍在同一 tick 内跑）⇒ 预热 worker
-    //   会抢在「把 open 命令发给原生」之前执行。Android 上 UI isolate 与平台
-    //   线程同线程，预热（哪怕是后台 isolate 下载）的调度开销会挡住 open，
-    //   进而演变成起播卡死。改为 Timer.run ⇒ 真正让出一次事件循环。
-    Timer.run(() {
-      _primePumpScheduled = false;
-      _pumpPrimeWorkers();
-    });
+    _pumpPrimeWorkers();
   }
 
   /// 把指定下标的分片加入预热队列（去重）。
@@ -2571,34 +3149,74 @@ class LocalM3u8Proxy {
 
   /// 启动预热 worker（最多 [_kPrefetchConcurrency] 路并发）。
   void _pumpPrimeWorkers() {
-    IsolateWatchdog.markStage('代理:prime 下载');
+    // 🔴 2026-11-09：改为「**定时轮询**」式预热泵，不再递归/微任务补拉。
+    //
+    // 【为什么要改】原实现是 `_primeWorker` 结束后在 finally 里同步
+    //   `_pumpPrimeWorkers()` 再 `unawaited(_primeWorker())` ⇒ 形成
+    //   「Future 完成 → 回调 → 再 pump → 再完成」的**同步递归链**。
+    //   真机（创维 BA001）实测该链会无限重复：起播定位时若落点段迟迟拿不到，
+    //   播放器会不停重试、代理不停补队列，prime 泵就变成永不停止的忙循环
+    //   （实测 1.5 秒内跑了 151 万次），把主 isolate 的 CPU 打到 100%，
+    //   连 1 秒一次的 Timer 都被饿死 ⇒ UI 冻结 + ANR + 进程被杀。
+    //   ANR 栈符号化完全吻合：`_pumpPrimeWorkers → primePrefetchAt →
+    //   MpvBackend.open → dart:async Future 传播链无限重复`。
+    //
+    // 【现在的做法】用一个 200ms 的定时器统一调度：
+    //   · 不再有递归/微任务链 ⇒ 主 isolate 永远有喘息机会；
+    //   · worker 结束不再自己补拉 ⇒ 不会自激；
+    //   · 队列长度有上限 ⇒ 播放器疯狂重试也撑不爆内存与带宽。
+    _primePumpTimer ??= Timer.periodic(
+      const Duration(milliseconds: 200),
+      (_) => _primePumpTick(),
+    );
+    _primePumpTick();
+  }
+
+  /// 预热泵的一次调度：按当前并发上限补 worker（不做递归）。
+  void _primePumpTick() {
     if (_closing) return;
-    // 🔴 2026-11-02：预热总时限（见 [_kPrimeDeadlineMs]）——超时直接收手，
-    //   播放器照常回源（预热只是加速，不是播放的前提）。
-    final started = _primeStartedAtMs;
-    if (started != null &&
-        DateTime.now().millisecondsSinceEpoch - started > _kPrimeDeadlineMs) {
-      if (_primeQueue.isNotEmpty) {
-        _log('Prime: 超过 ${_kPrimeDeadlineMs ~/ 1000}s 预热时限，放弃剩余队列');
-        _primeQueue.clear();
-      }
-      return;
+    if (_primeQueue.isEmpty) return;
+    if (_primeQueue.length > _kPrimeQueueMax) {
+      // 队列过长（播放器在疯狂重试）⇒ 只保留关键路径与队首若干项，
+      // 避免把带宽/内存全耗在无意义的重复请求上。
+      final keep = _primeQueue.take(_kPrimeQueueMax).toList();
+      _primeQueue
+        ..clear()
+        ..addAll(keep);
     }
-    _primeStartedAtMs ??= DateTime.now().millisecondsSinceEpoch;
-    // 关键路径项在队时，多放 [_kPrimePriorityBonus] 路 worker 出去，
-    // 让它立刻与已在途的建索引段**并行**下载，而不是排队等它们腾位置。
     final limit = _kPrefetchConcurrency +
         (_primePriority.isNotEmpty ? _kPrimePriorityBonus : 0);
-    while (_primeWorkers < limit && _primeQueue.isNotEmpty) {
-      _primeWorkers++;
+    // 🔴 2026-11-09：按**快照占位**的方式一次拉满并发。
+    //   先把要启动的 worker 数一次性占好（_primeWorkers += n），再逐个启动；
+    //   这样 while 的推进**不依赖 worker 是否已结束** ⇒ 即使回源立即失败、
+    //   worker 同步结束并归还计数，也不会在本轮内被反复拉起（自激）。
+    //   并发度得以保持（预热速度不被牺牲 ⇒ 播放不卡）。
+    final need = limit - _primeWorkers;
+    if (need <= 0) return;
+    final toStart = need < _primeQueue.length ? need : _primeQueue.length;
+    if (toStart <= 0) return;
+    _primeWorkers += toStart;
+    for (var i = 0; i < toStart; i++) {
       unawaited(_primeWorker());
     }
   }
 
+  Timer? _primePumpTimer;
+
   /// 单个预热 worker：串行消费预热队列。
   Future<void> _primeWorker() async {
+    var iterations = 0;
     try {
       while (_primeQueue.isNotEmpty) {
+        // 🔴 2026-11-09：单 worker 迭代上限。播放器在拿不到落点段时会不停重试，
+        //   代理的预取队列随之不断补充；若 worker 在队列非空时无限循环，就会
+        //   把主 isolate 的 CPU 吃满（真机实测 1.5 秒 151 万次 ⇒ UI 冻结 + ANR）。
+        //   到达上限就退出本轮，剩余任务交给 200ms 的定时泵继续调度。
+        if (++iterations > _kPrimeWorkerMaxIterations) {
+          _log('Prime: 单 worker 迭代达上限（$_kPrimeWorkerMaxIterations），'
+              '交回定时泵调度');
+          break;
+        }
         if (_closing) {
           _primeQueue.clear();
           break;
@@ -2616,71 +3234,118 @@ class LocalM3u8Proxy {
         final url = _primeQueue.removeAt(0);
         _primePriority.remove(url);
         if (_primeCache.containsKey(url)) continue;
-        await _primeOne(url);
+
+        // 🔴 2026-11-09：**落点段与头部段必须并行**下载。
+        //   队列顺序是：落点段（插队到队首）→ 头部段 1..N → 落点窗口其余段。
+        //   若把落点段单独成批，就会变成「先下完落点段，才开始下头部段」的
+        //   **串行**，起播要多等一个来回（实测起播变慢），而且预热跟不上播放 ⇒
+        //   画面出现方块感。这里统一按批取（批内并行），落点段仍在批内最前。
+        final batch = <String>[url];
+        while (batch.length < _kPrimeBatchSize && _primeQueue.isNotEmpty) {
+          final next = _primeQueue.removeAt(0);
+          _primePriority.remove(next);
+          if (_primeCache.containsKey(next)) continue;
+          batch.add(next);
+        }
+
+        // 🔴 2026-11-09：登记在途 Future（播放器若此时来要同一段，会**等它**
+        //   而不是重复下载）——语义与原来逐段下载完全一致。
+        final completers = <String, Completer<Uint8List?>>{};
+        for (final u in batch) {
+          final c = Completer<Uint8List?>();
+          completers[u] = c;
+          _primeInflight[u] = c.future;
+        }
+
+        // 🔴 2026-11-09：下载在**常驻下载器 Isolate** 里做（主 isolate 不碰 TLS）。
+        //
+        // 🔴🔴 2026-11-14：批内**真正并发**下载（此前是串行 `await`，
+        //   与上方注释「批内并行」不符 ⇒ 4 段串行 = 4 个 RTT）。
+        //
+        //   Windows 真机日志 2026-11-14（mpv 后端）：
+        //     11:24:48 proxySegment request: .../YjBimTGI.ts
+        //     11:24:48 proxySegment request: .../YNPeADln.ts
+        //     11:24:50 proxySegment request: .../53CA5gNw.ts   ← 隔了 2 秒
+        //   串行 ⇒ 落点窗口要 4 个 RTT 才能备齐，起播被拖住。
+        final bytes = <String, Uint8List>{};
+        var failed = false;
+        final results = await Future.wait(batch.map(_downloadSegmentBytes));
+        for (var i = 0; i < batch.length; i++) {
+          final body = results[i];
+          if (body != null) {
+            bytes[batch[i]] = body;
+          } else {
+            failed = true;
+          }
+        }
+        if (failed) {
+          // 本轮下载失败 ⇒ 退避一小会儿再退出（**必须让出事件循环**：
+          // 否则 worker 会在同一个同步栈里跑完并归还计数，被泵的 while 反复拉起，
+          // 形成自激忙循环）。
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          break;
+        }
+
+        for (final u in batch) {
+          final body = bytes[u];
+          if (body != null) {
+            if (_primeBytes + body.length > _kMaxPrefetchCacheBytes) {
+              _log('Prime: 缓存达 50MB 上限，放弃预热 $u');
+            } else {
+              _primeCache[u] = body;
+              _primeBytes += body.length;
+              // 🔴 2026-11-21：该分片已在本地就绪 ⇒ 计入缓存条右端。
+              {
+                final readyIdx = _segmentUrls.indexOf(u);
+                if (readyIdx >= 0) _noteSegmentReady(readyIdx);
+              }
+              _log('Prime: 预热就绪 ${body.length} bytes $u');
+            }
+          }
+          final c = completers[u];
+          if (c != null && !c.isCompleted) c.complete(body);
+          _primeInflight.remove(u);
+        }
       }
     } finally {
       _primeWorkers--;
-      // 队列里可能还有新项（seek 又来了）⇒ 补拉 worker。
-      if (_primeQueue.isNotEmpty) _schedulePrimePump();
-    }
-  }
-
-  /// 预热单个分片：回源 CDN 下载**原始字节**并缓存。
-  ///
-  /// 加密源缓存的是**密文**（出口的解密分支照常解密，行为零差异）；
-  /// 明文源缓存的是**明文**（出口的 PTS 归一化照常施加）。
-  Future<void> _primeOne(String cdnUrl) async {
-    try {
-      // 登记在途 Future：播放器若此时来要同一段，会**等它**而不是重复下载。
-      final fut = _downloadSegmentBytes(cdnUrl);
-      _primeInflight[cdnUrl] = fut;
-      final body = await fut;
-      if (body == null) return;
-      if (_primeBytes + body.length > _kMaxPrefetchCacheBytes) {
-        _log('Prime: 缓存达 50MB 上限，放弃预热 $cdnUrl');
-        return;
+      // 🔴 2026-11-09：队列里可能还有新项（seek 又来了）⇒ 补拉 worker。
+      //   **必须异步补拉**：同步 `unawaited(_primeWorker())` 会形成
+      //   「Future 完成 → 回调 → 再 pump → 再完成」的同步递归链，
+      //   真机（BA001）实测该链会无限重复，把主 isolate 的 CPU 打到 100%
+      //   （ANR 栈符号化：_pumpPrimeWorkers → primePrefetchAt → MpvBackend.open
+      //   → dart:async 的 Future 传播链无限重复）。
+      //   改为「下一轮事件循环再补拉」：断开同步递归，同时不丢任务。
+      // 补拉交给 [_primePumpTimer]（定时轮询），**不要**在这里递归/微任务补拉。
+      if (_primeQueue.isNotEmpty && !_closing) {
+        _primePumpTimer ??= Timer.periodic(
+          const Duration(milliseconds: 200),
+          (_) => _primePumpTick(),
+        );
       }
-      _primeCache[cdnUrl] = body;
-      _primeBytes += body.length;
-      _log('Prime: 预热就绪 ${body.length} bytes $cdnUrl');
-    } catch (e) {
-      _log('Prime: 预热异常 $cdnUrl: $e');
-    } finally {
-      _primeInflight.remove(cdnUrl);
     }
   }
 
   /// 回源下载单个分片的原始字节（失败返回 null）。
   Future<Uint8List?> _downloadSegmentBytes(String cdnUrl) async {
-    final headers = _segmentRequestHeaders(cdnUrl);
-    // 🔴 2026-11-02：优先走**后台 isolate** 下载（见 [PrimeDownloader]）。
-    //   UI isolate（= Android 主线程）绝不能再碰 socket / gzip 解压 / 字节搬运，
-    //   否则会把「open（loadfile）」的原生通道堵死 ⇒ TV 版 mpv 起播卡死。
     try {
-      final bytes = await PrimeDownloader.instance.download(cdnUrl, headers);
-      if (bytes == null) {
-        _log('Prime: 预热失败（后台 isolate） $cdnUrl');
-      }
-      return bytes;
-    } on PrimeDownloaderUnavailable catch (e) {
-      // isolate 不可用 ⇒ 回落旧路径（同 isolate 下载），宁可慢也不能不播。
-      _log('Prime: 后台下载不可用，回落同 isolate 下载（$e）');
-    } catch (e) {
-      _log('Prime: 后台下载异常 $cdnUrl: $e');
-      return null;
-    }
-    try {
-      final client = _client ?? http.Client();
-      final resp = await client
-          .get(Uri.parse(cdnUrl), headers: headers)
-          .timeout(const Duration(seconds: 30));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        _log('Prime: 预热失败 status=${resp.statusCode} $cdnUrl');
+      final headers = _segmentRequestHeaders(cdnUrl);
+      // 🔴 2026-11-09：回源改走常驻下载器 Isolate（主 isolate 不碰 TLS 握手）。
+      final resp = await SegmentFetcher.instance.fetchResponse(cdnUrl, headers);
+      if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
+        _log('Prime: 预热失败 status=${resp?.statusCode} $cdnUrl');
         return null;
       }
-      return resp.bodyBytes;
+      // 🔴 2026-12-03：与 `proxySegment` 回源分支一致，剥掉伪装容器前缀，
+      //   保证预热缓存里存的也是纯 TS（否则预热命中的分片仍会让 mpv 判成 png）。
+      final body = stripDisguisedContainerPrefix(resp.body);
+      if (body.length != resp.body.length) {
+        _log('Prime: 剥掉伪装容器前缀 ${resp.body.length} → ${body.length} bytes $cdnUrl');
+      }
+      return body;
     } catch (e) {
       _log('Prime: 预热异常 $cdnUrl: $e');
+      debugPrint('[Prime] 回源失败 $cdnUrl: $e');
       return null;
     }
   }
@@ -2688,6 +3353,13 @@ class LocalM3u8Proxy {
   /// 🔴 2026-10-29：取该分片的「已预热字节」——已缓存则直接给；
   /// 正在下载则**等它下完**复用同一份；都没有则返回 null（调用方自己回源）。
   Future<Uint8List?> _awaitPrimedSegment(String targetUrl) async {
+    // 🔴 2026-11-09：先查**详情页首段预取**缓存（独立于会话，不被
+    //   setPlaylist 的换源清理连带清掉）⇒ 点播放时第一个分片直接命中。
+    final detailCached = DetailSegmentCache.instance.get(targetUrl);
+    if (detailCached != null) {
+      _log('Prime: 命中详情页首段预热 ${detailCached.length} bytes $targetUrl');
+      return detailCached;
+    }
     final cached = _primeCache[targetUrl];
     if (cached != null) return cached;
     final inflight = _primeInflight[targetUrl];
@@ -2737,12 +3409,53 @@ class LocalM3u8Proxy {
     _prefetchTotalBytes += body.length;
   }
 
+  /// 🔴🔴 2026-11-14：预取窗口的**锚点下标**（= 播放器最近一次请求的分片下标）。
+  ///
+  /// 【为什么必须用锚点而不是「刚服务完的那段」】
+  ///   播放器（尤其是 VLC）起播时会先请求**列表头部**的那一段（建索引/探测用），
+  ///   随后才跳到真正的播放位置。若窗口跟着「刚服务完的那段」走，
+  ///   预取就会把带宽浪费在**头部 8 段**上（播放器根本不会播它们），
+  ///   而真正要播的那一段无人预取 ⇒ 每段都回源 ⇒ 缓冲恒为 0。
+  ///
+  ///   Windows 真机日志 2026-11-14（VLC 后端，续播 750 秒处）：
+  ///     20:39:32 proxySegment request: .../YjBimTGI.ts   ← 头部段（建索引）
+  ///     20:39:34 proxySegment request: .../2GMrA3Vn.ts   ← 真正的落点
+  ///     20:39:36 Prefetch: 命中并缓存 .../YNPeADln.ts    ← 预取全在头部！
+  ///       ...（连续 8 段都是头部段，播放器一段都不会播）
+  ///     20:39:53 Prefetch: 命中并缓存 .../evZ7aeUG.ts    ← 终于追到落点，但晚了 16 秒
+  ///
+  ///   ⇒ 窗口锚点改为「**已请求过的最大下标**」，并在锚点跳变时清掉
+  ///     队列里已作废的旧段。
+  int _prefetchAnchorIndex = -1;
+
+  /// 🔴🔴 2026-11-14：预取的**并发路数**（原先是 1 路串行）。
+  ///
+  /// 【为什么必须并发】
+  ///   该 CDN 单连接只有 164~240 KB/s，一段 1080P 分片约 400KB ⇒ **2~3 秒**。
+  ///   串行预取的推进速度 = 1 段/2~3 秒，而播放器的消耗速度是 1 段/1.7 秒
+  ///   ⇒ 预取**永远落后**于播放器 ⇒ 播放器每次请求都回源 ⇒ 无缓冲。
+  ///
+  ///   3 路并发（实测 6 路 = 754 KB/s）可让预取跑到播放器前面，
+  ///   播放器的请求直接命中本地缓存（毫秒级）。
+  ///   留 1 条连接给播放器（SegmentFetcher 共 4 条），避免预取把播放器饿死。
+  static const int _kPrefetchLanes = 3;
+
+  /// 🔴🔴 2026-11-14：预取窗口深度（锚点之后预取多少段）。
+  ///
+  /// 原为 8（配合 1 路串行 = 8×3 秒 = 24 秒的滞后量）。
+  /// 改为 3 路并发后，窗口深度决定「预取跑在播放器前面多远」；
+  /// 12 段 × 1.7 秒 ≈ 20 秒播放余量，足够吸收 CDN 抖动。
+  static const int _kPrefetchWindowDepth = 12;
+
+  /// 当前正在跑的预取 worker 数。
+  int _prefetchWorkers = 0;
+
   /// 定位当前分片下标，把后续 N 个分片入队预取。
   ///
   /// 时序：`_proxySegment` 在「真实拿到当前分片」后调用本函数，
   /// 由它定位当前分片在 `_segmentUrls` 中的下标，把后续 N 个入队，
-  /// 单线程串行消费队列（`_drainPrefetchQueue`，带 `_prefetchRunning` 标志位
-  /// 防重入），避免并发无上限拖垮带宽。
+  /// 由 [_kPrefetchLanes] 个 worker **并发**消费队列
+  /// （避免并发无上限拖垮带宽）。
   void _schedulePrefetch(String currentProxyUrl) {
     if (!_prefetchEnabled) return;
     if (_segmentUrls.isEmpty) {
@@ -2760,7 +3473,49 @@ class LocalM3u8Proxy {
     }
     final idx = _segmentUrls.indexOf(currentProxyUrl);
     if (idx < 0) return; // 不在列表里的（如已重写变体行）不预取
-    for (var i = idx + 1; i <= idx + _kMaxPrefetchCount && i < _segmentUrls.length; i++) {
+
+    // 🔴🔴 2026-11-14：锚点 = **已请求过的最大下标**。
+    //   播放器起播时先请求头部段（建索引），若窗口跟着它走 ⇒ 预取全下在
+    //   头部，播放器真正的落点无人预取（详见 _prefetchAnchorIndex 注释）。
+    //
+    // 🔴🔴🔴 2026-11-21 修正（**快退后卡死 29 秒的根因**）：
+    //
+    //   原写法 `anchor = max(idx, _prefetchAnchorIndex)` 是**单向棘轮** ——
+    //   只增不减。快进时正确，但**快退时锚点卡在旧的高位不动**：
+    //   预取继续往后下 #143~#154，而播放器要的是 #128~#135
+    //   ⇒ 预取全部错位，播放器每段都得自己回源，单段 5 秒。
+    //
+    //   掌机真机日志（Bazzite 2026-11-21 22:23:07，从 512s 快退到 493s）：
+    //     22:23:07  seek 请求 target=493476ms
+    //     22:23:07  seek 落地耗时=3ms              ← 假信号（time-pos 立即跳）
+    //     22:23:07  populate 频率 23.9 fps（累计 220 次）
+    //     22:23:36  populate 频率 0.1 fps（累计 224 次）  ← 29 秒只出 4 帧
+    //   且 22:23:07~22:23:36 期间 `Prefetch:` 全是**锚点之后**的段，
+    //   播放器实际请求的段一个都没预取到。
+    //
+    //   修法：**双向跟随** —— 只要 idx 与当前锚点相距超过一个窗口，
+    //   就把锚点重置到 idx（无论前后）。小幅抖动（≤窗口）仍保留
+    //   「不后退」的语义，避免播放器顺序请求时反复重排窗口。
+    const int kAnchorFollowGap = _kPrefetchWindowDepth;
+    final int rawAnchor = _prefetchAnchorIndex;
+    final bool needFollow = rawAnchor < 0 || (idx - rawAnchor).abs() > kAnchorFollowGap;
+    final int anchor = needFollow ? idx : rawAnchor;
+    // 队列作废判据：锚点发生**任何**方向的大幅跳变（前跳或后跳）都要丢旧队列，
+    // 否则快退时旧的前向队列会继续占满下载连接。
+    final bool jumped = rawAnchor >= 0 && (anchor - rawAnchor).abs() > kAnchorFollowGap;
+    _prefetchAnchorIndex = anchor;
+
+    if (jumped) {
+      // 锚点大幅跳变（起播定位/快进/快退）⇒ 队列里旧的段全部作废，
+      // 否则它们会占满下载连接、把带宽浪费在播放器不会播的段上。
+      _prefetchQueue.clear();
+      _log('Prefetch: 锚点跳变 $idx（$rawAnchor → $anchor，'
+          '${anchor < rawAnchor ? "快退" : "快进"}），丢弃旧队列');
+    }
+
+    for (var i = anchor + 1;
+        i <= anchor + _kPrefetchWindowDepth && i < _segmentUrls.length;
+        i++) {
       final url = _segmentUrls[i];
       if (_prefetchCache.containsKey(url) || _prefetchQueue.contains(url)) continue;
       _prefetchQueue.add(url);
@@ -2768,14 +3523,16 @@ class LocalM3u8Proxy {
     _runPrefetchQueue();
   }
 
-  /// 串行消费预取队列（带重入标志）。
+  /// 启动预取 worker（最多 [_kPrefetchLanes] 路并发）。
   void _runPrefetchQueue() {
-    if (_prefetchRunning) return;
-    _prefetchRunning = true;
-    _drainPrefetchQueue();
+    while (_prefetchWorkers < _kPrefetchLanes && _prefetchQueue.isNotEmpty) {
+      _prefetchWorkers++;
+      unawaited(_prefetchWorker());
+    }
   }
 
-  Future<void> _drainPrefetchQueue() async {
+  /// 单个预取 worker：串行消费预取队列。
+  Future<void> _prefetchWorker() async {
     try {
       while (_prefetchQueue.isNotEmpty) {
         if (!_prefetchEnabled || _closing) {
@@ -2797,21 +3554,33 @@ class LocalM3u8Proxy {
         await _prefetchOne(proxyUrl);
       }
     } finally {
-      _prefetchRunning = false;
+      _prefetchWorkers--;
     }
   }
 
   /// 预取单个分片：`cdnUrl` 为 CDN 原始 URL（`_schedulePrefetch` 入队的即为
   /// 解码后的原始 URL），整段下载后以同一 URL 为 key 存入缓存。
   Future<void> _prefetchOne(String cdnUrl) async {
+    final completer = Completer<Uint8List?>();
     try {
       final headers = _segmentRequestHeaders(cdnUrl);
-      final client = _client ?? http.Client();
-      final streamed = await client
-          .get(Uri.parse(cdnUrl), headers: headers)
-          .timeout(const Duration(seconds: 30));
-      if (streamed.statusCode >= 200 && streamed.statusCode < 300) {
-        final body = streamed.bodyBytes;
+      // 🔴🔴 2026-11-14：预取回源也搬进**后台下载器 Isolate**。
+      //   此前用主 isolate 的 `http.Client` 直连 HTTPS ⇒ TLS 握手同步阻塞
+      //   主 isolate，而本地代理的 HttpServer 也在主 isolate ⇒
+      //   预取进行时播放器要分片，代理响应会被拖到握手结束。
+      _prefetchInflight[cdnUrl] = completer.future;
+      final resp = await SegmentFetcher.instance.fetchResponse(cdnUrl, headers);
+      if (resp != null &&
+          resp.statusCode >= 200 &&
+          resp.statusCode < 300) {
+        // 🔴 2026-12-03：剥掉伪装容器前缀（PNG/JPEG 头 + TS 负载）。
+        //   预取缓存存的必须是纯 TS —— 否则命中预取的分片会被 mpv 判成 png
+        //   （详见 `stripDisguisedContainerPrefix` 的说明）。
+        final body = stripDisguisedContainerPrefix(resp.body);
+        if (body.length != resp.body.length) {
+          _log('Prefetch: 剥掉伪装容器前缀 ${resp.body.length} → '
+              '${body.length} bytes $cdnUrl');
+        }
         // 🔴🔴 2026-10-15 修复「开启预取后进度条乱跳」：delta 必须**在这里**写入。
         //
         // 原缺陷：`_prefetchDelta` 只在直连回源分支（L828）写入，而预取是
@@ -2840,38 +3609,26 @@ class LocalM3u8Proxy {
           }
         }
         _storePrefetched(cdnUrl, body);
+        // 🔴 2026-11-21：该分片已在本地就绪 ⇒ 计入缓存条右端。
+        {
+          final readyIdx = _segmentUrls.indexOf(cdnUrl);
+          if (readyIdx >= 0) _noteSegmentReady(readyIdx);
+        }
         _prefetchFailCount = 0; // 成功即重置连续失败计数
         _log('Prefetch: 命中并缓存 $cdnUrl (${body.length} bytes)');
+        if (!completer.isCompleted) completer.complete(body);
       } else {
         _prefetchFailCount++;
-        _log('Prefetch: 预取失败 status=${streamed.statusCode} '
+        _log('Prefetch: 预取失败 status=${resp?.statusCode} '
             '($_prefetchFailCount/$_kMaxPrefetchFailures) $cdnUrl');
+        if (!completer.isCompleted) completer.complete(null);
       }
     } catch (e) {
       _prefetchFailCount++;
       _log('Prefetch: 预取异常 ($_prefetchFailCount/$_kMaxPrefetchFailures) $cdnUrl: $e');
+    } finally {
+      _prefetchInflight.remove(cdnUrl);
     }
-  }
-
-  /// 🔴 2026-11-04（1.4.2 三轮）：把**平移结果**写入 [_prefetchShifted]（带 LRU 淘汰）。
-  ///
-  /// 【为什么单独一份表】原字节在 [_prefetchCache]，是**跨后端可复用**的资产
-  ///   （原始 CDN 密文字节，与后端无关）；平移结果与后端/源绑定，
-  ///   只能在本代次内复用 ⇒ 不能覆盖原表。
-  void _storeShifted(String proxyUrl, Uint8List shifted) {
-    if (_prefetchShifted.containsKey(proxyUrl)) return;
-    while (_prefetchShiftedTotalBytes + shifted.length >
-            _kMaxPrefetchShiftedBytes &&
-        _prefetchShifted.isNotEmpty) {
-      final oldest = _prefetchShifted.keys.first;
-      final removed = _prefetchShifted.remove(oldest);
-      if (removed != null) _prefetchShiftedTotalBytes -= removed.length;
-    }
-    if (_prefetchShiftedTotalBytes + shifted.length > _kMaxPrefetchShiftedBytes) {
-      return; // 放不下就不缓存（下次重算，功能不受影响）
-    }
-    _prefetchShifted[proxyUrl] = shifted;
-    _prefetchShiftedTotalBytes += shifted.length;
   }
 
   /// 预取缓存命中时，按请求 Range 切片返回（无 Range 则整段返回）。
@@ -2881,40 +3638,20 @@ class LocalM3u8Proxy {
   /// （与 `_proxySegment` 直连路径一致）。若 delta 为 0 或自校验不通过则原样返回。
   /// 移植适配：鸿蒙侧判 `kPtsNormalizeObserveOnly`（常量，false=启用），
   /// 主工程对应运行时开关 `_ptsNormalize`（true=启用），语义等价。
-  Future<bool> _servePrefetched(HttpRequest request, String proxyUrl) async {
+  bool _servePrefetched(HttpRequest request, String proxyUrl) {
     if (!_prefetchEnabled) return false;
     final cached = _prefetchCache[proxyUrl];
     if (cached == null) return false;
     var body = cached;
     final delta = _prefetchDelta[proxyUrl] ?? 0;
     if (delta != 0 && _ptsNormalize) {
-      // 🔴🔴🔴 2026-11-04（1.4.2 三轮）：**平移结果按分片缓存**，只算一次。
-      //
-      // 【为什么】播放器对同一分片会发**多次 Range 请求**
-      //   （真机实测 40 个唯一分片被请求 260 次，平均 6.5 次/分片）
-      //   ⇒ 原实现每次都重算「平移 + 自校验」⇒ 每分片重复扫描 ~2.4MB
-      //   ⇒ 主 isolate 周期性被占 ⇒ Flutter 取纹理缓冲失败（40601000）
-      //   ⇒ **规律性卡顿**。
-      //
-      // 【命中路径】直接复用已平移字节，**零 CPU、零 isolate 调用**。
-      final shiftedCached = _prefetchShifted[proxyUrl];
-      if (shiftedCached != null) {
-        body = shiftedCached;
-      } else {
-        // 平移 + 自校验**整体**放后台 isolate。
-        // [verifyPtsShift] 内部**又同步调了两次 [firstPesPtsMs]**
-        //   （各扫一遍整段 376KB）⇒ 每次取分片，主 isolate 同步扫描 ~750KB
-        //   ⇒ 足以挤掉渲染帧提交（鸿蒙真机 hilog 2026-11-04 22:13~22:16
-        //     实锤 565 次 40601000，两个播放器都卡 ⇒ 根因在共用代理层）。
-        final shifted = await _shiftPtsChecked(body, delta);
-        // `_shiftPtsChecked` 内部已做自校验：不通过时**原样返回** body，
-        // 并已打出失败日志 ⇒ 这里无需重复校验。
+      final shifted = normalizeTsPts(body, delta);
+      final chk = verifyPtsShift(body, shifted, delta, videoOnly: true);
+      if (chk.ok) {
         body = shifted;
-        // 缓存平移结果（自校验通过的才缓存 ⇒ `_shiftPtsChecked` 返回值
-        // 与 body 不同时说明平移成功）。
-        if (!identical(shifted, body) && shifted.length == body.length) {
-          _storeShifted(proxyUrl, shifted);
-        }
+      } else {
+        _log('Prefetch: PTS 平移自校验失败，回退原始字节 '
+            '(${chk.reason} before=${chk.beforeMs} after=${chk.afterMs}) $proxyUrl');
       }
     }
     final out = request.response;

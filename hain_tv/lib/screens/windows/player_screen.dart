@@ -27,6 +27,7 @@ import 'package:hain_tv/platform/device_utils.dart';
 import 'package:hain_tv/platform/desktop_fullscreen_mixin.dart';
 import 'package:hain_tv/platform/windows_window_utils.dart';
 import 'package:hain_tv/utils/app_logger.dart';
+import 'package:hain_tv/utils/windows_logger.dart';
 import 'package:hain_tv/widgets/tv/focusable.dart';
 
 class WindowsPlayerScreen extends StatefulWidget {
@@ -49,6 +50,7 @@ class WindowsPlayerScreen extends StatefulWidget {
     this.initialPositionMs = 0,
   });
 
+
   @override
   State<WindowsPlayerScreen> createState() => _WindowsPlayerScreenState();
 }
@@ -62,6 +64,16 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
   // 导致播放源被重置到列表首位。
   String? _initialSourceKey;
   VideoPlayerBackend? _backend;
+
+  /// 🔴🔴🔴 2026-11-16：**被停放的旧后端**（切播放器后端时用）。
+  ///
+  /// 切换后端时**不释放**旧后端（原生释放会在平台线程阻塞十几秒 ⇒ 界面假死，
+  /// 详见 [_stopSaveAndReleaseBackend] 的 deferNativeDispose 说明），而是停放在
+  /// 这里，等离开播放页时统一释放。
+  ///
+  /// 上限 3 个：正常用户最多来回切几次；超出时丢弃最旧的（它已被新实例取代，
+  /// mpv 壳侧靠代际机制保证不会误关新实例）。
+  final List<VideoPlayerBackend> _parkedBackends = <VideoPlayerBackend>[];
 
   /// 桌面 mpv 的 Flutter 外部纹理 id（原生经事件通道回传）。
   /// 非空时用 `Texture(textureId)` 叠加出画，见 [_buildVideoLayer]。
@@ -82,6 +94,19 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
 
   void _startTextureWarmup() {
     _textureWarmupTimer?.cancel();
+    _textureWarmupTimer = null;
+    // 🔴🔴 2026-11-21：**纹理预热只对 mpv 后端有意义**。
+    //
+    //   这套「每 80ms 强制 setState + 换 Key 逼 raster 线程采样外部纹理」
+    //   的机制是给 **mpv 的 D3D11 外部纹理**用的（mpv 首帧不 populate ⇒ 黑屏）。
+    //   VLC 走的是**软件纹理**（libvlc 回调 RGBA 到内存），由 libvlc 自己的
+    //   vout 线程持续产帧，根本不需要催 populate。
+    //   此前切到 VLC 也会空跑这 8 秒（每 80ms 一次 setState ⇒ 持续重建部件树），
+    //   白白占用主 isolate，正是「切换到 VLC 时界面发木」的一部分原因。
+    if (_currentPlayerBackend != PlayerBackendType.mpv) {
+      debugPrint('[MPV-DIAG] 跳过起播纹理预热（非 mpv 后端）');
+      return;
+    }
     debugPrint('[MPV-DIAG] 起播纹理预热开始：主动驱动重绘，催促首次 populate');
     _textureWarmupTimer = Timer.periodic(const Duration(milliseconds: 80), (t) {
       if (!mounted) {
@@ -176,11 +201,56 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   Duration _buffered = Duration.zero;
+
   bool _initialized = false;
   String? _error;
   bool _switchingSource = false;
   late PlayerBackendType _currentPlayerBackend;
-  BoxFit _videoFit = BoxFit.contain;
+
+  /// 🔴🔴🔴 2026-11-17：**按后端分别记忆画面比例**（此前是全局一个值）。
+  ///
+  /// 【为什么必须分后端】
+  ///   用户实测反馈：「**mpv 播放器并没有两侧黑边，只有 vlc 播放时才会有**」。
+  ///   ⇒ 两条路径的适配位置不同，黑边只出现在 VLC 一侧：
+  ///     · mpv ：原生把画面渲染进 **控件尺寸**的 FBO（原生日志「渲染尺寸
+  ///             1582x853（来源 view）」），Flutter 侧是**裸 Texture 铺满**
+  ///             （无 FittedBox）⇒ mpv 路径的画面**天然占满整个窗口**；
+  ///     · VLC ：libvlc 的纹理是**源帧尺寸**（真机日志「视频尺寸=1920x1090
+  ///             宽高比=1.761」），Dart 侧 `vlc_player` 再用
+  ///             `FittedBox(contain)` 把它塞进控件（1582x853，比例 1.854）
+  ///             ⇒ 比例不等 ⇒ **左右各留一条黑边**（每边 ≈ 32 逻辑像素）。
+  ///   ⇒ 黑边是 **Dart 侧二次适配**造成的，不是 libvlc、也不是 monitor-par。
+  ///
+  /// 【本轮处置（2026-11-21 用户复核后调整）】
+  ///   用户反馈：「**去除黑边并不是简单的把默认改为"填充"**；如果本身去除不了
+  ///   就保持"原始比例"」。
+  ///   ⇒ 上一轮把 VLC 默认改成 `cover`（靠裁切掩盖黑边）**撤回**：
+  ///     · `cover` 会把 16:9 内容在宽窗口里**裁掉上下 ~2.6%**（画面被放大、
+  ///       构图被切），属于「用裁切换无黑边」，不是真去黑边；
+  ///     · 两侧黑边的**几何成因**是「窗口比例 ≠ 片源 DAR」：片源显示宽高比
+  ///       1.761（libvlc 上报的 1920x1090，已含 SAR 修正），而窗口视频区更宽
+  ///       ⇒ 想既不裁切也不拉伸地铺满，在数学上**不可能**（除非窗口形状恰好
+  ///       等于片源比例）。
+  ///   ⇒ 现在**两个后端统一为 contain（原始比例）**：同一片源、同一视频区，
+  ///     mpv 与 VLC 的 letterbox 几何完全一致（上轮已修掉旧 FittedBox
+  ///     「自身收缩到子控件比例」的缺陷），VLC 不再比 mpv 多出黑边。
+  ///   「填充/拉伸」仍保留在「画面比例」按钮上供用户**主动**选择。
+  ///   用户在「画面比例」按钮上的选择按后端分别记忆，切换后端不会互相污染。
+  BoxFit _mpvFit = BoxFit.contain;
+  BoxFit _vlcFit = BoxFit.contain;
+
+  /// 当前生效的画面比例（按后端取值）。
+  BoxFit get _videoFit =>
+      _currentPlayerBackend == PlayerBackendType.vlc ? _vlcFit : _mpvFit;
+
+  /// 写入当前后端对应的比例档位（供「画面比例」按钮循环切换）。
+  void _setVideoFit(BoxFit value) {
+    if (_currentPlayerBackend == PlayerBackendType.vlc) {
+      _vlcFit = value;
+    } else {
+      _mpvFit = value;
+    }
+  }
   double _playbackSpeed = 1.0;
 
   // 快进/快退手势标识
@@ -433,6 +503,10 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
         _error = null;
         _initialized = true;
       });
+    }
+    // 起播窗口结束（时长已到 ⇒ 首帧/媒体已就绪）：让后台测速恢复常规档位。
+    if (duration.inMilliseconds > 1000) {
+      PlaybackActivity.instance.reportStarting(_playbackSessionId ?? -1, false);
     }
   }
 
@@ -832,7 +906,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     _episodeSwitchAt = DateTime.now();
 
     // 跳过配置改为后台加载，不再阻塞 open() 起播：片头片尾跳过本就是非关键功能，
-    // 其网络往返若放在起播关键路径上会显著拖慢首帧（vlc 等均受影响）。
+    // 其网络往返若放在起播关键路径上会显著拖慢首帧（fvp/vlc 均受影响）。
     // 配置加载完成后 _loadSkipConfig 内部会 _checkSkipSegments 补偿定位。
     unawaited(_loadSkipConfig().catchError((_) {}));
 
@@ -841,6 +915,12 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
 
     Future<bool> tryOpen(String url, {int initialPositionMs = 0}) async {
       final startTime = DateTime.now();
+      // 🔴 2026-11-14 Windows VLC 起播慢修复：
+      //   VLC/mpv 在**缓冲期**（open 已发出、首帧未到）上报的 isPlaying=false，
+      //   若据此把会话标记为「没在取流」，后台测速就会在起播最关键的十几秒里
+      //   按空闲档全速抢带宽（还会连带卡住跑在主 isolate 的本地代理 HttpServer）。
+      //   故单独上报「起播窗口」，让让路在起播期间同样成立。
+      PlaybackActivity.instance.reportStarting(_playbackSessionId ?? -1, true);
       try {
         debugPrint('PlayerScreen 尝试播放 [$_currentPlayerBackend]: $url');
         _startTextureWarmup();
@@ -853,6 +933,18 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
                   : null,
             )
             .timeout(openTimeout);
+
+        // 🔴🔴🔴 2026-11-16：**open 之后必须重建一次视频层**。
+        //
+        //   VLC 的 controller 是在 `open()` **内部**创建的（此时还没进 widget
+        //   树），而 `vlc_player` 只有在 `VlcPlayer` widget 建进树、controller
+        //   attach 之后才会真正把媒体交给 native（未 attach 时 `setMedia`
+        //   被**静默丢弃**，只记在 `_pendingMediaSource` 里等 attach 后补发）。
+        //
+        //   所以：open 返回时立刻重建一次视频层 ⇒ widget 进树 ⇒ attach ⇒
+        //   补发媒体 ⇒ 立刻开始播放（否则要等到 `_initialized` 翻转的
+        //   那次重建，白等一个 openTimeout）。
+        if (mounted) setState(() {});
 
         // 🔴 2026-10-23：桌面端复用同一实例换源时，显式把播放态拉回来。
         //   mpv 的 pause 是持久属性，native open 只做 loadfile，不会复位 pause；
@@ -883,6 +975,8 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
         debugPrint('PlayerScreen 播放失败 [$_currentPlayerBackend]: $url');
         debugPrint('错误: $e');
         debugPrint('$stackTrace');
+        // 起播失败：结束起播窗口，避免让路状态一直挂着。
+        PlaybackActivity.instance.reportStarting(_playbackSessionId ?? -1, false);
         if (e is StateError && e.message.isNotEmpty) {
           _error = e.message;
         }
@@ -904,7 +998,21 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     final filteredUrl = await AdFilterEngine.filterM3u8(
       sourceType: _currentVideoDetail.source,
       originalUrl: url,
-      backend: _currentPlayerBackend,
+      // 🔴 2026-11-14：传**实际生效**的后端。
+      //   引擎原先读全局后端设置，而这里是按视频后端，两者可能不一致 ⇒
+      //   VLC 播放时引擎仍以为后端是 mpv，白跑一轮 mpv 专属的 PTS 源轴
+      //   预探测（Windows 真机日志 2026-11-14：预探测超时，白等 6836ms）。
+      backendOverride: _currentPlayerBackend,
+      // 🔴🔴 2026-11-14：Windows + **VLC / mpv** 都强制走本地代理。
+      //   该 CDN 单连接只有 164~240 KB/s，撑不住 1080P 播放所需的 ~550 KB/s；
+      //   直连时播放器只能靠自己拉，播放中必然反复卡顿。
+      //   走代理后分片由 4 路并发回源（实测 754 KB/s）+ 50MB 预取缓存供给。
+      //
+      //   mpv 侧另有一层收益：mpv 走代理时，代理会把**整段**缓存下来，
+      //   mpv 因 206 语义不符而重试同一分片时直接命中本地字节
+      //   （Windows 真机日志 2026-11-14：同一段 620KB 曾被下载 3 遍）。
+      forceLocalProxy: _currentPlayerBackend == PlayerBackendType.vlc ||
+          _currentPlayerBackend == PlayerBackendType.mpv,
     );
     if (filteredUrl != null && filteredUrl.isNotEmpty) {
       url = filteredUrl;
@@ -956,17 +1064,17 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
       // 恢复上次播放位置，并限制在新视频总时长范围内。
       // 这里也作为 startAt 的二次确认，稍作延迟确保播放器已真正就绪。
       //
-      // ⚠️ 历史 fvp 后端（已移除）曾必须跳过这段：其起点定位由 VideoPlayerBackendImpl
-      // 在 initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
+      // ⚠️ fvp 后端必须跳过这段：fvp 的起点定位已由 VideoPlayerBackendImpl 在
+      // initialize() 完成后**立即**执行（2026-09-22 起不再延后 —— 即「播放记录
       // 第一时间读取」）。
-      // 若此处赶在 open 后约 200ms 抢先 seek，会在旧内核尚未稳定时把它打进冻结：
+      // 若此处赶在 open 后约 200ms 抢先 seek，会在 libmdk 尚未稳定时把它打进冻结：
       // 2026-09-20 17:20 日志实证第 1 次会话「起播稳定」读到的 position 已是续播点
       // 125000ms（即本段先动了手），随后冻结；而换源后未走本段的两次会话
       // （起播稳定时 position=1520ms）全部一次定位成功。
       // 🔴 2026-10-16：原「fvp 后端跳过本段」的特判已删除（fvp 已摘除）。
-      //   历史背景：老后端的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
-      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把内核打进冻结
-      //   （2026-09-20 17:20 日志实证）。该缺陷属旧内核专有，mpv/exo/vlc 无此问题，
+      //   历史背景：fvp 的起点定位由 VideoPlayerBackendImpl 在 initialize() 后立即
+      //   执行，若此处再赶在 open 后 ~200ms 抢先 seek，会把 libmdk 打进冻结
+      //   （2026-09-20 17:20 日志实证）。该缺陷属 libmdk 专有，mpv/exo/vlc 无此问题，
       //   故不再需要后端特判。
       if (_pendingInitialPositionMs > 0) {
         // 🔴🔴 2026-10-23 修复「切播放器后从头播放」（mpv→vlc 实测复现）：
@@ -1143,7 +1251,12 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
       final filteredUrl = await AdFilterEngine.filterM3u8(
         sourceType: _currentVideoDetail.source,
         originalUrl: url,
-        backend: _currentPlayerBackend,
+        // 🔴 2026-11-14：传实际生效的后端（见上方同名校验注释）。
+        backendOverride: _currentPlayerBackend,
+        // 🔴🔴 2026-11-14：与首播保持一致 —— Windows + VLC/mpv 都强制走
+        //   本地代理（该 CDN 单连接带宽不足，且代理有并发预取与整段缓存）。
+        forceLocalProxy: _currentPlayerBackend == PlayerBackendType.vlc ||
+            _currentPlayerBackend == PlayerBackendType.mpv,
       );
       if (filteredUrl != null && filteredUrl.isNotEmpty) {
         url = filteredUrl;
@@ -1327,16 +1440,16 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
   }
 
   void _seekBy(Duration delta) {
-    final target = _position + delta;
-    _backend?.seek(_clampDuration(target));
+    final target = _clampDuration(_position + delta);
+    _backend?.seek(target);
     _showControlsWithoutFocusShift();
   }
 
   void _seekToPercent(double percent) {
-    final target = Duration(
-      milliseconds: (_duration.inMilliseconds * percent).toInt(),
+    final target = _clampDuration(
+      Duration(milliseconds: (_duration.inMilliseconds * percent).toInt()),
     );
-    _backend?.seek(_clampDuration(target));
+    _backend?.seek(target);
     _showControls();
   }
 
@@ -1594,6 +1707,10 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
                   case PlayerBackendType.exo:
                     label = 'ExoPlayer';
                     break;
+                  case PlayerBackendType.fvp:
+                    // fvp 已摘除，仅保留分支以满足穷尽 switch。
+                    label = 'FVP（已移除）';
+                    break;
                   case PlayerBackendType.vlc:
                     label = 'VLC';
                     break;
@@ -1691,6 +1808,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
   Future<int> _stopSaveAndReleaseBackend({
     bool pauseBeforeDispose = false,
     bool keepBackend = false,
+    bool deferNativeDispose = false,
   }) async {
     final lastPositionMs = _position.inMilliseconds;
 
@@ -1756,7 +1874,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     _backend = null;
     // 先摘引用并等一帧，让视频层（PlatformView）先卸载，再释放原生播放器。
     // 否则 Android 侧重建 platformView 时 surface 回调可能打到已释放的
-    // player handle 上（历史实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
+    // player handle 上（fvp 时代实测 SIGSEGV 闪退，mpv/exo 同样有风险）。
     if (mounted) {
       setState(() => _initialized = false);
       // 🔴 2026-10-23：endOfFrame 在无帧调度时可能长时间不返回（窗口最小化/
@@ -1776,6 +1894,45 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     _subscriptions.clear();
     // 🔴 2026-10-23：原生 dispose 可能阻塞（等网络/解码线程退出），
     //   必须带超时，避免整个切源流程（含闸门队列）永久挂死。
+    //
+    // 🔴🔴🔴 2026-11-16：[deferNativeDispose] 为 true 时**不释放**旧后端，
+    //   改为「停放（park）」——旧后端继续存活，等离开播放页时再统一释放。
+    //
+    //   【为什么不能在这里释放】
+    //     桌面 mpv 的 dispose 会在**平台线程**同步执行
+    //     `hein_mpv_shutdown()` → `mpv_terminate_destroy()` 要等 mpv core 线程
+    //     退出。它此刻正从本地代理拉流，**代理一旦被关，mpv 的读会卡住**，
+    //     core 线程迟迟退不出来 ⇒ 平台线程被占住十几秒 ⇒
+    //     Flutter 一帧都渲染不出来 ⇒ 用户看到「软件假死一阵子才开始播放」。
+    //
+    //     实测（Windows 真机日志 2026-11-16）：
+    //       20:55:50  用户点击「从 mpv 切到 VLC」
+    //       20:56:04  新后端才 attach          ← 中间 **14 秒**界面无响应
+    //       20:56:08  open
+    //       20:56:15  首个 proxySegment request ← 又 7 秒才开始拉流
+    //
+    //   【停放为什么安全】
+    //     · 旧后端已 pause（停止拉流），与新后端是两套独立引擎，可以并存；
+    //     · mpv 壳侧是**进程级单例**，切回 mpv 时新实例的 init 会复用它
+    //       （并让旧实例的代际失效 ⇒ 旧实例释放时不会关掉新实例的 mpv，
+    //        见 `MpvDesktopBackend._engineGeneration`）；
+    //     · 真正的原生释放推迟到**离开播放页**时统一做（此时界面已关闭，
+    //       冻结不可见），与今天的退出行为一致。
+    if (deferNativeDispose) {
+      final toPark = previousBackend;
+      if (toPark != null) {
+        // 上限 3 个：正常用户最多来回切几次；超出时丢掉最旧的
+        // （它已被后来的实例取代；mpv 壳侧靠代际机制保证不会误关新实例）。
+        while (_parkedBackends.length >= 3) {
+          _parkedBackends.removeAt(0);
+        }
+        _parkedBackends.add(toPark);
+        debugPrint(
+          '[HeinPlay] 旧后端已停放（不阻塞界面），将在离开播放页时统一释放',
+        );
+      }
+      return lastPositionMs;
+    }
     try {
       await previousBackend?.dispose().timeout(const Duration(seconds: 10));
     } catch (e) {
@@ -1789,6 +1946,15 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
 
     _autoSwitchTimer?.cancel();
     _autoSwitchTimer = null;
+
+    // 🔴🔴🔴 2026-11-16：带时间戳的切换起止日志（排障用）。
+    //   「切后端假死/起播慢」这类问题只能靠时间戳差值量化，
+    //   debugPrint 没有时间戳 ⇒ 这里统一走 WindowsLogger（自带时间戳）。
+    WindowsLogger.log(
+      'HeinPlay',
+      '切换播放器开始: $_currentPlayerBackend → $type',
+    );
+    final switchStartMs = DateTime.now().millisecondsSinceEpoch;
 
     setState(() => _switchingSource = true);
 
@@ -1819,29 +1985,43 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     );
     _pendingInitialPositionMs = restoreMs;
     debugPrint('切换播放器：$_currentPlayerBackend → $type 恢复点=${restoreMs}ms');
+    // 🔴🔴🔴 2026-11-16：**旧后端的原生释放延后**（消除「切后端假死」）。
+    //
+    //   【为什么原来会假死】
+    //     旧后端（桌面 mpv）的 dispose 会在**平台线程**同步执行
+    //     `hein_mpv_shutdown()` → `mpv_terminate_destroy()` 要等 mpv core 线程
+    //     退出（正在拉流的源可能耗时数秒）⇒ **平台线程被占住** ⇒
+    //     Flutter 整个窗口连一帧都渲染不出来 ⇒ 用户看到「软件假死」。
+    //     实测（Windows 真机日志 2026-11-16）：用户点击切换到
+    //     20:56:04 新后端才 attach，中间 **14 秒**没有任何反应。
+    //
+    //   【修法】
+    //     先 pause 旧后端（停止拉流），再把旧后端**停放**（park）——
+    //     新后端（VLC）与旧 mpv 是两套独立引擎，可以并存；
+    //     旧 mpv 的原生释放推迟到**离开播放页**时统一做。
+    //     平台线程不再被占住 ⇒ 界面全程可响应（能看到加载态动画）。
     await _stopSaveAndReleaseBackend(
       pauseBeforeDispose: true,
+      deferNativeDispose: true,
     );
-    debugPrint('[HeinPlay] 旧后端已释放（播放记录已落盘），进入重建/起播阶段');
+    debugPrint('[HeinPlay] 旧后端已停放（原生释放延后到离开播放页），进入重建/起播阶段');
 
-    // 切换播放器后端时重置本地代理（VLC/mpv 共用同一个 LocalM3u8Proxy 单例）。
-    // 否则旧后端的 keep-alive 连接残留会让新后端经代理拉流时连接池被占满而阻塞，
-    // 表现为“软件未响应”卡死——去广告开启、走代理透传时尤为明显。
-    // 重置后下一次 filterM3u8 会创建全新代理实例（新端口 + 新连接池）。
-    try {
-      debugPrint('切换播放器：重置本地代理 (旧后端=$_currentPlayerBackend -> 新后端=$type)');
-      // 🔴 2026-10-23：必须带超时。代理关闭会等待在途分片下载结束（优雅关闭），
-      //   弱网源上可能耗时数十秒；不能让它把整条切换链路拖住。
-      await AdFilterEngine.dispose().timeout(
-        const Duration(seconds: 8),
-        onTimeout: () {
-          debugPrint('[HeinPlay] 重置本地代理超时（继续切换新后端）');
-        },
-      );
-    } catch (_) {
-      // 忽略代理重置异常，继续初始化新后端。
-    }
-
+    // 🔴🔴🔴 2026-11-16：**不再销毁本地代理**（切后端时）。
+    //
+    //   【为什么原来要销毁】
+    //     历史注释说「旧后端的 keep-alive 连接残留会让新后端经代理拉流时
+    //     连接池被占满而阻塞」。但那条经验来自 fvp 时代（fvp 与代理共用
+    //     一条直连通道），而现在的下载通道是**全局常驻的 SegmentFetcher
+    //     （4 条复用连接）**，与后端无关；而销毁代理的代价却是实打实的：
+    //       ① `proxy.stop()` 要**等在途分片下载结束**（弱网源上可达 8 秒
+    //          的超时上限）⇒ 直接串在切换链路上 ⇒ 假死；
+    //       ② 新代理**从零开始**：要重下 master、重展开变体、重收 1490 段
+    //          分片表、重预热分片 ⇒ 起播从「命中本地」退化成「全部回源」。
+    //
+    //   【现在的做法】同一个代理实例继续用（端口不变 ⇒ 播放器侧地址不变），
+    //     `AdFilterEngine.filterM3u8` 会检测到「同源」并走**复用**路径：
+    //     已展开的播放列表、分片表、已预热/已预取的字节全部保留。
+    //     切后端因此从「14 秒假死 + 7~15 秒起播」变成「秒级切换 + 即刻起播」。
     setState(() {
       _currentPlayerBackend = type;
       _initialized = false;
@@ -1850,6 +2030,12 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
 
     await _initBackend();
     _backend?.fit = _videoFit;
+
+    WindowsLogger.log(
+      'HeinPlay',
+      '切换播放器完成: $type（耗时 '
+      '${DateTime.now().millisecondsSinceEpoch - switchStartMs}ms）',
+    );
 
     if (mounted) {
       setState(() => _switchingSource = false);
@@ -2369,13 +2555,13 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     setState(() {
       switch (_videoFit) {
         case BoxFit.contain:
-          _videoFit = BoxFit.cover;
+          _setVideoFit(BoxFit.cover);
           break;
         case BoxFit.cover:
-          _videoFit = BoxFit.fill;
+          _setVideoFit(BoxFit.fill);
           break;
         default:
-          _videoFit = BoxFit.contain;
+          _setVideoFit(BoxFit.contain);
       }
     });
     _backend?.fit = _videoFit;
@@ -2424,6 +2610,9 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     switch (type) {
       case PlayerBackendType.exo:
         return 'ExoPlayer';
+      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
+      case PlayerBackendType.fvp:
+        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return 'VLC';
       case PlayerBackendType.mpv:
@@ -2656,7 +2845,7 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     // 直播页的播放器挂在 LivePlayer widget 上，随 widget 树卸载时销毁，
     // 此时 VideoPlayer 纹理已从渲染树移除，释放无竞态；点播页后端挂在
     // State 上，若在 State.dispose 中立即销毁，VideoPlayer 纹理仍挂载于
-    // 正在卸载的子树，桌面端释放纹理时易与渲染线程竞态导致闪退。
+    // 正在卸载的子树，Windows FVP 释放纹理时易与渲染线程竞态导致闪退。
     // 因此先立即暂停（停止渲染与声音），再延迟到 widget 树卸载完成后销毁。
     final backend = _backend;
     _backend = null;
@@ -2672,6 +2861,23 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
             await backend.dispose();
           } catch (e) {
             debugPrint('PlayerScreen 延迟销毁播放器失败: $e');
+          }
+        }),
+      );
+    }
+
+    // 🔴🔴🔴 2026-11-16：释放**被停放的旧后端**（切播放器后端时停放的）。
+    //   此刻页面已关闭，界面冻结不可见 ⇒ 原生释放的耗时不再影响体验。
+    final parked = List<VideoPlayerBackend>.from(_parkedBackends);
+    _parkedBackends.clear();
+    for (final p in parked) {
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 800), () async {
+          try {
+            await p.dispose().timeout(const Duration(seconds: 15));
+            debugPrint('PlayerScreen 停放后端释放完成: ${p.runtimeType}');
+          } catch (e) {
+            debugPrint('PlayerScreen 停放后端释放失败（忽略）: $e');
           }
         }),
       );
@@ -2789,9 +2995,6 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
         saveTime: DateTime.now().millisecondsSinceEpoch,
         searchTitle: _currentVideoDetail.title,
         doubanId: _currentVideoDetail.doubanId?.toString(),
-        // 🔴 2026-11-04（1.4.2）记录本次实际使用的播放器后端，
-        //   详情页首段预取据此按同一后端解析（否则预取与起播字节不一致）。
-        playerBackend: _currentPlayerBackend.name,
       );
 
       await PlayRecordService.save(record);
@@ -2850,41 +3053,62 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
     //   切换提示由上层的 _buildSwitchingOverlay() 叠加呈现。
     //   换「播放器」时后端本身会被释放重建（_backend 变 null → 这里返回加载指示器），
     //   那种情况下 PlatformView 本就要重建，不受影响。
-    if (!_initialized || _backend == null) {
-      // 🔴🔴🔴 2026-10-27 起播 15 秒空等的**真根因**修复（Linux 桌面端点播）。
-      //
-      //   69 真机日志闭环（2026-10-27 20:07:52 ~ 20:08:06）：
-      //     20:07:52 native:「open 早于 render context：已暂存 …」
-      //             → mpv 尚未 loadfile
-      //     20:07:52 Dart  :「init 返回 textureId」（纹理已注册）
-      //     20:08:06 native:「首次 populate」⇒ 才建 render context、才补发 loadfile
-      //     20:08:06 Dart  :「视频层尺寸上报」⇒ **这一刻视频层才第一次进树**
-      //
-      //   四环死锁：
-      //     ① mpv 的 render context 只能在**首次 populate** 里创建（Flutter 的
-      //        resource_context 只有 populate 回调时才是 current）；
-      //     ② 引擎只在 Flutter **真的绘制了该 Texture 层**时才调 populate；
-      //     ③ 而 Texture 只在 `_initialized == true` 时才挂进 widget 树
-      //        （本函数原来直接 return LoadingIndicator）；
-      //     ④ `_initialized` 要等 `_waitForPlayerReady` 拿到**有效时长**才置位，
-      //        而时长必须有 loadfile + file-loaded ⇒ 永远等不到。
-      //   ⇒ 双方互等 15 秒，直到 openTimeout 超时。
-      //
-      //   修法：mpv 后端下，只要 textureId 已到手，就**先把 Texture 挂进树**
-      //   （加载指示器叠在上面）。于是 ② 立刻成立 → populate 被调 →
-      //   render context 建好 → deferred 的 loadfile 补发 → 时长就绪 →
-      //   `_initialized` 置位 → 正常显示。起播从 15 秒降到秒级。
-      //
-      //   为什么之前三次「主动催帧」都无效：预热 tick 重建的子树里
-      //   **根本没有 Texture**（此处直接 return 了 LoadingIndicator），
-      //   催的是空气。
-      if (Platform.isLinux && _backend != null && _mpvTextureId != null) {
-        return _buildEarlyTextureLayer();
-      }
+    if (_backend == null) {
       return Center(
         child: TechLoadingIndicator(),
       );
     }
+    // 🔴🔴 2026-10-27 起播 15 秒空等的**真根因**修复（Linux 桌面端点播）。
+    //
+    //   69 真机日志闭环（2026-10-27 20:07:52 ~ 20:08:06）：
+    //     20:07:52 native:「open 早于 render context：已暂存 …」
+    //             → mpv 尚未 loadfile
+    //     20:07:52 Dart  :「init 返回 textureId」（纹理已注册）
+    //     20:08:06 native:「首次 populate」⇒ 才建 render context、才补发 loadfile
+    //     20:08:06 Dart  :「视频层尺寸上报」⇒ **这一刻视频层才第一次进树**
+    //
+    //   四环死锁：
+    //     ① mpv 的 render context 只能在**首次 populate** 里创建（Flutter 的
+    //        resource_context 只有 populate 回调时才是 current）；
+    //     ② 引擎只在 Flutter **真的绘制了该 Texture 层**时才调 populate；
+    //     ③ 而 Texture 只在 `_initialized == true` 时才挂进 widget 树
+    //        （本函数原来直接 return LoadingIndicator）；
+    //     ④ `_initialized` 要等 `_waitForPlayerReady` 拿到**有效时长**才置位，
+    //        而时长必须有 loadfile + file-loaded ⇒ 永远等不到。
+    //   ⇒ 双方互等 15 秒，直到 openTimeout 超时。
+    //
+    //   修法：mpv 后端下，只要 textureId 已到手，就**先把 Texture 挂进树**
+    //   （加载指示器叠在上面）。于是 ② 立刻成立 → populate 被调 →
+    //   render context 建好 → deferred 的 loadfile 补发 → 时长就绪 →
+    //   `_initialized` 置位 → 正常显示。起播从 15 秒降到秒级。
+    if (!_initialized && Platform.isLinux && _mpvTextureId != null) {
+      return _buildEarlyTextureLayer();
+    }
+    // 🔴🔴🔴 2026-11-16：**后端已就绪但还没拿到有效时长**时，也要把视频层
+    // 挂进 widget 树（加载指示器叠在上面），否则 VLC 会**死等 openTimeout**。
+    //
+    //   【根因：vlc_player 的 setMedia 在 controller 未 attach 时被静默丢弃】
+    //     `VlcPlayerController._setMedia()` 的实现是：
+    //       final viewId = _viewId;
+    //       if (viewId == null) return;      ← **直接返回，什么都没做**
+    //     `_viewId` 只有在 `VlcPlayer` widget **真正建进树**之后才有值。
+    //     而本函数原来在 `!_initialized` 时直接 return LoadingIndicator
+    //     ⇒ 视频层永远不进树 ⇒ `_viewId` 恒为 null ⇒ setMedia 被丢弃 ⇒
+    //     **媒体压根没开始播** ⇒ 时长永远为 0 ⇒ `_waitForPlayerReady` 一直
+    //     等到 openTimeout（默认 15 秒）才放弃 ⇒ `_initialized` 才置位 ⇒
+    //     视频层这才进树 ⇒ 媒体这时才真正开始播 ⇒ **又**要等 libvlc 自己
+    //     拉播放列表与首段（再十几秒）。
+    //     ⇒ open → 出画面 ≈ **30 秒**（Linux mpv 早在 2026-10-27 就为同一个
+    //     死锁做过「提前挂 Texture 层」的修复，Windows 的 VLC 侧漏了）。
+    //
+    //   【实测（Windows server 真机日志 2026-11-16）】
+    //     23:44:36  VlcBackend open 成功（媒体被静默丢弃）
+    //     23:45:06  首个 proxySegment request ← **30 秒后**播放器才开始取段
+    //     23:45:07  视频尺寸=1920x1090（第一帧到达）
+    //
+    //   【修法】只要 `_backend != null` 就把视频层挂进树（`_initialized`
+    //     只用来决定要不要叠加载指示器）。
+    final showSpinner = !_initialized;
     // 🔴 桌面 mpv：原生只给零尺寸锚点，真正出画的是叠上去的 Texture。
     //    比例不在此层设 FittedBox——与 TV 页同一教训：写死 1920x1080 会
     //    造成「mpv 铺满拉伸一次 + FittedBox 再错一次」的双重变形，
@@ -2904,6 +3128,9 @@ class _WindowsPlayerScreenState extends State<WindowsPlayerScreen>
             children: [
               if (_mpvTextureId != null) _warmupTexture(_mpvTextureId!),
               _backend!.buildVideoWidget(),
+              // 🔴🔴🔴 2026-11-16：时长未就绪时把加载指示器**叠在视频层之上**
+              //   （视频层必须进树，否则 VLC 的 setMedia 会被静默丢弃）。
+              if (showSpinner) const Center(child: TechLoadingIndicator()),
             ],
           ),
         );

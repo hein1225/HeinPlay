@@ -179,7 +179,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   static const double _kEpgBannerWidth = 56.0;
   static const double _kEpgListWidth = 340.0;
 
-  // 手机版紧凑布局参数
+  // 移动版紧凑布局参数
   static const double _kMobileChannelListMargin = 8.0;
   static const double _kMobileCategoryColumnWidth = 88.0;
   static const double _kMobileChannelItemHeight = 64.0;
@@ -1411,7 +1411,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
 
   /// 显示回放快进/快退手势标识。
   ///
-  /// [persistent] 为 true 时（手机版长按）持续显示直至手动隐藏；
+  /// [persistent] 为 true 时（移动版长按）持续显示直至手动隐藏；
   /// 为 false 时（TV/Windows 按键）1 秒后自动隐藏。
   void _showReplayGestureIndicator(bool forward, {bool persistent = false}) {
     _replayGestureTimer?.cancel();
@@ -1446,7 +1446,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     });
   }
 
-  /// 隐藏回放快进/快退手势标识（手机版长按结束时调用）。
+  /// 隐藏回放快进/快退手势标识（移动版长按结束时调用）。
   void _hideReplayGestureIndicator() {
     _replayGestureTimer?.cancel();
     _replayGestureTimer = null;
@@ -2273,7 +2273,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final hasCatchup = channel.catchupSource != null && channel.catchupSource!.isNotEmpty;
     final isMobile = DeviceUtils.isMobile;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    // 手机版换台信息卡更短更窄，避免遮挡画面。
+    // 移动版换台信息卡更短更窄，避免遮挡画面。
     final cardWidth = isMobile
         ? min(240.0, screenWidth - AppSpacing.md * 2)
         : 520.0;
@@ -2587,7 +2587,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final channelIndices = _groupedChannelIndices[_groups[_selectedGroupIndex]] ?? [];
     final isMobile = DeviceUtils.isMobile;
     // Windows 版也显示右侧节目单条幅（支持鼠标点击），TV 版使用右键展开。
-    // 手机版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
+    // 移动版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
     final showEpgBanner = (!DeviceUtils.isTv || DeviceUtils.isDesktop) &&
         !(isMobile && _showEpgList);
     final showEpgPanel = _showEpgList && (!DeviceUtils.isTv || DeviceUtils.isDesktop);

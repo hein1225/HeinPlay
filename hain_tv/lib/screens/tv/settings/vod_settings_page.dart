@@ -27,11 +27,16 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
   String _m3u8ProxyUrl = '';
   bool _adFilterEnabled = false;
   bool _hlsPrefetchEnabled = false;
-  bool _aggregateSearchEnabled = true;
-  // 🔴 2026-11-06：详情页首段预取**默认关闭**（与 UserDataService 的默认值一致，
-  //   否则 UI 在异步读取 prefs 完成前会先显示「开」，造成一瞬间的自相矛盾）。
-  bool _precacheOnDetailEnabled = false;
   bool _hardwareDecoding = true;
+
+  /// 「搜索结果聚合」开关（默认开启）。
+  bool _aggregateSearchEnabled = true;
+
+  /// 「详情页首段预取」开关（默认关闭，与鸿蒙版一致）。
+  bool _precacheOnDetailEnabled = false;
+
+  /// 「画面插帧」开关（默认关闭）。
+  bool _videoInterpolation = false;
   BufferProfile _bufferProfile = BufferProfile.standard;
 
   @override
@@ -51,9 +56,11 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     final m3u8ProxyUrl = await UserDataService.getM3u8ProxyUrl();
     final adFilterEnabled = await AdFilterService.isEnabled();
     final hlsPrefetchEnabled = await UserDataService.getHlsPrefetchEnabled();
-    final aggregateSearchEnabled = await UserDataService.getAggregateSearch();
-    final precacheOnDetailEnabled = await UserDataService.getPrecacheOnDetail();
     final hardwareDecoding = await UserDataService.getHardwareDecoding();
+    final aggregateSearchEnabled = await UserDataService.getAggregateSearch();
+    final precacheOnDetailEnabled =
+        await UserDataService.getDetailFirstSegmentPrefetch();
+    final videoInterpolation = await UserDataService.getVideoInterpolation();
     final bufferProfile = await UserDataService.getBufferProfile();
     if (!mounted) return;
     setState(() {
@@ -66,9 +73,10 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
       _m3u8ProxyUrl = m3u8ProxyUrl;
       _adFilterEnabled = adFilterEnabled;
       _hlsPrefetchEnabled = hlsPrefetchEnabled;
+      _hardwareDecoding = hardwareDecoding;
       _aggregateSearchEnabled = aggregateSearchEnabled;
       _precacheOnDetailEnabled = precacheOnDetailEnabled;
-      _hardwareDecoding = hardwareDecoding;
+      _videoInterpolation = videoInterpolation;
       _bufferProfile = bufferProfile;
     });
   }
@@ -116,14 +124,22 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     showSettingsSnackBar(context, value ? '已开启（下次播放生效）' : '已关闭（下次播放生效）');
   }
 
-  Future<void> _setAggregateSearch(bool value) async {
-    await UserDataService.saveAggregateSearch(value);
-    setState(() => _aggregateSearchEnabled = value);
+  Future<void> _setPrecacheOnDetail(bool value) async {
+    await UserDataService.saveDetailFirstSegmentPrefetch(value);
+    if (!mounted) return;
+    setState(() => _precacheOnDetailEnabled = value);
   }
 
-  Future<void> _setPrecacheOnDetail(bool value) async {
-    await UserDataService.savePrecacheOnDetail(value);
-    setState(() => _precacheOnDetailEnabled = value);
+  Future<void> _setVideoInterpolation(bool value) async {
+    await UserDataService.saveVideoInterpolation(value);
+    if (!mounted) return;
+    setState(() => _videoInterpolation = value);
+  }
+
+  Future<void> _setAggregateSearch(bool value) async {
+    await UserDataService.saveAggregateSearch(value);
+    if (!mounted) return;
+    setState(() => _aggregateSearchEnabled = value);
   }
 
   Future<void> _setHardwareDecoding(bool value) async {
@@ -148,6 +164,9 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return isDefault ? 'ExoPlayer（默认）' : 'ExoPlayer';
+      // fvp 已摘除，保留分支仅为穷尽 switch（历史存储值由迁移兜底）
+      case PlayerBackendType.fvp:
+        return 'FVP（已移除）';
       case PlayerBackendType.vlc:
         return isDefault ? 'VLC（默认）' : 'VLC';
       case PlayerBackendType.mpv:
@@ -159,6 +178,8 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
     switch (type) {
       case PlayerBackendType.exo:
         return 'Android 原生播放器，硬解能力强';
+      case PlayerBackendType.fvp:
+        return '基于 libmdk，兼容性较好';
       case PlayerBackendType.mpv:
         return '官方 mpv 内核 + 自写绑定，硬解/兼容兼顾';
       case PlayerBackendType.vlc:
@@ -218,20 +239,18 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
           ),
           buildSwitchTile(
             context: context,
+            title: '详情页首段预取',
+            subtitle: '从播放记录进入详情页时提前预取首段，点播放起播更快',
+            value: _precacheOnDetailEnabled,
+            onChanged: _setPrecacheOnDetail,
+          ),
+          buildSwitchTile(
+            context: context,
             title: '搜索结果聚合',
             subtitle: '同一部影片的多来源合并为一条结果，进入详情页后可切换播放源',
             value: _aggregateSearchEnabled,
             onChanged: _setAggregateSearch,
           ),
-          buildSwitchTile(
-            context: context,
-            title: '详情页首段预取',
-            subtitle: '从播放记录进入详情页时提前预取首段，点播放起播更快'
-                '（去广告关闭时也经本地代理预热，只预热不删广告）',
-            value: _precacheOnDetailEnabled,
-            onChanged: _setPrecacheOnDetail,
-          ),
-
           buildSwitchTile(
             context: context,
             title: '硬件解码',
@@ -241,6 +260,18 @@ class _VodSettingsPageState extends State<VodSettingsPage> {
             value: _hardwareDecoding,
             onChanged: _setHardwareDecoding,
           ),
+          // 「自动屏幕刷新匹配」（插帧）仅 Android / TV 的 mpv 后端消费
+          // （lib/player/mpv_backend.dart）；桌面版走 C++ 壳 MpvDesktopBackend，
+          // 壳内硬编码 interpolation=no，开关形同虚设 ⇒ 桌面版不显示此开关。
+          if (!DeviceUtils.isComputer)
+            buildSwitchTile(
+              context: context,
+              title: '自动屏幕刷新匹配',
+              subtitle: '把视频帧率自动匹配到屏幕刷新率（如 25fps 片源放在 59.94Hz 屏上时，'
+                  '由 GPU 生成中间帧消除顿挫）；会增加 GPU 负载，弱机顶盒可能反而更卡（默认关闭）',
+              value: _videoInterpolation,
+              onChanged: _setVideoInterpolation,
+            ),
           _buildBufferProfileCard(),
         ],
       ),

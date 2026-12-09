@@ -16,7 +16,7 @@ class DeviceUtils {
   ///
   /// Dart 的 `Platform.isAndroid` 在鸿蒙上为 false（鸿蒙不是 Android 运行时），
   /// 因此凡是「是否触摸手机」的判断都必须显式带上鸿蒙，否则鸿蒙手机会被判成
-  /// 既非手机也非桌面，导致手机版专属的触摸手势全部失效。
+  /// 既非手机也非桌面，导致移动版专属的触摸手势全部失效。
   static bool get isOhos =>
       !kIsWeb && Platform.operatingSystem.toLowerCase() == 'ohos';
 
@@ -25,7 +25,7 @@ class DeviceUtils {
   /// Android TV 虽然底层是 Android，但 [isTv] 为 true，不应视为手机，
   /// 否则直播播放页等会错误地走手机精简版布局。因此这里显式排除 TV。
   ///
-  /// 鸿蒙手机必须计入：本工程是鸿蒙手机版（`lib/main_ohos.dart` 直接
+  /// 鸿蒙手机必须计入：本工程是鸿蒙移动版（`lib/main_ohos.dart` 直接
   /// `runApp(MobileApp())`），若不带上 [isOhos]，直播播放页里所有
   /// `DeviceUtils.isMobile` 分支都会被跳过 —— 实测表现为
   /// 「点击画面不出频道信息、长按不出频道列表」（安卓版正常）。

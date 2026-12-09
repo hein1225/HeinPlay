@@ -26,7 +26,7 @@ enum SplashTarget {
   /// Linux 桌面版。
   linux,
 
-  /// 手机版（竖屏与横屏平板）。
+  /// 移动版（竖屏与横屏平板）。
   mobile,
 }
 

@@ -1,6 +1,6 @@
 # 海因影视 构建指南
 
-本项目为单一代码库双端产出：TV 版与手机版共享业务层，但拥有独立的 UI 入口与壳层。
+本项目为单一代码库双端产出：TV 版与移动版共享业务层，但拥有独立的 UI 入口与壳层。
 
 ## 1. 项目结构速览
 
@@ -8,29 +8,29 @@
 hain_tv/
 ├── lib/
 │   ├── main_tv.dart              # TV 版入口
-│   ├── main_mobile.dart          # 手机版入口
+│   ├── main_mobile.dart          # 移动版入口
 │   ├── main_windows.dart         # Windows 桌面版入口
 │   ├── app_tv.dart               # TV 版 MaterialApp
-│   ├── app_mobile.dart           # 手机版 MaterialApp
+│   ├── app_mobile.dart           # 移动版 MaterialApp
 │   ├── app_windows.dart          # Windows 桌面版 MaterialApp
 │   ├── screens/
 │   │   ├── tv/                   # TV 版页面（保持原有逻辑）
-│   │   └── mobile/               # 手机版页面（逐步新建）
+│   │   └── mobile/               # 移动版页面（逐步新建）
 │   ├── widgets/
 │   │   ├── tv/                   # TV 版组件（含焦点系统）
-│   │   ├── mobile/               # 手机版组件
+│   │   ├── mobile/               # 移动版组件
 │   │   └── common/               # 通用组件
 │   ├── models/                   # 共享数据模型
 │   ├── services/                 # 共享业务服务
 │   ├── player/                   # 共享播放器后端
-│   ├── focus/                    # TV 焦点策略（手机版不引用）
+│   ├── focus/                    # TV 焦点策略（移动版不引用）
 │   ├── platform/                 # 平台相关工具
 │   └── theme.dart                # 共享设计 token
 ├── android/app/build.gradle.kts  # 已配置 tv / mobile 两个 flavor（tvlegacy 已迁出，见下）
 ├── windows/                       # Windows 桌面端平台目录
 └── scripts/
     ├── build_tv.ps1              # TV 版 release 打包脚本
-    ├── build_mobile.ps1          # 手机版 release 打包脚本
+    ├── build_mobile.ps1          # 移动版 release 打包脚本
     └── build_windows.ps1         # Windows 桌面端 release 打包脚本
 ```
 
@@ -59,7 +59,7 @@ cd ..\hain_tv_legacy
 flutter run -t lib/main_tv.dart --flavor tvlegacy
 ```
 
-### 手机版
+### 移动版
 
 ```powershell
 flutter run -t lib/main_mobile.dart --flavor mobile
@@ -103,9 +103,9 @@ TV 版图标使用 `../plan/ico.png`，由 `pubspec.yaml` 中的 `flutter_launch
 flutter pub run flutter_launcher_icons
 ```
 
-### 手机版
+### 移动版
 
-手机版图标使用 `../plan/mo_ico.png`，由独立的 `flutter_launcher_icons-mobile.yaml` 配置生成到 `android/app/src/mobile/res/`。
+移动版图标使用 `../plan/mo_ico.png`，由独立的 `flutter_launcher_icons-mobile.yaml` 配置生成到 `android/app/src/mobile/res/`。
 
 ```powershell
 flutter pub run flutter_launcher_icons:main -f flutter_launcher_icons-mobile.yaml
@@ -159,7 +159,7 @@ keyPassword=YOUR_KEY_PASSWORD
 2. 确认 keystore 文件存在于 `hain_tv_legacy/android/app/heinplay-tvlegacy.jks`。
 3. tvLegacy 版使用独立包名 `com.heinplay.hain_tv_legacy` 与独立签名，可与 TV 版同时安装；**tvLegacy 版更新时必须使用相同的 heinplay-tvlegacy.jks**，否则已安装用户无法覆盖升级。
 
-#### 手机版
+#### 移动版
 
 1. 复制示例文件：
 
@@ -167,7 +167,7 @@ keyPassword=YOUR_KEY_PASSWORD
 cp android\key-mobile.properties.example android\key-mobile.properties
 ```
 
-2. 编辑 `android/key-mobile.properties`，填写手机版独立密钥信息：
+2. 编辑 `android/key-mobile.properties`，填写移动版独立密钥信息：
 
 ```properties
 storeFile=heinplay-mobile.jks
@@ -176,12 +176,12 @@ keyAlias=your_key_alias
 keyPassword=YOUR_KEY_PASSWORD
 ```
 
-> **路径说明**：`storeFile` 是相对于 `android/app/` 目录解析的。手机版 keystore 放在 `android/app/heinplay-mobile.jks`。
+> **路径说明**：`storeFile` 是相对于 `android/app/` 目录解析的。移动版 keystore 放在 `android/app/heinplay-mobile.jks`。
 
 3. 确认 `android/app/heinplay-mobile.jks` 存在。
-4. 手机版是全新应用，使用新密钥不会影响 TV 版更新。
+4. 移动版是全新应用，使用新密钥不会影响 TV 版更新。
 
-#### 生成新 keystore（如手机版密钥尚未创建）
+#### 生成新 keystore（如移动版密钥尚未创建）
 
 ```powershell
 cd android\app
@@ -216,9 +216,9 @@ cd hain_tv_legacy
 
 输出：`dist/heinplay-{version}-tvLegacy.apk`（仓库根 `dist/`）
 
-> tvLegacy 版与 TV 版功能一致，但 `minSdk=21`，适合 Android 5.0 及以上设备。签名与 TV/手机版完全独立。
+> tvLegacy 版与 TV 版功能一致，但 `minSdk=21`，适合 Android 5.0 及以上设备。签名与 TV/移动版完全独立。
 
-#### 手机版
+#### 移动版
 
 ```powershell
 .\scripts\build_mobile.ps1
@@ -266,7 +266,7 @@ flutter build apk --target lib/main_tv.dart --flavor tvlegacy --release
 
 默认产物：`hain_tv_legacy\build\app\outputs\flutter-apk\app-tvlegacy-release.apk`
 
-#### 手机版
+#### 移动版
 
 ```powershell
 flutter build apk --target lib/main_mobile.dart --flavor mobile --release
@@ -298,7 +298,7 @@ tvLegacy 版：
 jarsigner -verify -verbose -certs build\app\outputs\flutter-apk\app-tvlegacy-release.apk
 ```
 
-手机版：
+移动版：
 
 ```powershell
 jarsigner -verify -verbose -certs build\app\outputs\flutter-apk\app-mobile-release.apk
@@ -324,7 +324,7 @@ tvLegacy 版：
 aapt dump badging build\app\outputs\flutter-apk\app-tvlegacy-release.apk | findstr package
 ```
 
-手机版：
+移动版：
 
 ```powershell
 aapt dump badging build\app\outputs\flutter-apk\app-mobile-release.apk | findstr package
@@ -334,7 +334,7 @@ aapt dump badging build\app\outputs\flutter-apk\app-mobile-release.apk | findstr
 
 - TV 版：`package: name='com.heinplay.hain_tv'`
 - tvLegacy 版：`package: name='com.heinplay.hain_tv_legacy'`
-- 手机版：`package: name='com.heinplay.mobile'`
+- 移动版：`package: name='com.heinplay.mobile'`
 
 ### 4.5 常见问题
 
@@ -377,7 +377,7 @@ A：确认 `keyPassword` 与 `storePassword` 填写正确。如果 keystore 是�
 **Q：TV 版 release 安装后提示“签名冲突，无法安装”？**  
 A：说明使用的 keystore 与旧版本不一致。必须使用旧版本发布时所用的同一 keystore。
 
-**Q：手机版与 TV 版能否装在同一台设备上？**  
+**Q：移动版与 TV 版能否装在同一台设备上？**  
 A：可以。两者 applicationId 不同（`com.heinplay.hain_tv` vs `com.heinplay.mobile`），且使用不同签名，不会互相覆盖。
 
 ## 5. 签名配置
@@ -417,9 +417,9 @@ keytool -genkey -v -keystore heinplay-tvlegacy.jks -alias your_key_alias -keyalg
 
 按提示设置密码与证书信息。生成的 `heinplay-tvlegacy.jks` 不要提交到 Git。
 
-### 手机版
+### 移动版
 
-手机版使用独立的签名配置，读取 `android/key-mobile.properties`：
+移动版使用独立的签名配置，读取 `android/key-mobile.properties`：
 
 ```properties
 storeFile=heinplay-mobile.jks
@@ -428,7 +428,7 @@ keyAlias=your_key_alias
 keyPassword=YOUR_KEY_PASSWORD
 ```
 
-可参考 `android/key-mobile.properties.example` 创建该文件。手机版包名为 `com.heinplay.mobile`，与 TV 版完全不同，不会互相覆盖。
+可参考 `android/key-mobile.properties.example` 创建该文件。移动版包名为 `com.heinplay.mobile`，与 TV 版完全不同，不会互相覆盖。
 
 > 注意：`key.properties`、`key-tvlegacy.properties`、`key-mobile.properties` 以及所有 `.jks` 文件已加入 `.gitignore`，请勿提交到仓库。
 
@@ -438,14 +438,14 @@ keyPassword=YOUR_KEY_PASSWORD
 |--------|------------------------|------------|--------------------------|
 | tv     | com.heinplay.hain_tv   | -tv        | Android TV 版            |
 | tvlegacy  | com.heinplay.hain_tv_legacy   | -tvlegacy     | Android 5.0+ TV 版       |
-| mobile | com.heinplay.mobile    | -mobile    | Android 手机版           |
+| mobile | com.heinplay.mobile    | -mobile    | Android 移动版           |
 | windows| hain_tv.exe            | -windows   | Windows 桌面端，无需包名 |
 
-TV 版、tvLegacy 版与手机版可安装在同一台 Android 设备上，互不覆盖。
+TV 版、tvLegacy 版与移动版可安装在同一台 Android 设备上，互不覆盖。
 
 ## 7. 开发规范
 
-- **不要修改 TV 版业务逻辑**：TV 版已稳定，手机版开发应在 `screens/mobile/` 与 `widgets/mobile/` 中新建。
+- **不要修改 TV 版业务逻辑**：TV 版已稳定，移动版开发应在 `screens/mobile/` 与 `widgets/mobile/` 中新建。
 - **Windows 桌面版复用 TV 版页面**：通过 `DeviceUtils.isTvOverride = true` 标记为 TV 模式，保持焦点、键盘与鼠标悬停逻辑一致。
 - **共享层保持 UI 无关**：`models/`、`services/`、`player/` 不应直接引用任何 UI 组件或 `BuildContext`。
 - **import 统一使用 package 路径**：例如 `package:hain_tv/screens/tv/home_screen.dart`、`package:hain_tv/services/search_service.dart`。
@@ -456,7 +456,7 @@ TV 版、tvLegacy 版与手机版可安装在同一台 Android 设备上，互�
 **Q：同时保留 `lib/main.dart` 有什么用？**  
 A：`lib/main.dart` 暂时保留为 TV 版兼容入口，指向 `app_tv.dart`。新构建请优先使用 `main_tv.dart` 或 `main_mobile.dart`。
 
-**Q：手机版页面目前只有占位页，如何继续开发？**  
+**Q：移动版页面目前只有占位页，如何继续开发？**  
 A：参考 `screens/mobile/home_screen.dart` 等占位页，在 `screens/mobile/` 中实现具体页面，然后在 `widgets/mobile/mobile_shell.dart` 的底部导航中替换对应页面即可。
 
 **Q：构建产物文件名不符合预期？**  
@@ -500,15 +500,15 @@ A：不会。Windows 版使用独立的入口 `lib/main_windows.dart`、独立�
 
 | 文件 | 路径 | 说明 |
 |------|------|------|
-| tvLegacy 签名密钥库 | `hain_tv/android/app/heinplay-tvlegacy.jks` | tvLegacy 版 release 签名密钥，与 TV/手机版完全独立。 |
+| tvLegacy 签名密钥库 | `hain_tv/android/app/heinplay-tvlegacy.jks` | tvLegacy 版 release 签名密钥，与 TV/移动版完全独立。 |
 | tvLegacy 密钥配置 | `hain_tv/android/key-tvlegacy.properties` | 记录 tvLegacy 版 keystore 的别名、密码等信息。 |
 
-### 手机版
+### 移动版
 
 | 文件 | 路径 | 说明 |
 |------|------|------|
-| 手机签名密钥库 | `hain_tv/android/app/heinplay-mobile.jks` | 手机版 release 签名密钥，与 TV 版完全独立。 |
-| 手机密钥配置 | `hain_tv/android/key-mobile.properties` | 记录手机版 keystore 的别名、密码等信息。 |
+| 手机签名密钥库 | `hain_tv/android/app/heinplay-mobile.jks` | 移动版 release 签名密钥，与 TV 版完全独立。 |
+| 手机密钥配置 | `hain_tv/android/key-mobile.properties` | 记录移动版 keystore 的别名、密码等信息。 |
 
 ### 备份建议
 
@@ -521,7 +521,7 @@ A：不会。Windows 版使用独立的入口 `lib/main_windows.dart`、独立�
 
 ## 11. GitHub Actions 自动构建
 
-仓库已配置 `.github/workflows/build-release.yml`，可在 GitHub 云端自动构建 TV 版、tvLegacy 版、手机版与 Windows 桌面版产物。
+仓库已配置 `.github/workflows/build-release.yml`，可在 GitHub 云端自动构建 TV 版、tvLegacy 版、移动版与 Windows 桌面版产物。
 
 ### 11.1 工作流说明
 
@@ -588,11 +588,11 @@ A：不会。Windows 版使用独立的入口 `lib/main_windows.dart`、独立�
 | `TVLEGACY_KEY_ALIAS` | 密钥别名 |
 | `TVLEGACY_KEY_PASSWORD` | 密钥密码 |
 
-#### 手机版
+#### 移动版
 
 | Secret 名称 | 说明 |
 |-------------|------|
-| `MOBILE_KEYSTORE_BASE64` | 手机版 keystore 文件的 Base64 编码 |
+| `MOBILE_KEYSTORE_BASE64` | 移动版 keystore 文件的 Base64 编码 |
 | `MOBILE_KEYSTORE_PASSWORD` | keystore 的 storePassword |
 | `MOBILE_KEY_ALIAS` | 密钥别名 |
 | `MOBILE_KEY_PASSWORD` | 密钥密码 |
@@ -617,7 +617,7 @@ tvLegacy 版：
 [Convert]::ToBase64String([IO.File]::ReadAllBytes("android\app\heinplay-tvlegacy.jks")) | Set-Clipboard
 ```
 
-手机版：
+移动版：
 
 ```powershell
 [Convert]::ToBase64String([IO.File]::ReadAllBytes("android\app\heinplay-mobile.jks")) | Set-Clipboard
@@ -632,7 +632,7 @@ base64 -i android/app/hain_tv_keystore.jks | pbcopy
 # tvLegacy 版
 base64 -i android/app/heinplay-tvlegacy.jks | pbcopy
 
-# 手机版
+# 移动版
 base64 -i android/app/heinplay-mobile.jks | pbcopy
 ```
 

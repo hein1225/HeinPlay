@@ -26,6 +26,10 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
   // 全局项：直播与点播同时生效，故放在「其他」而非点播设置。
   bool _forceOpenGl = false;
   bool _logEnabled = false;
+
+  /// 播放调试信息浮层（默认关闭）。
+  bool _playerDebugInfo = false;
+
   String _logPath = '';
   HttpServer? _logServer;
   String? _logDownloadUrl;
@@ -48,6 +52,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
         await UserDataService.getWindowsFullscreenAlwaysOnTop();
     final logEnabled = await UserDataService.getLogEnabled();
     final forceOpenGl = await UserDataService.getForceOpenGl();
+    final playerDebugInfo = await UserDataService.getPlayerDebugInfo();
     String logPath = '';
     if (logEnabled) {
       await AppLogger.initialize();
@@ -58,6 +63,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
     setState(() {
       _windowsFullscreenAlwaysOnTop = windowsFullscreenAlwaysOnTop;
       _forceOpenGl = forceOpenGl;
+      _playerDebugInfo = playerDebugInfo;
       _logEnabled = logEnabled;
       _logPath = logPath;
       _appVersion = appVersion;
@@ -70,6 +76,12 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
   Future<void> _setWindowsFullscreenAlwaysOnTop(bool value) async {
     await UserDataService.setWindowsFullscreenAlwaysOnTop(value);
     setState(() => _windowsFullscreenAlwaysOnTop = value);
+  }
+
+  Future<void> _setPlayerDebugInfo(bool value) async {
+    await UserDataService.savePlayerDebugInfo(value);
+    if (!mounted) return;
+    setState(() => _playerDebugInfo = value);
   }
 
   Future<void> _setForceOpenGl(bool value) async {
@@ -236,6 +248,18 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
             value: _forceOpenGl,
             onChanged: _setForceOpenGl,
           ),
+          // 「播放调试信息」浮层仅 TV / 手机播放器页实现
+          // （lib/screens/tv/player_screen.dart + lib/widgets/player_debug_overlay.dart）；
+          // 桌面版播放器页未接入，且桌面后端无属性查询通道 ⇒ 桌面版不显示此开关。
+          if (!DeviceUtils.isComputer)
+            buildSwitchTile(
+              context: context,
+              title: '播放调试信息',
+              subtitle: '播放时在画面右上角显示播放参数（分辨率/帧率/编码/丢帧）与'
+                  '网络参数（请求数/速率/预取命中），用于排查播放问题；默认关闭',
+              value: _playerDebugInfo,
+              onChanged: _setPlayerDebugInfo,
+            ),
           const SizedBox(height: AppSpacing.lg),
           buildSectionTitle('日志与调试'),
           _buildLogCard(),

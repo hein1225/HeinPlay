@@ -329,17 +329,15 @@ class _MobileLiveScreenState extends State<MobileLiveScreen> {
   Widget _buildSourceCard(LiveSourceConfig source, int index) {
     return Builder(
       key: ValueKey(source.id),
-      builder: (itemContext) => Card(
-        color: AppColors.bgSurface,
+      builder: (itemContext) => Container(
         margin: const EdgeInsets.symmetric(
           horizontal: AppSpacing.md,
           vertical: AppSpacing.xs,
         ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.md),
-        ),
+        // 【2026-11-30 风格统一】玻璃面板卡片（与影视播放页同一套装饰）。
+        decoration: AppGlass.panelDecoration(radius: 16),
         child: InkWell(
-          borderRadius: BorderRadius.circular(AppRadius.md),
+          borderRadius: BorderRadius.circular(16),
           onTap: _sortMode ? null : () => _onSourceTap(source),
           child: Padding(
             padding: const EdgeInsets.symmetric(

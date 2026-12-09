@@ -517,12 +517,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate release notes from README
+        run: |
+          set -euo pipefail
+          python3 tools/gen_release_notes.py "$RELEASE_TAG" > release-notes.md
+          echo "----- release-notes.md -----"
+          cat release-notes.md
+
       - name: Create or update Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: HeinPlay-${{ env.RELEASE_TAG }}
-          body: "更新日志详见 CHANGELOG.md"
+          body_path: release-notes.md
           # 除各平台安装包外，一并附上 Steam 库封面素材（仓库内 steamos-covers/），
           # 便于掌机用户把应用添加为「非 Steam 游戏」后设置库封面与图标。
           files: |

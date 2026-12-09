@@ -56,6 +56,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
       await UpdateService.checkAndPrompt(
         context,
         force: true,
+        manual: true,
         channel: channel,
         platform: _platform,
       );

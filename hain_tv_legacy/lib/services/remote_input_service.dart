@@ -1015,11 +1015,11 @@ class RemoteInputService {
 
     String catHome() {
       final intro =
-          "海因影视是一款基于 Flutter 开发的跨平台影视应用，TV 版支持多源播放、豆瓣数据展示等功能。手机版与 Windows 版本可前往下方开源仓库下载。";
+          "海因影视是一款基于 Flutter 开发的跨平台影视应用，TV 版支持多源播放、豆瓣数据展示等功能。移动版与 Windows 版本可前往下方开源仓库下载。";
       var h =
           "<div class='card'><div class='label'>软件介绍</div><div class='hint' style='line-height:1.6;'>${esc(intro)}</div></div>";
       h +=
-          "<div class='card'><div class='label'>下载与开源</div><div class='hint'>手机版 / Windows 版下载与源码：</div><a class='link' href='https://gitcode.com/gcw_QbmhmbO8/HeinPlay' target='_blank'>国内仓库（GitCode）</a><a class='link' href='https://github.com/hein1225/HeinPlay' target='_blank'>GitHub 仓库</a></div>";
+          "<div class='card'><div class='label'>下载与开源</div><div class='hint'>移动版 / Windows 版下载与源码：</div><a class='link' href='https://gitcode.com/gcw_QbmhmbO8/HeinPlay' target='_blank'>国内仓库（GitCode）</a><a class='link' href='https://github.com/hein1225/HeinPlay' target='_blank'>GitHub 仓库</a></div>";
       return h;
     }
 

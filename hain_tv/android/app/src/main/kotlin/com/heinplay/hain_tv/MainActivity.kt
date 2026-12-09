@@ -16,6 +16,9 @@ class MainActivity : FlutterActivity() {
         private const val APP_CHANNEL = "hain_tv/app"
         private const val SPLASH_CHANNEL = "hain_tv/splash"
 
+        /// 播放期屏幕刷新率通道（与鸿蒙工程同名，Dart 侧可共用封装）。
+        private const val VIDEO_REFRESH_CHANNEL = "hain_tv/video_refresh"
+
         /// 最近一次通过 MethodChannel 下发的 ExoPlayer 缓冲配置。
         /// 当前 video_player_android 插件在内部自行创建 ExoPlayer 实例，
         /// 若要真正生效，需要后续通过 fork video_player_android 或自定义插件
@@ -51,6 +54,39 @@ class MainActivity : FlutterActivity() {
                     "setBufferConfig" -> {
                         bufferConfig = call.arguments<Map<String, Any>?>()
                         result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        // 🔴 2026-12-03：播放期屏幕刷新率控制（对齐鸿蒙 hain_tv/video_refresh 通道）。
+        //
+        //   【为什么需要】24fps 片源在 60Hz 屏上每帧跨 2.5 个刷新周期
+        //   ⇒ 呈现节奏在「2 vsync / 3 vsync」间交替（3:2 judder），观感「一卡一卡」。
+        //   24fps × 120Hz = 5.0 整除 ⇒ 间隔完全均匀。
+        //
+        //   【与鸿蒙的差异】鸿蒙需要绕开引擎的 vsync 投票（无触摸恒 60Hz）；
+        //   Android 没有投票问题，直接给窗口指定 preferredDisplayModeId 即可。
+        //
+        //   【必须回读实际值】设置偏好模式后系统可能仍以原模式合成，
+        //   故这里返回 display.refreshRate 的真实值，由 Dart 侧交给
+        //   mpv 的 display-fps-override 对齐，避免「以为 120、实际 60」的错位。
+        val refreshHandler = VideoRefreshRateHandler(this)
+        MethodChannel(messenger, VIDEO_REFRESH_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setVideoRefreshRate" -> {
+                        val fps = call.argument<Int>("fps") ?: 60
+                        val applied = try {
+                            refreshHandler.setVideoRefreshRate(fps)
+                        } catch (e: Exception) {
+                            android.util.Log.w(
+                                "HeinPlayRefresh",
+                                "设置刷新率失败（已忽略）: ${e.message}"
+                            )
+                            0
+                        }
+                        result.success(applied)
                     }
                     else -> result.notImplemented()
                 }

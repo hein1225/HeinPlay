@@ -403,8 +403,11 @@ class AdFilterEngine {
         finalContent = LocalM3u8Proxy.rewriteToLocalProxy(resolved, baseUrl);
       } else {
         WindowsLogger.log('AdFilterEngine', ' 非 M3U8 内容，包成单分片代理播放列表');
-        finalContent =
-            '#EXTM3U\n#EXTINF:-1,\n$baseUrl/segment?url=${Uri.encodeComponent(effectiveUrl)}\n';
+        // 🔴 2026-12-03：改用 `/s/<base64url>.ts` 主形态 —— 扩展名必须在整条
+        //   URL 最末尾（ffmpeg `av_match_ext` 取最后一个字面点，query 里的
+        //   `.png` 会让它选 image2 demuxer ⇒ 总时长错成 95444s）。
+        finalContent = '#EXTM3U\n#EXTINF:-1,\n'
+            '$baseUrl/s/${LocalM3u8Proxy.encodeBase64Url(effectiveUrl)}.ts\n';
       }
       // 🔴 2026-10-29：mpv 后端**提前**启动「建索引头部段」预热
       //   （plist0 是 mpv 建索引的阻塞项，必须在 open 之前备好）。

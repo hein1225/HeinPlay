@@ -94,7 +94,7 @@ class UpdateService {
           break;
         }
       } else {
-        // 根据平台下载对应 APK：tv 版匹配 tv.apk，手机版匹配 mobile.apk，tvLegacy 匹配 tvlegacy.apk。
+        // 根据平台下载对应 APK：tv 版匹配 tv.apk，移动版匹配 mobile.apk，tvLegacy 匹配 tvlegacy.apk。
         // 为避免文件名同时包含 tv/mobile/tvlegacy 导致误匹配，增加互斥校验。
         final lowerPlatform = platform.toLowerCase();
         final matched = lowerPlatform == 'tv'
@@ -630,6 +630,7 @@ exit
     BuildContext context, {
     bool silent = false,
     bool force = false,
+    bool manual = false,
     UpdateChannel channel = UpdateChannel.domestic,
     String platform = 'tv',
   }) async {
@@ -671,14 +672,18 @@ exit
       return;
     }
 
-    final skipped = await UserDataService.getSkippedVersion();
-    if (skipped == info.version) {
-      if (!silent) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('已跳过版本 ${info.version}')));
+    // 「跳过该版本」只对开启软件时的自动检查生效；
+    // 手动「我的 → 检查更新」忽略跳过记录（用户可反悔，仍需能检查到新版本）。
+    if (!manual) {
+      final skipped = await UserDataService.getSkippedVersion();
+      if (skipped == info.version) {
+        if (!silent) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text('已跳过版本 ${info.version}')));
+        }
+        return;
       }
-      return;
     }
 
     if (platform.toLowerCase() == 'windows') {

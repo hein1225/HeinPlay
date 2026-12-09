@@ -5,16 +5,16 @@ packages:
     dependency: transitive
     description:
       name: archive
-      sha256: de5ac590b8155e4e676088d714bd41ea620449a6adc0f7950c5073874b287ddb
-      url: "https://pub.dev"
+      sha256: "2fda90592c0afd219c5e285618a98da835cd10df38372666093d25dfe457a2d0"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "4.6.0"
+    version: "4.7.1"
   args:
     dependency: transitive
     description:
       name: args
       sha256: d0481093c50b1da8910eb0bb301626d4d8eb7284aa739614d2b394ee09e3ea04
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.7.0"
   async:
@@ -22,7 +22,7 @@ packages:
     description:
       name: async
       sha256: e2eb0491ba5ddb6177742d2da23904574082139b07c1e33b8503b9f46f3e1a37
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.13.1"
   audio_video_progress_bar:
@@ -30,7 +30,7 @@ packages:
     description:
       name: audio_video_progress_bar
       sha256: "552b1f73c56c4c88407999e0a8507176f60c56de3e6d63bc20a0eab48467d4c9"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.0.3"
   boolean_selector:
@@ -38,39 +38,39 @@ packages:
     description:
       name: boolean_selector
       sha256: "8aab1771e1243a5063b8b0ff68042d67334e3feab9e95b9490f9a6ebf73b42ea"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.2"
   cached_network_image:
     dependency: "direct main"
     description:
       name: cached_network_image
-      sha256: f865286d78afe21964f8a22f7e7e798ab6b0cceb6608effe4e31983776f4736f
-      url: "https://pub.dev"
+      sha256: "0cb71977516a1354434893163d74bf5f79b3055d1a7e936fb75095aef0d8a3a9"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "4.0.6"
+    version: "4.0.7"
   cached_network_image_platform_interface:
     dependency: transitive
     description:
       name: cached_network_image_platform_interface
-      sha256: "555e287d3882fbb36cde50d24214cb3f6a272d39c4386e8afe00cb188d35b285"
-      url: "https://pub.dev"
+      sha256: fc48eb93237498afdb88fb2273867e32ec27b01c365e5a19ccc0de5bb11dbccb
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "5.0.3"
+    version: "5.0.4"
   cached_network_image_web:
     dependency: transitive
     description:
       name: cached_network_image_web
-      sha256: "99ba26ba4de2fd5524b84a8c6f14931aaeb25d740a954e92d8249e7be6cd9e31"
-      url: "https://pub.dev"
+      sha256: f75209409e5a723054e5769e49df86f4f1e5c03eaf94aac69ccddfa00373380d
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.0.4"
+    version: "2.0.5"
   characters:
     dependency: transitive
     description:
       name: characters
       sha256: faf38497bda5ead2a8c7615f4f7939df04333478bf32e4173fcb06d428b5716b
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.4.1"
   checked_yaml:
@@ -78,7 +78,7 @@ packages:
     description:
       name: checked_yaml
       sha256: "959525d3162f249993882720d52b7e0c833978df229be20702b33d48d91de70f"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.0.4"
   cli_util:
@@ -86,7 +86,7 @@ packages:
     description:
       name: cli_util
       sha256: ff6785f7e9e3c38ac98b2fb035701789de90154024a75b6cb926445e83197d1c
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.4.2"
   clock:
@@ -94,23 +94,23 @@ packages:
     description:
       name: clock
       sha256: e51d50bca3217c9a9fa2b41a30e4a38971133f5f9ec7a3d57bae095007f1d28e
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.1.3"
   code_assets:
     dependency: transitive
     description:
       name: code_assets
-      sha256: "828110d598123b5ea96c00c9f3c72105bf79f8ee36c20a39b26209ade421ec57"
-      url: "https://pub.dev"
+      sha256: "1ef22a0be3af9370bd9481ac76db114db92bfe75d5ca2b2d7bc911764478a4d9"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.1.0"
+    version: "2.2.0"
   collection:
     dependency: transitive
     description:
       name: collection
       sha256: "2f5709ae4d3d59dd8f7cd309b4e023046b57d8a6c82130785d2b0e5868084e76"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.19.1"
   convert:
@@ -118,7 +118,7 @@ packages:
     description:
       name: convert
       sha256: b30acd5944035672bc15c6b7a8b47d773e41e2f17de064350988c5d02adb1c68
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.1.2"
   crypto:
@@ -126,7 +126,7 @@ packages:
     description:
       name: crypto
       sha256: e3626ae6270383c9e3a549f34c9e4cd26c09ae6a9adaab2bf4737a00340efdc4
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.0.8"
   csslib:
@@ -134,7 +134,7 @@ packages:
     description:
       name: csslib
       sha256: "09bad715f418841f976c77db72d5398dc1253c21fb9c0c7f0b0b985860b2d58e"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.0.2"
   cupertino_icons:
@@ -142,31 +142,31 @@ packages:
     description:
       name: cupertino_icons
       sha256: "41e005c33bd814be4d3096aff55b1908d419fde52ca656c8c47719ec745873cd"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.0.9"
   cupertino_ui:
     dependency: transitive
     description:
       name: cupertino_ui
-      sha256: e003b87afde18cb396ec15928c7894063d64af04462c68df9a1404c461316dd2
-      url: "https://pub.dev"
+      sha256: c3eaf7f5bdfee36deb0b14a4cbf7602f1b6b8d8b8576b81f38fc08c25881c94c
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "1.1.5"
+    version: "1.1.7"
   dbus:
     dependency: transitive
     description:
       name: dbus
-      sha256: f7db8504e715b835f5ebe5fe74604ccd961d504c73389a5d8e81bafc2e2f3612
-      url: "https://pub.dev"
+      sha256: fe6b46eae35441227e9e750656d06a4f40c230fe96e4390da7d7ebc69a60f0b3
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "0.8.0"
+    version: "0.8.1"
   dio:
     dependency: "direct main"
     description:
       name: dio
       sha256: "852ec3b48cc431ac04fff978413c541502b67ffc3e26921e74e3d994694192c1"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "5.11.1"
   dio_web_adapter:
@@ -174,7 +174,7 @@ packages:
     description:
       name: dio_web_adapter
       sha256: "3a1b2cd7be71086f38504956e3ebcd2837288d231ff454bafa78021244102bfc"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.2.2"
   fake_async:
@@ -182,7 +182,7 @@ packages:
     description:
       name: fake_async
       sha256: "5368f224a74523e8d2e7399ea1638b37aecfca824a3cc4dfdf77bf1fa905ac44"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.3.3"
   ffi:
@@ -190,7 +190,7 @@ packages:
     description:
       name: ffi
       sha256: "6d7fd89431262d8f3125e81b50d3847a091d846eafcd4fdb88dd06f36d705a45"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.2.0"
   ffi_leak_tracker:
@@ -198,7 +198,7 @@ packages:
     description:
       name: ffi_leak_tracker
       sha256: "4093d4ef9ca06ffe2786e73bfb25e22aa92112b9bb4ec941f11e3e6b61489a97"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.1.2"
   file:
@@ -206,7 +206,7 @@ packages:
     description:
       name: file
       sha256: a3b4f84adafef897088c160faf7dfffb7696046cb13ae90b508c2cbc95d3b8d4
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "7.0.1"
   fixnum:
@@ -214,7 +214,7 @@ packages:
     description:
       name: fixnum
       sha256: b6dc7065e46c974bc7c5f143080a6764ec7a4be6da1285ececdc37be96de53be
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.1.1"
   flutter:
@@ -226,16 +226,16 @@ packages:
     dependency: transitive
     description:
       name: flutter_cache_manager
-      sha256: "94515cbc3d560e7aefb40cdf683ee3f5063d23f7b689b431b4e7d3dec83bc06a"
-      url: "https://pub.dev"
+      sha256: a42024cf8bbb7e1f4d2875301660f62543601a4c3b20119ea9a683e4d191d0f4
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "3.4.8"
+    version: "3.5.0"
   flutter_js:
     dependency: "direct main"
     description:
       name: flutter_js
       sha256: "046428059ac7bef71e305dc35fc24be933b684684a43e83eab7ebd0dc407ad85"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.8.7"
   flutter_launcher_icons:
@@ -243,7 +243,7 @@ packages:
     description:
       name: flutter_launcher_icons
       sha256: "10f13781741a2e3972126fae08393d3c4e01fa4cd7473326b94b72cf594195e7"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.14.4"
   flutter_localizations:
@@ -266,7 +266,7 @@ packages:
     description:
       name: hooks
       sha256: eaac480a35ec0814146c2c48d96aaa829e0e44a7662c88ae84c9edf4bc35651f
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.2.0"
   html:
@@ -274,7 +274,7 @@ packages:
     description:
       name: html
       sha256: "43b67b8f43321ab066817dfac5619596c98bb1b61624e77203bb4351785f9699"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.15.7"
   http:
@@ -282,7 +282,7 @@ packages:
     description:
       name: http
       sha256: "87721a4a50b19c7f1d49001e51409bddc46303966ce89a65af4f4e6004896412"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.6.0"
   http_parser:
@@ -290,47 +290,47 @@ packages:
     description:
       name: http_parser
       sha256: "178d74305e7866013777bab2c3d8726205dc5a4dd935297175b19a23a2e66571"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.1.2"
   image:
     dependency: transitive
     description:
       name: image
-      sha256: "89ed75b2f8231fe676808c5564f9590d728024ded7ac782a7ed8474f1c95b72a"
-      url: "https://pub.dev"
+      sha256: bc13f61f0f5cb77936e78ae5dae3800f442718dac5d2bc4654f03c239230ed0c
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "4.12.0"
+    version: "4.13.1"
   intl:
     dependency: transitive
     description:
       name: intl
       sha256: "1ca20c894b1717686a2319b8548763d812bc0aabdac580420a44c5178c57a867"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.20.3"
   jni:
     dependency: transitive
     description:
       name: jni
-      sha256: d8df6dab6847855512fe44dd9032b0bbe34dda7bf7597e41d30750879779813f
-      url: "https://pub.dev"
+      sha256: "19764f78f6b9e0d40f6395b04649d1046eb57f5ccf05afce50cc63e5a82777b0"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "1.1.1"
+    version: "1.2.1"
   jni_flutter:
     dependency: transitive
     description:
       name: jni_flutter
-      sha256: "0dd33d67797560f66e961a6053882d4df54bd345bf063b8fe7ea133f7ad8b191"
-      url: "https://pub.dev"
+      sha256: "586594ad345b403bda8a794b0b8a9e34298238b86c2a7d7f15160b092fe9ef3d"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "1.0.4+1"
+    version: "1.1.0"
   jni_util:
     dependency: transitive
     description:
       name: jni_util
       sha256: "1ba86da04a5f2bf18fde2edb235587e70c5b0fc5bd4ba955f46b00942c3fc35f"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.0.0"
   js:
@@ -338,7 +338,7 @@ packages:
     description:
       name: js
       sha256: "53385261521cc4a0c4658fd0ad07a7d14591cf8fc33abbceae306ddb974888dc"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.7.2"
   json_annotation:
@@ -346,7 +346,7 @@ packages:
     description:
       name: json_annotation
       sha256: "2a743920d81b7910627f68ee2c9ac1fc0bfee32b9fc3403587d7c6791ca12f80"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.12.0"
   leak_tracker:
@@ -354,7 +354,7 @@ packages:
     description:
       name: leak_tracker
       sha256: "33e2e26bdd85a0112ec15400c8cbffea70d0f9c3407491f672a2fad47915e2de"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "11.0.2"
   leak_tracker_flutter_testing:
@@ -362,7 +362,7 @@ packages:
     description:
       name: leak_tracker_flutter_testing
       sha256: "1dbc140bb5a23c75ea9c4811222756104fbcd1a27173f0c34ca01e16bea473c1"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.0.10"
   leak_tracker_testing:
@@ -370,7 +370,7 @@ packages:
     description:
       name: leak_tracker_testing
       sha256: "8d5a2d49f4a66b49744b23b018848400d23e54caf9463f4eb20df3eb8acb2eb1"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.0.2"
   logging:
@@ -378,7 +378,7 @@ packages:
     description:
       name: logging
       sha256: c8245ada5f1717ed44271ed1c26b8ce85ca3228fd2ffdb75468ab01979309d61
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.3.0"
   matcher:
@@ -386,7 +386,7 @@ packages:
     description:
       name: matcher
       sha256: "31bd099b47c10cd1aeb55146a2d46ce0277630ecef3f7dae54ad7873f36696cd"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.12.20"
   material_color_utilities:
@@ -394,23 +394,23 @@ packages:
     description:
       name: material_color_utilities
       sha256: "9c337007e82b1889149c82ed242ed1cb24a66044e30979c44912381e9be4c48b"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.13.0"
   material_ui:
     dependency: transitive
     description:
       name: material_ui
-      sha256: feb289df1e5f9ed9522f9fe3d909432a7f7bc76943f16abad09f80a16cd25196
-      url: "https://pub.dev"
+      sha256: a6b19012df437a356cbc01f8ea22a105e07194c47c9a6009da0032a0ce35c4ab
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "1.9.0"
+    version: "1.11.1"
   meta:
     dependency: transitive
     description:
       name: meta
       sha256: "307249ce4ff29d58a18e97f6345f539382eb9c9c29ecda628900f31de0443dd9"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.19.0"
   mime:
@@ -418,31 +418,31 @@ packages:
     description:
       name: mime
       sha256: bd47de35f07e27267e69c8c8b22edf9473bfee170a60d60fcc93730c5144b7f6
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.0"
   objective_c:
     dependency: transitive
     description:
       name: objective_c
-      sha256: "5c80c2ad6e2c0397de5db38c6d653e69616a3397e13aa7633bf39eb668f2041b"
-      url: "https://pub.dev"
+      sha256: c965d264fd4b0b4dd402dce9d049b70656bf98d3ca108b9bc55d2544ceadbe5e
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "9.6.2"
+    version: "9.6.4"
   octo_image:
     dependency: transitive
     description:
       name: octo_image
-      sha256: "1db70031049945ac032e3d1c7a53739ce8c3f721d0e3c15aecfc2858ea5112a4"
-      url: "https://pub.dev"
+      sha256: "1eabd04ba4371863a91a063feba8069f0f15c4ad9d9a72fbcd3cab1ecd86ea6c"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.1.3"
+    version: "2.1.5"
   open_filex:
     dependency: "direct main"
     description:
       name: open_filex
       sha256: "9976da61b6a72302cf3b1efbce259200cd40232643a467aac7370addf94d6900"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.7.0"
   package_config:
@@ -450,7 +450,7 @@ packages:
     description:
       name: package_config
       sha256: ffcf4cf3d6c0b74ac43708d9f56625506e8a68aa935abe9d267a7330f320eb5d
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.0.0"
   package_info_plus:
@@ -458,7 +458,7 @@ packages:
     description:
       name: package_info_plus
       sha256: "73ef2cd5c11a7548f9b7f6fc2a4f6113de2e64aa2a70de63feede95548822908"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "10.2.2"
   package_info_plus_platform_interface:
@@ -466,7 +466,7 @@ packages:
     description:
       name: package_info_plus_platform_interface
       sha256: db762cb2f4f25ee60fb6359773861b0f199e00b90d237bd85a76a1e806b46ef4
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.1.0"
   path:
@@ -474,7 +474,7 @@ packages:
     description:
       name: path
       sha256: "75cca69d1490965be98c73ceaea117e8a04dd21217b37b292c9ddbec0d955bc5"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.9.1"
   path_provider:
@@ -482,7 +482,7 @@ packages:
     description:
       name: path_provider
       sha256: a7f4874f987173da295a61c181b8ee71dab59b332a486b391babf26a1b884825
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.6"
   path_provider_android:
@@ -490,7 +490,7 @@ packages:
     description:
       name: path_provider_android
       sha256: "69cbd515a62b94d32a7944f086b2f82b4ac40a1d45bebfc00813a430ab2dabcd"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.3.1"
   path_provider_foundation:
@@ -498,7 +498,7 @@ packages:
     description:
       name: path_provider_foundation
       sha256: "2a376b7d6392d80cd3705782d2caa734ca4727776db0b6ec36ef3f1855197699"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.6.0"
   path_provider_linux:
@@ -506,7 +506,7 @@ packages:
     description:
       name: path_provider_linux
       sha256: "58c2005f147315b11e9b4a7bc889cd5203e250cba8e3f012dae259b4972b5c16"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.2.2"
   path_provider_platform_interface:
@@ -514,7 +514,7 @@ packages:
     description:
       name: path_provider_platform_interface
       sha256: "484838772624c3a4b94f1e44a3e19897fee738f2d5c4ce448443b0417f7c9dda"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.3"
   path_provider_windows:
@@ -522,7 +522,7 @@ packages:
     description:
       name: path_provider_windows
       sha256: bd6f00dbd873bfb70d0761682da2b3a2c2fccc2b9e84c495821639601d81afe7
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.3.0"
   permission_handler:
@@ -530,7 +530,7 @@ packages:
     description:
       name: permission_handler
       sha256: fe54465bcc62a4564c6e4db337bbaded6c0c0fa6e10487414436d163114784f6
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "12.0.3"
   permission_handler_android:
@@ -538,7 +538,7 @@ packages:
     description:
       name: permission_handler_android
       sha256: "1e3bc410ca1bf84662104b100eb126e066cb55791b7451307f9708d4007350e6"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "13.0.1"
   permission_handler_apple:
@@ -546,7 +546,7 @@ packages:
     description:
       name: permission_handler_apple
       sha256: "82d31c9b321c45785ccd73bce9c63af17037116193b4000b998a4363059adb6e"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "9.6.5"
   permission_handler_html:
@@ -554,7 +554,7 @@ packages:
     description:
       name: permission_handler_html
       sha256: "6ea98b3f17f60d3b527f2647ed2ab4dc0f6bfe25b22cb1c363f5d8f62252f6ac"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.1.4+1"
   permission_handler_platform_interface:
@@ -562,7 +562,7 @@ packages:
     description:
       name: permission_handler_platform_interface
       sha256: ed86a61c190258fdd65de395ea0632822e3415c1faec38eae0c31b479c28a531
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.4.1"
   permission_handler_windows:
@@ -577,7 +577,7 @@ packages:
     description:
       name: petitparser
       sha256: "2f1564aadb14215e478563b5406cb80729d022158c01dc50c96013c2f7eb4790"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "7.1.0"
   platform:
@@ -585,7 +585,7 @@ packages:
     description:
       name: platform
       sha256: a36d119c13416516a7b5913fbe8af8531e11633d784c550b2125f76c758524ec
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.2.0"
   plugin_platform_interface:
@@ -593,7 +593,7 @@ packages:
     description:
       name: plugin_platform_interface
       sha256: "4820fbfdb9478b1ebae27888254d445073732dae3d6ea81f0b7e06d5dedc3f02"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.8"
   pointycastle:
@@ -601,7 +601,7 @@ packages:
     description:
       name: pointycastle
       sha256: "4be0097fcf3fd3e8449e53730c631200ebc7b88016acecab2b0da2f0149222fe"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.9.1"
   posix:
@@ -609,7 +609,7 @@ packages:
     description:
       name: posix
       sha256: "613646d076944f3acc125830af935b48d4b8a57a388691547bbfd25b434f4d63"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "6.5.4"
   pub_semver:
@@ -617,7 +617,7 @@ packages:
     description:
       name: pub_semver
       sha256: "261236774e8b1d69cfc6b9eabbc96c40f25e7a2d6b171f3385d4f65d5734fb24"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.2.1"
   qr:
@@ -625,7 +625,7 @@ packages:
     description:
       name: qr
       sha256: "2c0189dca64a3ab08dda7acd7911c89af2374f08eb4eaded3e8ef4609f3b9c8b"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.0.3"
   qr_flutter:
@@ -633,7 +633,7 @@ packages:
     description:
       name: qr_flutter
       sha256: "5095f0fc6e3f71d08adef8feccc8cea4f12eec18a2e31c2e8d82cb6019f4b097"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.1.0"
   record_use:
@@ -641,7 +641,7 @@ packages:
     description:
       name: record_use
       sha256: "1cb8564af8d43b464294411db9217f5ec04891c6f22ee2c32d73ae05e88a6bd2"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.1.1"
   rxdart:
@@ -649,7 +649,7 @@ packages:
     description:
       name: rxdart
       sha256: "5c3004a4a8dbb94bd4bf5412a4def4acdaa12e12f269737a5751369e12d1a962"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.28.0"
   screen_brightness:
@@ -657,7 +657,7 @@ packages:
     description:
       name: screen_brightness
       sha256: e0edf92c08889e8f493cde291e7c687db2b4a1471f2371c074070b75d7c7d79b
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.11"
   screen_brightness_android:
@@ -665,7 +665,7 @@ packages:
     description:
       name: screen_brightness_android
       sha256: "2008ad8e9527cc968f7a4de1ec58b476d495b3c612a149dbd6550c4f046da147"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.6"
   screen_brightness_ios:
@@ -673,7 +673,7 @@ packages:
     description:
       name: screen_brightness_ios
       sha256: "352d355e8523a186ba1e494b74218e5ca96e51975a0630b8ed89fbb7ff609762"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.4"
   screen_brightness_macos:
@@ -681,7 +681,7 @@ packages:
     description:
       name: screen_brightness_macos
       sha256: b0957237b842d846a84363b69f229b339a8f91faced55041e245b2ebff7b0142
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.4"
   screen_brightness_ohos:
@@ -689,7 +689,7 @@ packages:
     description:
       name: screen_brightness_ohos
       sha256: "569a2c97909a50894b81487619eb7654f5358443a5af05f840c19261f49c0940"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.4"
   screen_brightness_platform_interface:
@@ -697,7 +697,7 @@ packages:
     description:
       name: screen_brightness_platform_interface
       sha256: "2de60c0ba569b898950029cc1f7e9dd72bda44a22beb5054aac331cb6fce2ff2"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.2"
   screen_brightness_windows:
@@ -705,7 +705,7 @@ packages:
     description:
       name: screen_brightness_windows
       sha256: "368b9c822e1671de81616e48150006e39eff2a434957e47ee638b09a32b2297c"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.2"
   screen_retriever:
@@ -713,7 +713,7 @@ packages:
     description:
       name: screen_retriever
       sha256: ace919117a7520c13a50a6259e60c4a0d4cbe98809468792a91b5c5adada2aa6
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.2.2"
   screen_retriever_linux:
@@ -721,7 +721,7 @@ packages:
     description:
       name: screen_retriever_linux
       sha256: "7b52006a5ceae1f3d5af7f77188c3290d6e7d8ded16d99809bea84967c65c257"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.2.2"
   screen_retriever_macos:
@@ -729,7 +729,7 @@ packages:
     description:
       name: screen_retriever_macos
       sha256: a1489b99cce597c45a54b9aae1cd94c8d4705353b7e0bb2457a6e4de44e0ad8a
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.2.2"
   screen_retriever_platform_interface:
@@ -737,7 +737,7 @@ packages:
     description:
       name: screen_retriever_platform_interface
       sha256: "94a5535277510a63184ca178ce12a1449bc0b38618879aa1c18bf57369c5064a"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.2.2"
   screen_retriever_windows:
@@ -745,7 +745,7 @@ packages:
     description:
       name: screen_retriever_windows
       sha256: dafc6922b0bfbf1d48cf3ccbf519b4fff47bdcb820da1728ea6db675fecc9324
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.2.2"
   shared_preferences:
@@ -753,7 +753,7 @@ packages:
     description:
       name: shared_preferences
       sha256: "1e85e0dccf5b4a016077fea7dfbb4a7cb39c759ac1596fcf60c06deadb7da91f"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.5.6"
   shared_preferences_android:
@@ -761,23 +761,23 @@ packages:
     description:
       name: shared_preferences_android
       sha256: "1e12aafe408aa50da80edfd679a2a6bf63ba7ab37c7fa98286da459a757b3399"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.28"
   shared_preferences_foundation:
     dependency: transitive
     description:
       name: shared_preferences_foundation
-      sha256: "4e396ac6f8751ab7d2d6e27f22f32c8350b07006028d534f5221503382f1fa69"
-      url: "https://pub.dev"
+      sha256: "89435cb71ecb1ad1bf29ef73a381f871a06f433d4182b7e2ba7243b02b2c544b"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.6.1"
+    version: "2.6.2"
   shared_preferences_linux:
     dependency: transitive
     description:
       name: shared_preferences_linux
       sha256: "580abfd40f415611503cae30adf626e6656dfb2f0cee8f465ece7b6defb40f2f"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.1"
   shared_preferences_platform_interface:
@@ -785,7 +785,7 @@ packages:
     description:
       name: shared_preferences_platform_interface
       sha256: "649dc798a33931919ea356c4305c2d1f81619ea6e92244070b520187b5140ef9"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.2"
   shared_preferences_web:
@@ -793,7 +793,7 @@ packages:
     description:
       name: shared_preferences_web
       sha256: c49bd060261c9a3f0ff445892695d6212ff603ef3115edbb448509d407600019
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.3"
   shared_preferences_windows:
@@ -801,7 +801,7 @@ packages:
     description:
       name: shared_preferences_windows
       sha256: "94ef0f72b2d71bc3e700e025db3710911bd51a71cefb65cc609dd0d9a982e3c1"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.1"
   sky_engine:
@@ -814,55 +814,55 @@ packages:
     description:
       name: source_span
       sha256: "56a02f1f4cd1a2d96303c0144c93bd6d909eea6bee6bf5a0e0b685edbd4c47ab"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.10.2"
   sqflite:
     dependency: transitive
     description:
       name: sqflite
-      sha256: "21a9750de2deb464946e9f41c7ddf176e25553618afdfc774868cd454990c06a"
-      url: "https://pub.dev"
+      sha256: ed2ff27268e051bde8f0848d6ab86e0f6c01566484d3d358a46ff5e842b36216
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.4.5"
+    version: "2.4.6"
   sqflite_android:
     dependency: transitive
     description:
       name: sqflite_android
-      sha256: "3986f4cbdde19ca538aae877981c5a53400dcc4601499df18e7ed9e848a0bdd4"
-      url: "https://pub.dev"
+      sha256: e75917dbfe721e6938fc4ff18d3e61549f17cf88a4eba189e2b270290d0c9be3
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.4.5"
+    version: "2.4.6"
   sqflite_common:
     dependency: transitive
     description:
       name: sqflite_common
-      sha256: b80e94ff0d551d5f1f8c7d14348d29b576cca3ae30f6e195a7c380552c32b1e0
-      url: "https://pub.dev"
+      sha256: "35a65713b6695fbc5f3596921c8af1dfe767942c96b6c5c80a739b16a10d47eb"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.5.14"
+    version: "2.5.17"
   sqflite_darwin:
     dependency: transitive
     description:
       name: sqflite_darwin
-      sha256: "8de68fc306040f992aaf378750c16f95e4298c4bb150dd45091d75e42b1f08ee"
-      url: "https://pub.dev"
+      sha256: "6ef57df819b502e306d0b58ba6cb614952d294b825c003feba3c47764c20a825"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.4.4+1"
+    version: "2.4.6"
   sqflite_platform_interface:
     dependency: transitive
     description:
       name: sqflite_platform_interface
-      sha256: "5b611dbcb9bab33e7073594ecac111bf0a86ffc342652c2081160d7038a45fb6"
-      url: "https://pub.dev"
+      sha256: "7bfeb7f9e09761147e8e3a4ff3f1d8979fe46a736f03f3805f572599ade69308"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.4.3"
+    version: "2.4.4"
   stack_trace:
     dependency: transitive
     description:
       name: stack_trace
       sha256: "277654b3034d17ac6f9f1cb5595db011b1d5d41e8806866db28e0abaa101c490"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.12.2"
   stream_channel:
@@ -870,7 +870,7 @@ packages:
     description:
       name: stream_channel
       sha256: "969e04c80b8bcdf826f8f16579c7b14d780458bd97f56d107d3950fdbeef059d"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.1.4"
   string_scanner:
@@ -878,7 +878,7 @@ packages:
     description:
       name: string_scanner
       sha256: "921cd31725b72fe181906c6a94d987c78e3b98c2e205b397ea399d4054872b43"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.4.1"
   sync_http:
@@ -886,23 +886,23 @@ packages:
     description:
       name: sync_http
       sha256: "7f0cd72eca000d2e026bcd6f990b81d0ca06022ef4e32fb257b30d3d1014a961"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.3.1"
   synchronized:
     dependency: transitive
     description:
       name: synchronized
-      sha256: b3d516dbd3757ff2a458735e4f6cbac9ff261f576f6e87bcb17feabb39e657c5
-      url: "https://pub.dev"
+      sha256: a77637ebe1460f3b48cac89a790d2eb634f0a8593cab0d3f340c6db174ba9b94
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "3.5.0"
+    version: "3.6.1+1"
   term_glyph:
     dependency: transitive
     description:
       name: term_glyph
       sha256: "7f554798625ea768a7518313e58f83891c7f5024f88e46e7182a4558850a4b8e"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.2.2"
   test_api:
@@ -910,7 +910,7 @@ packages:
     description:
       name: test_api
       sha256: "2a122cbe059f8b610d3a5415f42e255b6c17b1f21eee1d960f31080237fb4f11"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.7.12"
   typed_data:
@@ -918,7 +918,7 @@ packages:
     description:
       name: typed_data
       sha256: f9049c039ebfeb4cf7a7104a675823cd72dba8297f264b6637062516699fa006
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.4.0"
   url_launcher:
@@ -926,23 +926,23 @@ packages:
     description:
       name: url_launcher
       sha256: e8cc955c97e06df9879140a1fe301f3d493f01b7c62dec7f46834be31d7e9fda
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "6.3.3"
   url_launcher_android:
     dependency: transitive
     description:
       name: url_launcher_android
-      sha256: "611e87fb320b70d1dd721dc46af89c98aceccea9b31fde49e084591414e0c610"
-      url: "https://pub.dev"
+      sha256: b8073b1e5173d63afe1a18985a75896d72f759d3bc1817eb1ae8d26e8527cceb
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "6.3.33"
+    version: "6.3.35"
   url_launcher_ios:
     dependency: transitive
     description:
       name: url_launcher_ios
       sha256: "8faa1aab294f1ab4040b43660c887b0418d5fa4f0cffef76a484e6aa1092eb4a"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "6.4.2"
   url_launcher_linux:
@@ -950,7 +950,7 @@ packages:
     description:
       name: url_launcher_linux
       sha256: "10f86fef4c2c43563fa6c211ff9cf757adf4d3ab762c56bd430664a947d70cd0"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.2.3"
   url_launcher_macos:
@@ -958,7 +958,7 @@ packages:
     description:
       name: url_launcher_macos
       sha256: "5e835a3b869c2d70325349c81c5a45c28e20791265b67b2669da6b08c5cd5201"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.2.6"
   url_launcher_platform_interface:
@@ -966,7 +966,7 @@ packages:
     description:
       name: url_launcher_platform_interface
       sha256: "552f8a1e663569be95a8190206a38187b531910283c3e982193e4f2733f01029"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.3.2"
   url_launcher_web:
@@ -974,7 +974,7 @@ packages:
     description:
       name: url_launcher_web
       sha256: "85c81589622fbc87c1c683aaea164d3604a7777495a79d91e39ffcdec39ddb34"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.3"
   url_launcher_windows:
@@ -982,7 +982,7 @@ packages:
     description:
       name: url_launcher_windows
       sha256: "6c5ad3f22cd4c38e089b81963b3cd7bb83b111b2df5dce008bb066162f42e429"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.1.6"
   uuid:
@@ -990,7 +990,7 @@ packages:
     description:
       name: uuid
       sha256: "9b129329f58692f6e6578329498a8fe9fbe98f090beb764ffbb8ee2eadd01dcd"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "4.6.0"
   vector_math:
@@ -998,7 +998,7 @@ packages:
     description:
       name: vector_math
       sha256: fa49e1674cb84acb900141714e6c6e1f9ae099827c24d141430ff6819db4e1bc
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.4"
   video_player:
@@ -1006,7 +1006,7 @@ packages:
     description:
       name: video_player
       sha256: "07ae1e03f2d4c8e2e9a75ee678f90acbc4506d4458a9c628512d119a1eee5754"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.14.1"
   video_player_android:
@@ -1020,16 +1020,16 @@ packages:
     dependency: transitive
     description:
       name: video_player_avfoundation
-      sha256: "7d620d8c69d00c158a5c57bf3d2a051833b547631203ff724664fbf301024bc1"
-      url: "https://pub.dev"
+      sha256: "5af728d811c218fdc100b7e89bcda789fe34d36d53a968912011bc2d7df14b46"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
-    version: "2.12.3"
+    version: "2.12.4"
   video_player_platform_interface:
     dependency: transitive
     description:
       name: video_player_platform_interface
       sha256: "92c0fbabe20c788e71fd10d26cea998d0d253282e65d145aed0818731cf593ce"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "6.9.0"
   video_player_web:
@@ -1037,7 +1037,7 @@ packages:
     description:
       name: video_player_web
       sha256: "9f3c00be2ef9b76a95d94ac5119fb843dca6f2c69e6c9968f6f2b6c9e7afbdeb"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "2.4.0"
   visibility_detector:
@@ -1045,7 +1045,7 @@ packages:
     description:
       name: visibility_detector
       sha256: dd5cc11e13494f432d15939c3aa8ae76844c42b723398643ce9addb88a5ed420
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.4.0+2"
   vlc_player:
@@ -1060,7 +1060,7 @@ packages:
     description:
       name: vm_service
       sha256: "89b11d62e1040ee681af3b4f1c97a803ecbf010c6e8b9c5896ee5b08c3bf7b78"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "15.4.0"
   volume_controller:
@@ -1068,7 +1068,7 @@ packages:
     description:
       name: volume_controller
       sha256: a77534cf64fab42c47b7fc7a9fdc85fb8566c9477790bd1de53e3ed7991f0c94
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.7.1"
   wakelock_plus:
@@ -1076,7 +1076,7 @@ packages:
     description:
       name: wakelock_plus
       sha256: "39a1d99085cf3190d41305bca05f0c0d77522f355f7f99bb648ee231192d9d68"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.8.2"
   wakelock_plus_platform_interface:
@@ -1084,7 +1084,7 @@ packages:
     description:
       name: wakelock_plus_platform_interface
       sha256: "764c25504562abc8ac3406f5d175f126b276e6ba916c7c2675690b73368ca384"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.7.0"
   web:
@@ -1092,7 +1092,7 @@ packages:
     description:
       name: web
       sha256: e119e82ac4795c7925103b7cf3768191f33941b99e7ccffbd6c645201d9f606b
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.1.2"
   win32:
@@ -1100,7 +1100,7 @@ packages:
     description:
       name: win32
       sha256: a0b93865d5644f11cf6a8c3f6db909f1ec168958b5805f6cc684adea957cd63d
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "6.4.0"
   window_manager:
@@ -1108,7 +1108,7 @@ packages:
     description:
       name: window_manager
       sha256: "05c231fd7b23d2380f14c5cc10b7b93d60d4fa4a2fb4e0f032de27e44b5560e9"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "0.5.2"
   xdg_directories:
@@ -1116,7 +1116,7 @@ packages:
     description:
       name: xdg_directories
       sha256: "7a3f37b05d989967cdddcbb571f1ea834867ae2faa29725fd085180e0883aa15"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "1.1.0"
   xml:
@@ -1124,7 +1124,7 @@ packages:
     description:
       name: xml
       sha256: "0fe8cc98946def31cbcbc8734aa4067031e6f65ea3a78a508060bfed2200bfeb"
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "7.1.0"
   yaml:
@@ -1132,7 +1132,7 @@ packages:
     description:
       name: yaml
       sha256: f67cdd8e07d3c6329146aaef1ba043542b3134c12489f553ca9a7435d1068aea
-      url: "https://pub.dev"
+      url: "https://mirrors.cloud.tencent.com/dart-pub/"
     source: hosted
     version: "3.1.4"
 sdks:

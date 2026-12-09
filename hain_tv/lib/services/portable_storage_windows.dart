@@ -141,7 +141,7 @@ class PortablePathProviderWindows extends PathProviderPlatform {
 /// jsonEncode 并 flush 落盘**，同步编码直接阻塞主 isolate 1~2 秒；进入直播页时
 /// `_loadChannels`（解码 6MB 缓存）+ `_saveCurrentChannel`（编码整表）正好连在一起，
 /// 表现为「起播前明显卡一下」。安卓用原生 SharedPreferences 逐键增量写，写 82 字节
-/// 是瞬时的，所以同一个后端在安卓上起播很快。
+/// 是瞬时的，所以同一个 fvp 后端在安卓上起播很快。
 ///
 /// 因此这里做两件事：
 /// 1. **大值外置**：超过 [_bigValueThreshold] 的字符串值不再内联进主表，而是单独写

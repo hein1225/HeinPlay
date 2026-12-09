@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application
+        android:label="海因影视"
+        tools:replace="android:label">
+        <!-- 🔴 2026-12-08：应用名恢复为「海因影视」。
+
+             此前（2026-12-03）此处覆盖为「海因影视 移动版」，用户明确要求
+             **安装后桌面显示名称仍是「海因影视」**。版本区分改由登录页
+             副标题承担（该处曾写「移动版」，现已改回「移动版」）。 -->
+    </application>
+
+</manifest>

@@ -52,6 +52,10 @@ class UserDataService {
   static const String _playerBackendKey = 'player_backend';
   static const String _livePlayerBackendKey = 'live_player_backend';
   static const String _autoSkipOpeningEndingKey = 'auto_skip_opening_ending';
+  /// 「播放调试信息」开关：打开后播放页显示播放参数 / 网络参数浮层。
+  /// 默认**关闭**（与 TV / 安卓移动版同口径）。
+  static const String _playerDebugInfoKey = 'player_debug_info';
+
   static const String _autoPlayNextEpisodeKey = 'auto_play_next_episode';
   static const String _defaultQualityKey = 'default_quality';
   static const String _autoSwitchPlayerKey = 'auto_switch_player';
@@ -631,6 +635,18 @@ class UserDataService {
   static Future<bool> getAutoSkipOpeningEnding() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(_autoSkipOpeningEndingKey) ?? true;
+  }
+
+  /// 保存「播放调试信息」开关（默认关闭）。
+  static Future<void> savePlayerDebugInfo(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_playerDebugInfoKey, enabled);
+  }
+
+  /// 读取「播放调试信息」开关。
+  static Future<bool> getPlayerDebugInfo() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_playerDebugInfoKey) ?? false;
   }
 
   static Future<void> saveAutoPlayNextEpisode(bool enabled) async {

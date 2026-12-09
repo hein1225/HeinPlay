@@ -91,7 +91,11 @@ String? applyStartTrimToPlaylist(
   for (var i = 0; i < lines.length; i++) {
     final t = lines[i].trim();
     if (t.isEmpty || t.startsWith('#')) continue;
-    if (!t.contains('/segment?url=')) continue;
+    // 🔴 2026-12-02：分片代理 URL 主形态为 `/s.ts?u=<base64url>`，
+    //   判据统一走 [_isProxySegmentLine]（兼容新旧所有形态）。
+    if (!_isProxySegmentLine(t)) {
+      continue;
+    }
     if (extractCdnUrlFromProxyUrl(t) == targetCdnUrl) {
       cut = i;
       break;
@@ -127,15 +131,159 @@ String? applyStartTrimToPlaylist(
   return out.join('\n');
 }
 
+/// 🔴🔴🔴 2026-12-02：判断一行是否是**本地代理的分片行**（兼容全部历史形态）。
+///
+/// | 形态 | 路径 | 参数 | 时期 |
+/// |---|---|---|---|
+/// | 新（**主**） | `/s/<base64url>.ts` | — | 2026-12-02 起 |
+/// | 中途 | `/s.ts` | `u=<base64url>` | 2026-12-02（**无效**：ext 会变成 `ts?u=…`） |
+/// | 过渡 | `/segment.ts` | `url=<percent>` | 2026-12-02（**无效**：点号在 query 里） |
+/// | 旧 | `/segment` | `url=<percent>` | 历史 |
+///
+/// 判据只看「路径 + 参数名」，不依赖参数值 ⇒ 对三种形态都成立。
+bool _isProxySegmentLine(String line) {
+  final t = line.trim();
+  if (t.isEmpty || t.startsWith('#')) return false;
+  return t.contains('/s/') ||
+      t.contains('/s.ts?u=') ||
+      t.contains('/segment.ts?url=') ||
+      t.contains('/segment?url=');
+}
+
 /// 🔴 2026-10-24（第十五轮）：从代理分片 URL 中解出 CDN 原始 URL（纯函数）。
+///
+/// 🔴🔴🔴 2026-12-02：**兼容 base64url 新形态** `/s.ts?u=<base64url>`。
+///   旧形态 `/segment?url=<percent-encoded>` 仍保留（老缓存列表可能还在用）。
 String extractCdnUrlFromProxyUrl(String proxyUrl) {
+  return extractCdnUrlFromProxyPath(proxyUrl);
+}
+
+/// 🔴🔴🔴 2026-12-02：base64url 编解码（**RFC 4648 §5，无 padding**）。
+/// 【为什么必须用它，而不是 percent-encoding】
+///   ffmpeg 的 demuxer 选择靠 `av_match_ext()`（libavformat/format.c）：
+///
+///       int av_match_ext(const char *filename, const char *extensions)
+///       {
+///           ext = strrchr(filename, '.');      // ★ 整个字符串的**最后一个点**
+///           if (ext) return av_match_name(ext + 1, extensions);
+///           return 0;
+///       }
+///
+///   `strrchr` **不做 URL 解析** —— 它在整条 URL 字符串里找最后一个字面 `.`。
+///   而 `hls.c` 的 `read_data()` 选分片 demuxer 时正是这么调的：
+///
+///       url = av_strdup(pls->segments[0]->url);
+///       ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
+///
+///   ⇒ **query 参数里的点号会毁掉一切**。
+///   本源 `play.ly166.com:65` 的分片后缀是 `.png`（内容是 TS 负载 + PNG 头伪装），
+///   于是旧 URL：
+///       http://127.0.0.1:40277/segment?url=https%3A%2F%2F…%2Findex9cbadeA6C499gCaC.png
+///   的**最后一个点**在 query 里的 `.png` ⇒ ext = "png"
+///   ⇒ image2 demuxer 拿到满分 ⇒ 把 TS 当 PNG 解
+///   ⇒ `Video: png` + `error reading packet: Invalid argument` ⇒ 起播失败。
+///
+///   ⚠️ 2026-12-02 的教训：把路径从 `/segment` 改成 `/segment.ts` **完全无效**
+///      —— 因为点号在 query 里，位置比路径更靠后。
+///   ⚠️ 第二个教训：改成 `/s.ts?u=<base64url>` **同样无效**
+///      —— `strrchr` 找到 `.ts` 的点后，ext 变成了 `"ts?u=aHR0cHM6…"`
+///      （`av_match_name` 拿它比对 "ts,m2t,…" 仍然不匹配）。
+///      ⇒ **扩展名必须在整条 URL 的最末尾**。
+///
+/// 【base64url 为什么能解决】
+///   base64url 字符集是 `A-Za-z0-9-_`（`+` `/` → `-` `_`，去掉 `=` padding）
+///   ⇒ **不含任何字面点号**。
+///   新 URL 把 base64 放在**路径**里、`.ts` 放在**最末尾**：
+///       http://127.0.0.1:40277/s/aHR0cHM6Ly9wbGF5Lmx5MTY2LmNvbTo2NS92aWRlb3Mv…cG5n.ts
+///   ⇒ 最后一个字面点就是 `.ts` 的那个 ⇒ `av_match_ext` 得 "ts"
+///   ⇒ 命中 **mpegts** demuxer（正确）。
+///   （主机名里的点如 `127.0.0.1` 都在路径之前，`strrchr` 只会找最后一个，无影响。）
+///
+///   同时它对 AVPlayer（不看后缀）与 avplayer 后端**完全无副作用**。
+String encodeBase64Url(String plain) {
+  final bytes = utf8.encode(plain);
+  final b64 = base64Url.encode(bytes);
+  return b64.replaceAll('=', '');
+}
+
+/// base64url 解码（容忍缺失的 padding；非 base64url 输入返回空串）。
+String decodeBase64Url(String encoded) {
+  if (encoded.isEmpty) return '';
   try {
-    final uri = Uri.parse(proxyUrl);
-    final encoded = uri.queryParameters['url'];
-    if (encoded == null || encoded.isEmpty) return '';
-    return Uri.decodeComponent(encoded);
+    var s = encoded.replaceAll('-', '+').replaceAll('_', '/');
+    // 补齐 padding（base64 长度需为 4 的倍数）。
+    while (s.length % 4 != 0) {
+      s += '=';
+    }
+    return utf8.decode(base64.decode(s), allowMalformed: true);
   } catch (_) {
     return '';
+  }
+}
+
+/// 🔴🔴🔴 2026-12-02：从**代理分片 URL 的路径**解出 CDN 原始 URL。
+///
+/// 【主形态】`/s/<base64url>.ts`
+///   base64url 在**路径**里、`.ts` 在**最末尾** ⇒ ffmpeg `av_match_ext` 得 "ts"。
+///   （见 [encodeBase64Url] 的 ffmpeg 源码级分析。）
+///
+/// 【兼容旧形态】
+///   · `/segment?url=<percent-encoded>`
+///   · `/segment.ts?url=<percent-encoded>`
+///   · `/s.ts?u=<base64url>`（2026-12-02 中途形态，实测无效但一并兼容）
+String extractCdnUrlFromProxyPath(String proxyUrl) {
+  try {
+    final uri = Uri.parse(proxyUrl);
+    final path = uri.path;
+
+    // ---- 主形态：/s/<base64url>.ts 或 /s/<cdnB64>/d/<keyB64>/<ivHex>.ts ----
+    final m = RegExp(r'^/s/([A-Za-z0-9_-]+)(?:/d/[A-Za-z0-9_-]+/[0-9a-fA-F]+)?\.ts$')
+        .firstMatch(path);
+    if (m != null) {
+      final decoded = decodeBase64Url(m.group(1)!);
+      if (decoded.isNotEmpty) return decoded;
+    }
+
+    // ---- fMP4/AAC 形态：/s/f/<base64url>.<真实扩展名> ----
+    final mf = RegExp(r'^/s/f/([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$').firstMatch(path);
+    if (mf != null) {
+      final decoded = decodeBase64Url(mf.group(1)!);
+      if (decoded.isNotEmpty) return decoded;
+    }
+
+    // ---- 兼容：/s.ts?u=<base64url> ----
+    final u = uri.queryParameters['u'];
+    if (u != null && u.isNotEmpty) {
+      final decoded = decodeBase64Url(u);
+      if (decoded.isNotEmpty) return decoded;
+    }
+
+    // ---- 兼容：/segment(.ts)?url=<percent-encoded> ----
+    final legacy = uri.queryParameters['url'];
+    if (legacy != null && legacy.isNotEmpty) return legacy;
+
+    return '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/// 🔴🔴🔴 2026-12-02：从代理分片 URL 的**路径**解出 AES-128 解密参数。
+///
+/// 路径形态：`/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+/// ⇒ 返回 `(keyUri, ivHex)`；非解密分片返回 `(null, null)`。
+(String?, String?) extractDecryptParamsFromProxyPath(String proxyUrl) {
+  try {
+    final path = Uri.parse(proxyUrl).path;
+    final m = RegExp(
+            r'^/s/[A-Za-z0-9_-]+/d/([A-Za-z0-9_-]+)/([0-9a-fA-F]+)\.ts$')
+        .firstMatch(path);
+    if (m == null) return (null, null);
+    final key = decodeBase64Url(m.group(1)!);
+    if (key.isEmpty) return (null, null);
+    return (key, m.group(2)!);
+  } catch (_) {
+    return (null, null);
   }
 }
 
@@ -177,16 +325,29 @@ class LocalM3u8Proxy {
   /// 预取落点段（它自己会拉目标段），所以 mpv 的预取参数保持原样。
   bool _avPlayerFastStart = false;
 
-  /// avp 路径的「落点预取窗口」段数（落点段 + 其后 N-1 段）。
-  /// 收窄的意义：落点段是**唯一**必须提前备好的段，其余段 AVPlayer 用到时
+  /// 「落点预取窗口」段数（落点段 + 其后 N-1 段）。
+  /// 收窄的意义：落点段是**唯一**必须提前备好的段，其余段播放器用到时
   /// 自己会拉（代理按需透传），提前下反而抢占带宽。
   ///
   /// ⚠️ **只在「起播定位阶段」收窄**：`_prefetchTargetIndex != null` 表示
   /// 还有落点目标没追上（起播定位中）；一旦播放头追上落点（或 30s TTL 过期），
   /// 立刻恢复完整深度 16 —— 否则播放中预取跟不上 ⇒ **引入新的卡顿**
   /// （这正是用户早前报的「两个播放器顿挫」的成因，不能重犯）。
+  ///
+  /// 🔴🔴🔴 2026-12-01：收窄条件由 `_avPlayerFastStart && …` 改为**只看
+  ///   目标是否未达成**（avp 与 mpv 一视同仁）。
+  ///
+  /// 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+  ///   mpv 续播 3145s（落点段 785）起播失败：
+  ///     22:50:33.613 预热目标 3145000ms ⇒ 分片下标 785（新增 0 项入队）
+  ///     22:50:41.809 ⚠️ 等待分片预取超时/失败，回退到直连回源（8s 超时）
+  ///     22:50:53.689 MobilePlayerScreen 等待播放就绪超时 [mpv]
+  ///   mpv 路径原本 depth=16 ⇒ 落点窗口是「785..800」共 16 段，
+  ///   而 4 路 worker 一次只跑 4 段 ⇒ 落点段本身要等第 1 轮，
+  ///   其后 15 段又挤占后续轮次 ⇒ 8 秒预算根本不够。
+  ///   收窄到 2 段后：落点段 + 其后 1 段，一轮 worker 就能下完 ⇒ 起播不被拖。
   int get _prefetchDepth =>
-      (_avPlayerFastStart && _prefetchTargetIndex != null)
+      (_prefetchTargetIndex != null)
           ? 2
           : _kMaxPrefetchCount;
 
@@ -374,7 +535,24 @@ class LocalM3u8Proxy {
   //   4 路兼顾「提前量」与「不把带宽吃满导致回源变慢」。
   static const int _kMaxPrefetchCount = 16; // 预取后续分片数（提前量）
   /// 预取并发路数。1 = 旧行为（串行，必然慢一拍）。
-  static const int _kPrefetchConcurrency = 4;
+  ///
+  /// 🔴🔴🔴 2026-12-02：4 → **8**（**稳态**也用 8 路，不只起播定位阶段）。
+  ///
+  /// 【为什么】本片（play.ly166.com）实测供给不足：
+  ///   分片中位 650KB / 源站带宽 165~750KB/s ⇒ 单段下载 **p50 = 3.01s**。
+  ///   4 路并发 ⇒ 每 ~3 秒产出 1 段 ≈ 4 秒视频内容
+  ///   ⇒ 供给/消费比仅 **1.33×** ⇒ 缓冲余量被压在 mpv 的 `cache-secs=30` 上限
+  ///   ⇒ 真机实测 buffered 每次只涨 **3 秒**（正好 1 段），
+  ///   而 `MpvBackend 进度` 显示余量恒定在 **~30 秒**、一超时就被吃穿。
+  ///
+  /// 【为什么不担心吃满带宽】本文件既有实测注释明确写着：
+  ///   「容器内 curl 实测同一 CDN **8 路并发**时 ttfb 仍是 0.76~1.32s
+  ///     （与串行几乎一样）⇒ **CDN 扛得住并发**」。
+  ///   8 路能把供给/消费比从 1.33× 拉到 **~2.7×** ⇒ 缓冲余量有富余。
+  ///
+  /// 【兜底】弱网自适应（`_prefetchConcurrencyOverride`）仍在：
+  ///   连续超时会收敛到更少路数，避免在真正差的网络下雪上加霜。
+  static const int _kPrefetchConcurrency = 8;
 
   /// 🔴 2026-10-24（avp 快起播）：avp 路径的预取并发路数。
   ///
@@ -396,7 +574,18 @@ class LocalM3u8Proxy {
     // 🔴🔴 2026-11-03：弱网自适应覆盖（连续超时 ⇒ 收敛到 1 路）。
     final override = _prefetchConcurrencyOverride;
     if (override != null && override > 0) return override;
-    return (_avPlayerFastStart && _prefetchTargetIndex != null)
+    // 🔴🔴🔴 2026-12-01：条件由 `_avPlayerFastStart && …` 改为**只看目标未达成**
+    //   （avp 与 mpv 一视同仁）。
+    //
+    // 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+    //   mpv 续播 3145s 起播失败，落点段 785 从未到手：
+    //     22:50:33.613 预热目标 3145000ms ⇒ 分片下标 785
+    //     22:50:41.809 ⚠️ 等待分片预取超时/失败，回退到直连回源（8s 超时）
+    //     22:50:53.689 MobilePlayerScreen 等待播放就绪超时 [mpv]
+    //   mpv 路径原本只有 4 路 worker，而「头部 2 段 + 落点窗口」共 4 段
+    //   恰好占满 4 路 ⇒ 落点段排在第 3~4 位 ⇒ 串行等到 8 秒预算耗尽。
+    //   起播定位阶段放开到 8 路 ⇒ 头部段与落点段**同一批**下完。
+    return (_prefetchTargetIndex != null)
         ? 8
         : _kPrefetchConcurrency;
   }
@@ -406,13 +595,34 @@ class LocalM3u8Proxy {
   /// 【为什么与 [_prefetchConcurrency] 分开】降并发是**运行期动态**的
   ///   （弱网 ⇒ 1 路；恢复 ⇒ 回到 4/8 路），不能只在启动时定一次。
   int get _prefetchConcurrencyLimit {
-    final normal = (_avPlayerFastStart && _prefetchTargetIndex != null)
+    // 🔴 2026-12-01：同上，与 [_prefetchConcurrency] 保持一致。
+    final normal = (_prefetchTargetIndex != null)
         ? 8
         : _kPrefetchConcurrency;
     final override = _prefetchConcurrencyOverride;
     if (override != null && override > 0 && override < normal) return override;
     return normal;
   }
+
+  /// 🔴🔴🔴 2026-12-02：**当前正在下载的分片数**（预取 + 播放器直连）。
+  ///
+  /// 【为什么暴露】鸿蒙 avplayer 的「冻结自愈」判据是
+  ///   「position 与 buffered 同时冻结 6s ⇒ 判定 AVPlayer 已死 ⇒ 重建」。
+  /// 但**代理侧供给中断**（分片下载卡住/超时）也会造成完全相同的表象：
+  ///   真机 hilog 2026-12-02 22:09:01~22:09:14
+  ///     22:09:03.915  proxySegment request: …indexC24FAeE2F392gBaa.png
+  ///     22:09:18.919  分片下载失败，重试 1/3: TimeoutException   ← 15 秒空窗
+  ///     22:09:14.424  [AVP-FREEZE-RECOVER] position(7278ms) 与 buffered(37278ms)
+  ///                    同时冻结 6s ⇒ 判定 AVPlayer 已死
+  ///   ⇒ **误判**：AVPlayer 好好的，是代理没吐新字节。
+  ///   ⇒ 重建后又要重新下载 ⇒ 恶性循环（用户看到的「两次重新加载」）。
+  ///
+  /// 【用法】冻结判定时先问代理「有没有分片正在下载」——
+  ///   有 ⇒ 判定为「供给慢」而非「播放器死了」⇒ **不重建**，继续等。
+  int get activeSegmentFetchCount => _activeSegmentFetches;
+
+  /// 当前正在下载的分片数（worker 维度计数）。
+  int _activeSegmentFetches = 0;
   static const int _kMaxPrefetchCacheBytes = 50 * 1024 * 1024; // 50MB
   /// 🔴 2026-11-04（1.4.2 三轮）：**平移结果缓存**的独立容量上限。
   ///
@@ -549,6 +759,53 @@ class LocalM3u8Proxy {
   ///   一次失败就判残缺 ⇒ 播放器拿不到这一段 ⇒ 反复重试 ⇒ 反而更卡。
   ///   ⇒ 掐断是**可重试**故障：重试到拿到完整字节为止。
   static const int _kSegmentFetchAttempts = 3;
+
+  /// 🔴🔴🔴 2026-12-01：单个分片的**单次下载超时**（原 30 秒 ⇒ 3 次共 90 秒）。
+  ///
+  /// 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+  ///   22:50:41.809 ⚠️ 等待分片预取超时/失败，回退到直连回源
+  ///   22:50:41.810 proxySegment request: …index1888G0a09cAE3BcG.png
+  ///   22:51:00.378 Proxy: 分片下载失败，重试 1/3 …index1888G0a09cAE3BcG.png:
+  ///                TimeoutException after 0:00:30.000000: Future not completed
+  ///   22:51:04.259 Proxy: 分片第 2 次重试成功（完整 1474665 bytes）
+  ///   ⇒ **单次 30 秒超时 + 立即重试** ⇒ 这一段耗了 **22.5 秒**（22:50:41 → 22:51:04）。
+  ///
+  /// 【源侧实测（同机 curl，2026-12-01 23:05）】
+  ///   同一分片 `index1888G0a09cAE3BcG.png`（1474665 bytes）连续三次：
+  ///     第1次 ttfb=0.76s total=6.97s  code=200
+  ///     第2次 ttfb=2.06s total=19.75s code=200
+  ///     第3次 code=000（连接失败，size=0）
+  ///   ⇒ 该源**本身**就极不稳定：单连接 7~20 秒、且会整条失败。
+  ///
+  /// 【为什么改超时】
+  ///   · 30 秒超时对「慢但会成功」的连接是合理的，但对这个源**太长**：
+  ///     卡住 30 秒期间，播放器拿不到任何字节 ⇒ 首帧永远出不来
+  ///     （真机 22:50:53.689「等待播放就绪超时」）。
+  ///   · 实测该源正常连接 7 秒内完成 ⇒ 15 秒超时足够覆盖 2 倍抖动，
+  ///     且失败后**立刻换一次连接**往往就成功（真机第 2 次重试即成功）。
+  ///   · 3 次尝试 × 15 秒 + 退避 ≈ 最坏 46 秒，比原来的 90 秒短一半，
+  ///     而成功率不降（源的问题在连接本身，不在等待时长）。
+  /// 🔴🔴🔴 2026-12-02：15 秒 → **8 秒**。
+  ///
+  /// 【为什么降】本片（play.ly166.com）实测：
+  ///   分片大小 87KB~1.3MB（中位 650KB）、源站带宽仅 **165~750 KB/s**
+  ///   ⇒ 单段下载耗时 p50 = **3.01s**、p90 = **15s（打满超时）**、10% 超时。
+  ///   而超时期间**播放器拿不到任何字节** ⇒ 缓冲被吃穿 ⇒ **画面顿一下**。
+  ///   真机 hilog 2026-12-02 22:09:03.915 请求分片 →
+  ///   22:09:18.919 才报「分片下载失败，重试 1/3: TimeoutException」
+  ///   ⇒ **整整 15 秒空窗**，同期 avp 的 position 与 buffered 一起冻结，
+  ///   触发 `AVP-FREEZE-RECOVER` 误判重建。
+  ///
+  /// 【为什么 8 秒安全】正常 p50 = 3.01s ⇒ 8 秒覆盖 **2.6 倍**中位数；
+  ///   且失败后**立刻换一次连接**往往就成功（既有注释：真机第 2 次重试即成功），
+  ///   成功率的损失远小于「15 秒空窗」造成的顿挫。
+  ///   最坏 3 次 × 8s + 退避 ≈ 25 秒，比原来的 46 秒短一半。
+  static const Duration _kSegmentFetchTimeout = Duration(seconds: 8);
+
+  /// 🔴 2026-12-01：分片重试的**退避基数**（原固定 250ms×attempt）。
+  ///   该源在连续快速重试时容易整条失败（见上「第 3 次 code=000」），
+  ///   稍等一下换条连接成功率更高。250ms → 600ms。
+  static const Duration _kSegmentRetryBackoff = Duration(milliseconds: 600);
   List<String> _segmentUrls = const []; // 当前 playlist 的媒体分片代理 URL（顺序）
   /// 🔴 2026-10-24 第六轮：`_segmentUrls` 的 URL → 下标映射（O(1) 定位）。
   ///
@@ -761,6 +1018,49 @@ class LocalM3u8Proxy {
   ///   放在本类而不是 `AdFilterEngine` 上，是为了**避免包级循环依赖**
   ///   （`ad_filter_engine.dart` 已依赖 `player_backend_factory.dart`
   ///   → `video_player_backend_impl.dart`）。
+  // ═══════════════════════════════════════════════════════════════════════
+  // 📊 调试统计（2026-12-04）：供「播放调试信息」浮层显示网络参数。
+  //   与 TV / 安卓移动版同口径：分片请求 / 回源成功 / 预取命中 /
+  //   已下载字节 / 平均速率 / 回源耗时 / 运行时长 / 代理地址。
+  //   只读计数，不影响播放行为。
+  // ═══════════════════════════════════════════════════════════════════════
+
+  /// 播放器向代理发起的分片请求数。
+  int _statSegmentRequests = 0;
+
+  /// 代理回源成功取到的分片数。
+  int _statOriginFetched = 0;
+
+  /// 命中预取缓存（本地字节，无需回源）的请求数。
+  int _statCacheHits = 0;
+
+  /// 累计回源下载字节数。
+  int _statDownloadBytes = 0;
+
+  /// 累计回源耗时（毫秒）。
+  int _statDownloadMs = 0;
+
+  /// 代理启动时刻。
+  DateTime? _statStartedAt;
+
+  /// 网络统计快照（供调试面板读取）。
+  Map<String, String> debugStats() {
+    final started = _statStartedAt ??= DateTime.now();
+    final elapsed = DateTime.now().difference(started).inMilliseconds;
+    final secs = elapsed / 1000.0;
+    final avgKbps = secs <= 0 ? 0 : (_statDownloadBytes * 8 / 1000) / secs;
+    return {
+      '分片请求': '$_statSegmentRequests 次',
+      '回源成功': '$_statOriginFetched 次',
+      '预取命中': '$_statCacheHits 次',
+      '已下载': '${(_statDownloadBytes / 1024 / 1024).toStringAsFixed(1)} MB',
+      '平均速率': '${avgKbps.toStringAsFixed(0)} kbps',
+      '回源耗时': '$_statDownloadMs ms',
+      '运行时长': '${(elapsed / 1000).toStringAsFixed(0)} s',
+      '代理地址': baseUrl ?? '-',
+    };
+  }
+
   static LocalM3u8Proxy? currentInstance;
 
   /// 设置是否对子 M3U8 启用广告过滤。
@@ -1067,6 +1367,22 @@ class LocalM3u8Proxy {
   /// 原始播放列表里「分片键 → 该分片在完整时间轴上的累计时长(ms)」。
   final Map<String, int> _originalPrefixMs = {};
 
+  /// 🔴🔴🔴 2026-12-02：**原始（未去广告）名义时长轴**的段数。
+  ///
+  /// 【为什么暴露出来】这是「名义轴是否建成」的唯一判据：
+  ///   0 ⇒ 键对不上（相对路径没绝对化，或原始列表没注入）
+  ///   ⇒ `expected` 退化为「删减后列表」⇒ delta 随段号累积漂移
+  ///   ⇒ 断点处时间轴断层 ⇒ mpv duration 爆成 PTS 回绕周期 + 无声。
+  /// 真机日志打「名义轴来源=原始列表 / 删减后列表(退化)」与此一一对应。
+  int get originalAxisSegmentCount => _originalPrefixMs.length;
+
+  /// 🔴🔴🔴 2026-12-02：**当前是否真的在施加 PTS 平移**（诊断用）。
+  ///
+  /// 【为什么暴露】本轮根因是「归一化在**没有补偿对象**的源上被启用」，
+  ///   把字节改坏 ⇒ mpv duration 爆成 PTS 回绕周期 + 音频时间戳坏掉。
+  ///   真机上一行日志就能判定：本源应为 `false`（轴未分叉）。
+  bool get ptsNormalizeActive => _ptsNormalize;
+
   /// 解析已重写播放列表，建立 CDN URL → 段元数据（序号 + 名义轴前缀时长）。
   ///
   /// [originalContent] 若提供，则用**它**的 `#EXTINF` 序列计算 `prefixMs`；
@@ -1163,7 +1479,40 @@ class LocalM3u8Proxy {
     final discSource = _originalMediaPlaylist ?? originalContent ?? content;
     final hasDiscontinuity = discSource.contains('#EXT-X-DISCONTINUITY');
     final wasNormalizing = _ptsNormalize;
-    _ptsAxisNeedsFix = axisDiverged || hasDiscontinuity;
+    // 🔴🔴🔴 2026-12-02 关键修复：**归一化只认「轴分叉」，不再因 DISCONTINUITY 单独启用**。
+    //
+    // 【为什么必须改 —— 真机 hilog 2026-12-02 20:02:13 实锤】
+    //   PTS normalize: 名义轴建立 段数=764 后端允许=true
+    //                  **轴分叉=否 含断点=是 ⇒ 归一化开关=true**
+    //   源 = play.ly166.com（单级 media playlist，767/770 段相对路径）。
+    //   ⇒ **轴没分叉 = 没有真删广告 = 名义轴与真实轴本就同源** ⇒ 归一化
+    //     **没有补偿对象**，纯属把字节改坏。
+    //
+    // 【改坏的后果（全部实测）】
+    //   · delta 随段号累积漂移（-1421ms → -13436ms，跨 764 段累积 12 秒）
+    //     ⇒ 在 DISCONTINUITY 断点处变成**时间轴断层**
+    //     ⇒ ffmpeg HLS demuxer 报 `Packet corrupt (dts = 1075105)`；
+    //   · mpv 的 `duration/full` 爆成 **95444038ms**（≈ 2^33/90000，
+    //     即 MPEG-TS 33 位 PTS 回绕周期）⇒「总时长不对、无法快进」；
+    //   · `shiftTsPacketInPlace` 同时改写**音频 PES**（stream_id 0xC0-0xDF）
+    //     ⇒ 音频时间戳一并被改坏 ⇒ **没声音**。
+    //
+    // 【为什么「含断点」判据是错的】
+    //   2026-10-24 加这条判据的理由是「ffmpeg 不解析 DISCONTINUITY ⇒ 断点处
+    //   产生 ts_offset ⇒ time-pos 与 duration 分叉」。但该理由的前提是
+    //   **同时真删了广告**（轴分叉）—— 那时两条轴确实分叉。
+    //   而**只含断点、没删广告**的源：断点处源的 PTS 本来就可能重启
+    //   （本源的 3 个真 `.ts` 广告段首帧 PTS = 1467/9400/17733 ms，从 0 起数），
+    //   这是**源固有形态**，播放器（ffmpeg/mpv/AVPlayer）本就能处理 ——
+    //   证据：同一本源、同一断点，**avplayer（从不归一化）完全正常**
+    //   （音画正常、时长 3061s 正确）。
+    //   ⇒ 用「含断点」去触发归一化，只会在**没有补偿对象**的源上改坏字节。
+    //
+    // 【对既有案例的影响 —— 无】
+    //   2026-10-24 注释里那个案例（过滤后 1328 段/2717040ms，
+    //   原始 1388 段/2795440ms，**差 78.4 秒**）**轴是分叉的**
+    //   ⇒ 仍由 `axisDiverged` 判据触发归一化，行为不变。
+    _ptsAxisNeedsFix = axisDiverged;
     _ptsNormalize = _ptsNormalizeAllowed && _ptsAxisNeedsFix;
     if (wasNormalizing && !_ptsNormalize) {
       // 本源其实不需要纠偏 ⇒ 丢弃上一条源的「不可读」判定与 delta 缓存。
@@ -1175,7 +1524,8 @@ class LocalM3u8Proxy {
         '后端允许=$_ptsNormalizeAllowed '
         '轴分叉=${axisDiverged ? "是(累计${maxAxisDiffMs}ms)" : "否"} '
         '含断点=${hasDiscontinuity ? "是" : "否"} '
-        '⇒ 归一化开关=$_ptsNormalize '
+        '⇒ 归一化开关=$_ptsNormalize'
+        '${_ptsNormalizeAllowed && !axisDiverged && hasDiscontinuity ? "（仅含断点、无补偿对象⇒不归一化）" : ""} '
         '名义轴来源=${_originalPrefixMs.isEmpty ? "删减后列表(退化)" : "原始列表"}');
 
     // ── 🔍 2026-10-09 轴对齐埋点（一次性定位进度显示偏移）──────────────
@@ -1233,10 +1583,13 @@ class LocalM3u8Proxy {
   ///   【解码修正】`Uri.queryParameters` **已自动解码**，原代码额外套一层
   ///     `Uri.decodeComponent` 会对含 `%` 的 CDN URL 造成**二次解码**（破坏性），
   ///     故一并去掉。
+  ///   🔴🔴🔴 2026-12-02：新形态 `/s.ts?u=<base64url>` 的判据与解码都不同
+  ///     （base64url 无点号，ffmpeg `av_match_ext` 依赖这一点，见 [_proxyUrl]），
+  ///     故统一交给 [extractCdnUrlFromProxyUrl] 处理。
   String _segKeyFromLine(String line) {
-    if (line.contains('/segment')) {
-      final q = Uri.tryParse(line)?.queryParameters['url'];
-      if (q != null && q.isNotEmpty) return q;
+    if (_isProxySegmentLine(line)) {
+      final cdn = extractCdnUrlFromProxyUrl(line);
+      if (cdn.isNotEmpty) return cdn;
     }
     return line;
   }
@@ -1756,8 +2109,23 @@ class LocalM3u8Proxy {
   ///   详情页首段预取（PrecacheService）会提前调用本方法，
   ///   若不在此刻预热，分片表要等到**播放器来取播放列表时**才收集
   ///   ⇒ 预热与起播同时开始，等于没预热（真机 hilog 2026-11-04 实锤）。
-  void setPlaylist(String content, Map<String, String> headers,
-      {bool prefetch = false, bool primeHead = false}) {
+  void setPlaylist(
+    String content,
+    Map<String, String> headers, {
+    bool prefetch = false,
+    bool primeHead = false,
+    // 🔴🔴🔴 2026-12-02：**已绝对化、但未重写**的原始 media playlist。
+    //
+    // 【为什么必须由调用方传】代理只拿到**重写后**的列表（分片行是
+    //   `/s/<base64url>.ts`），而 PTS 名义轴需要**未重写**的列表
+    //   （分片行是 CDN URL）—— 两者靠 `_segKeyFromLine` 解出的**同一个
+    //   CDN URL** 配对。若代理自己从重写后的列表反推，则：
+    //     · 单级 media playlist 源（无 master 展开）压根拿不到原始列表；
+    //     · 原始列表里的**相对路径**也没法绝对化（代理不知道原 URL）。
+    //   ⇒ 由 [AdFilterEngine] 在 `resolveRelativeUrls` 之后、重写之前
+    //     把那份内容一并传进来，**键必然一致**。
+    String? originalMediaPlaylist,
+  }) {
     // 🔴🔴 2026-10-24 第七轮：**master 内容未变 ⇒ 保留展开缓存与分片缓存**。
     //
     // 【真机实锤：hilog 2026-10-24 10:08】用户换了 2 次源（zuidazy.co →
@@ -1782,10 +2150,17 @@ class LocalM3u8Proxy {
     //   · 请求头（Referer/Authorization 等）不同则 CDN 可能返回不同内容，
     //     此时必须重下。
     final sameHeaders = _baseHeaders.length == headers.length &&
-        headers.entries.every((e) => _baseHeaders[e.key] == e.value);
+       headers.entries.every((e) => _baseHeaders[e.key] == e.value);
     final samePlaylist = content == _playlistContent && sameHeaders;
     _playlistContent = content;
     _prefetchEnabled = prefetch;
+    // 🔴🔴🔴 2026-12-02：**注入原始名义轴基准**（见参数说明）。
+    //
+    //   必须在 `samePlaylist` 早退分支**之前**注入 —— 否则「master 内容
+    //   未变」的复用路径拿不到名义轴 ⇒ 单级源的名义轴永远建不起来。
+    if (originalMediaPlaylist != null) {
+      setOriginalMediaPlaylist(originalMediaPlaylist);
+    }
     if (samePlaylist) {
       _log('Prefetch: master 内容未变，复用展开缓存与分片缓存'
           '（省掉一次 media playlist 重下 + ${_segmentUrls.length} 段分片重下）');
@@ -1823,6 +2198,12 @@ class LocalM3u8Proxy {
     // 原始 media playlist 同理：新源必须重新注入，否则会拿旧源的名义轴
     // 去算 PTS delta（跨源污染 → PTS 被改坏）。
     setOriginalMediaPlaylist(null);
+    // 🔴🔴🔴 2026-12-02：换源后用**本次**的原始列表重新注入名义轴基准。
+    //   （必须在上面那次清空之后 —— 否则刚注入的会被清掉。）
+    //   没传（null）时保持清空状态 ⇒ 行为与修复前一致（不引入新风险）。
+    if (originalMediaPlaylist != null) {
+      setOriginalMediaPlaylist(originalMediaPlaylist);
+    }
     // 代次自增，让仍在途的旧源展开结果作废（见 _playlistGen 注释）。
     _playlistGen++;
     _baseHeaders
@@ -1942,7 +2323,15 @@ class LocalM3u8Proxy {
 
       if (path == '/playlist.m3u8') {
         await _servePlaylist(request, isHead: method == 'HEAD');
-      } else if (path == '/segment') {
+      } else if (path.startsWith('/s/') ||
+          path == '/s.ts' ||
+          path == '/segment' ||
+          path == '/segment.ts') {
+        // 🔴 2026-12-02：`/s/<base64url>.ts` 是**主路径**
+        //   （ffmpeg 的 `av_match_ext` 用 `strrchr(url,'.')` 取扩展名 ⇒
+        //    扩展名必须在整条 URL 最末尾，且中途不能有点号 ⇒ 必须 base64url，
+        //    见 [_proxyUrl]）。
+        //   `/segment` 与 `/segment.ts` 保留兼容旧缓存的列表。
         await _proxySegment(request, isHead: method == 'HEAD');
       } else {
         request.response
@@ -2069,6 +2458,19 @@ class LocalM3u8Proxy {
     _segmentRepairInFlight.clear();
   }
 
+  /// 🔴🔴🔴 2026-12-02：取重写后 playlist 中**第一行分片代理 URL**（形态自检用）。
+  ///
+  /// 判据复用 [_isProxySegmentLine]（兼容全部历史形态）⇒ 返回的可能是
+  /// 旧形态 `/segment?url=…`，正是需要被日志指出来的情形。
+  static String? _firstProxySegmentLine(String content) {
+    for (final raw in content.split('\n')) {
+      final t = raw.trim();
+      if (t.isEmpty || t.startsWith('#')) continue;
+      if (_isProxySegmentLine(t)) return t;
+    }
+    return null;
+  }
+
   /// 从重写后的 playlist 内容中按出现顺序收集媒体分片【CDN 原始 URL】。
   ///
   /// 供 _proxySegment 命中当前分片后定位下标、预取后续 N 个。
@@ -2108,16 +2510,20 @@ class LocalM3u8Proxy {
         continue;
       }
       if (t.startsWith('#')) continue;
-      // 仅收录本地代理形式的媒体分片（/segment?url=...）；变体/sub-m3u8 行不收。
-      if (t.contains('/segment?url=') && !t.contains('manifest')) {
-        final cdn = _extractTargetUrl(t);
-        if (cdn.isNotEmpty) {
-          urls.add(cdn);
-          starts.add(accMs);
-          accMs += hasPending ? pendingMs : 0;
-          hasPending = false;
-          pendingMs = 0;
-        }
+      // 仅收录本地代理形式的媒体分片；变体/sub-m3u8 行不收。
+      // 🔴🔴🔴 2026-12-02：主形态为 `/s.ts?u=<base64url>`，
+      //   判据统一走 [_isProxySegmentLine]（兼容新旧所有形态）。
+      if (!_isProxySegmentLine(t)) {
+        continue;
+      }
+      if (t.contains('manifest')) continue;
+      final cdn = _extractTargetUrl(t);
+      if (cdn.isNotEmpty) {
+        urls.add(cdn);
+        starts.add(accMs);
+        accMs += hasPending ? pendingMs : 0;
+        hasPending = false;
+        pendingMs = 0;
       }
     }
     _segmentUrls = urls;
@@ -2134,6 +2540,29 @@ class LocalM3u8Proxy {
     //   以及第一片样本，便于一眼判断「是重写没生效」还是「收集条件把它滤掉了」。
     _log('Prefetch: 收集分片 ${urls.length} 个'
         '${urls.isEmpty ? " —— 重写后无 /segment?url= 行，预取将整源失效！" : "，首片=${urls.first}"}');
+
+    // 🔴🔴🔴 2026-12-02：**打印重写后的首个分片代理 URL**（形态自检）。
+    //
+    // 【为什么必须有】2026-12-02 的排查死结：同一个版本号 `1.4.1` 下先后交付过
+    //   多个包，真机日志**无法区分装的是哪一个**；当时「包里明明有新代码、
+    //   运行时却打出旧形态 URL」的现象，靠推理才定位到「真机装的是旧包」。
+    //   ⇒ 现在把**重写结果**直接打出来：
+    //     · 正确形态：`…/s/<base64url>.ts`（末尾扩展名是 `.ts`）
+    //     · 旧形态：  `…/segment.ts?url=…` / `…/segment?url=…`
+    //   ffmpeg 的 `av_match_ext` 只认整条 URL 最后一个字面点 ⇒
+    //   末尾不是 `.ts` ⇒ mpv 必然选错 demuxer（这就是 png 伪装源起播失败的机理）。
+    if (urls.isNotEmpty) {
+      final firstProxyLine = _firstProxySegmentLine(_playlistContent ?? '');
+      if (firstProxyLine != null) {
+        final extOk = firstProxyLine.endsWith('.ts') ||
+            firstProxyLine.endsWith('.m4s') ||
+            firstProxyLine.endsWith('.mp4') ||
+            firstProxyLine.endsWith('.aac');
+        _log('Proxy: 重写后首片代理 URL（形态自检，'
+            '${extOk ? "✔ 扩展名在末尾" : "✘ 扩展名不在末尾 ⇒ mpv 会选错 demuxer"}）'
+            ' $firstProxyLine');
+      }
+    }
 
     // 🔴 2026-10-24 第七轮：分片表刚就绪 ⇒ 补做此前挂起的「seek/起播定位预热」。
     if (_pendingPrefetchTargetMs != null && urls.isNotEmpty) {
@@ -2419,6 +2848,38 @@ class LocalM3u8Proxy {
     final content = _playlistContent ?? '#EXTM3U\n#EXT-X-ENDLIST\n';
 
     if (!_isMasterPlaylist(content)) {
+      // 🔴🔴🔴 2026-12-02 关键修复：**单级 media playlist 也要建立原始名义轴**。
+      //
+      // 【为什么】`_finish` → `_buildSegMeta` 会用 [_originalPrefixMs] 算
+      //   `prefixMs`（原始未删减列表的 EXTINF 累加 = 名义轴基准）。
+      //   而 [_originalPrefixMs] 只由 [setOriginalMediaPlaylist] 填充 ——
+      //   原实现**只在 master 展开路径**（`_expandMasterOnce`）里调它
+      //   ⇒ **单级 media playlist 源的名义轴永远是空的** ⇒
+      //   `expected` 退化为「删减后列表累加」⇒ delta 随段号**累积漂移**
+      //   （真机实测：seg0 -1421ms → seg763 **-13436ms**）。
+      //
+      // 【真机实锤（hilog 2026-12-02 20:02:13）】
+      //   PTS normalize: 名义轴建立 段数=764 后端允许=true 轴分叉=否
+      //                  含断点=是 ⇒ 归一化开关=true
+      //                  **名义轴来源=删减后列表(退化)**   ← 本 bug 的指纹
+      //   源 = play.ly166.com（**单级** media playlist，767/770 段是相对路径）
+      //
+      // 【后果】12 秒的渐进轴偏在 DISCONTINUITY 断点处变成**时间轴断层**
+      //   ⇒ ffmpeg HLS demuxer 报 `Packet corrupt (dts = 1075105)`；
+      //   ⇒ mpv 的 `duration/full` 爆成 **95444038ms**（≈ 2^33/90000，
+      //     即 MPEG-TS 33 位 PTS 回绕周期）⇒「总时长不对、无法快进」；
+      //   ⇒ 音频 PES 的 PTS 一并被改坏 ⇒ **没声音**。
+      //   （avplayer 不做归一化 ⇒ 字节零改写 ⇒ 完全正常，与用户实测一致。）
+      //
+      // 【修法】原始名义轴基准由 [setPlaylist] 的 `originalMediaPlaylist`
+      //   参数注入（由 [AdFilterEngine] 在「绝对化之后、重写之前」传入）
+      //   ⇒ 键（CDN URL）与重写后的列表**必然一致**。
+      //   这里只做兜底告警：名义轴没建起来 ⇒ delta 会累积漂移。
+      if (_originalPrefixMs.isEmpty) {
+        _log('PTS normalize: ⚠️ 单级 media playlist 未注入原始名义轴'
+            '（originalMediaPlaylist 为空）⇒ delta 将随段号累积漂移，'
+            '断点处会产生时间轴断层');
+      }
       final finished = _finish(content);
       if (_prefetchEnabled) _collectSegmentUrls(finished);
       return finished;
@@ -2607,7 +3068,36 @@ class LocalM3u8Proxy {
     //   导致 normalizeTsPts 把正确的 PTS 改坏 —— 真机表现为
     //   `Invalid audio PTS` → `Reset playback` → 进度条重建 + 音画不同步。
     //   详见 `_originalMediaPlaylist` 的完整说明。
-    setOriginalMediaPlaylist(decoded);
+    // 🔴🔴🔴 2026-12-02 关键修复：**先把相对路径绝对化**，再交给
+    // [setOriginalMediaPlaylist] 建立名义时长轴。
+    //
+    // 【为什么必须绝对化 —— 真机 hilog 2026-12-02 20:02:13 实锤】
+    //   本源（play.ly166.com）的 media playlist 里 **767/770 个分片是相对路径**
+    //   （`index9cbadeA6C499gCaC.png`，无任何目录前缀）。
+    //   而 [setOriginalMediaPlaylist] 用 `_segKeyFromLine(t)` 做键 ⇒ 存进去的
+    //   是**相对路径**；[ _buildSegMeta ] 处理的是**已重写 + 已绝对化**的列表
+    //   ⇒ 键是 `https://play.ly166.com:65/.../index9cbadeA6C499gCaC.png`
+    //   ⇒ **两边键对不上** ⇒ `_originalPrefixMs` 全空
+    //   ⇒ 日志打「名义轴来源=**删减后列表(退化)**」⇒ `expected` 用了错轴。
+    //
+    // 【后果（全部可实测）】
+    //   · `expected` 用「删减后 EXTINF 累加」，而源真实 PTS 有起始偏移 1421ms
+    //     且**随时间累积漂移** ⇒ delta 从 seg0 的 -1421ms 一路漂到
+    //     seg763 的 **-13436ms**（真机日志逐条可见）；
+    //   · 这个 12 秒的**渐进轴偏**在 DISCONTINUITY 断点处变成**时间轴断层**
+    //     ⇒ ffmpeg HLS demuxer 报 `Packet corrupt (dts = 1075105)`；
+    //   · 断点后 mpv 的 `duration/full` 爆成 **95444038ms**（≈ 2^33/90000，
+    //     即 MPEG-TS 33 位 PTS 回绕周期）⇒ 用户看到「总时长不对、无法快进」；
+    //   · 音频 PES 的 PTS 一并被改坏（`shiftTsPacketInPlace` 同时改
+    //     视频 0xE0-0xEF 与音频 0xC0-0xDF）⇒ **没声音**。
+    //
+    // 【为什么 avplayer 没事】avp 走 `PTS 归一化后端门控=false`
+    //   ⇒ 字节零改写 ⇒ 完全不受影响（用户实测 avp 正常、有声、时长正确）。
+    //
+    // 【修法】相对路径要相对**变体（media playlist）URL** 解析 ——
+    //   与下方 `resolveRelativeUrls(filtered, targetUrl)` 用**同一个 base**
+    //   ⇒ 两边键必然一致。
+    setOriginalMediaPlaylist(resolveRelativeUrls(decoded, targetUrl));
     // 🔴 2026-10-24 第七轮：按**原始上游内容**判定点播/直播，决定展开缓存 TTL。
     //   点播（含 ENDLIST）⇒ 分片列表静态 ⇒ TTL 5 分钟，换源不再重复下载；
     //   直播（无 ENDLIST）⇒ 保持 3 秒刷新节奏，行为与此前完全一致。
@@ -2642,11 +3132,18 @@ class LocalM3u8Proxy {
     return rewritten;
   }
 
-  /// 把本地代理形式的 URL（`$baseUrl/segment?url=...`）还原为真实 CDN URL。
+  /// 把本地代理形式的 URL（`$baseUrl/s.ts?u=…` / `$baseUrl/segment?url=…`）
+  /// 还原为真实 CDN URL。
   String _unwrapProxyUrl(String url) {
     final base = baseUrl;
     if (base == null) return url;
-    if (!url.startsWith('$base/segment')) return url;
+    if (!url.startsWith('$base/s.ts') && !url.startsWith('$base/segment')) {
+      return url;
+    }
+    // 🔴🔴🔴 2026-12-02：统一走 [extractCdnUrlFromProxyUrl]
+    //   （兼容 base64url 新形态 `/s.ts?u=…` 与 percent 旧形态 `/segment?url=…`）。
+    final cdn = extractCdnUrlFromProxyUrl(url);
+    if (cdn.isNotEmpty) return cdn;
     try {
       final inner = Uri.parse(url).queryParameters['url'];
       if (inner != null && inner.isNotEmpty) return inner;
@@ -2657,8 +3154,13 @@ class LocalM3u8Proxy {
   }
 
   Future<void> _proxySegment(HttpRequest request, {bool isHead = false}) async {
-    final urlParam = request.uri.queryParameters['url'];
-    if (urlParam == null || urlParam.isEmpty) {
+    // 🔴🔴🔴 2026-12-02：**主形态** `/s/<base64url>.ts`。
+    //   base64url 字符集 `A-Za-z0-9-_` 无点号，且 `.ts` 在整条 URL 最末尾
+    //   ⇒ ffmpeg `av_match_ext` 得 "ts" ⇒ 命中 mpegts demuxer。
+    //   （详见 [_proxyUrl] 的 ffmpeg 源码级分析。）
+    //   旧形态 `/segment?url=<percent-encoded>`、`/s.ts?u=<base64url>` 仍兼容。
+    final targetUrl = extractCdnUrlFromProxyPath(request.uri.toString());
+    if (targetUrl.isEmpty) {
       request.response
         ..statusCode = HttpStatus.badRequest
         ..write('Missing url');
@@ -2666,19 +3168,37 @@ class LocalM3u8Proxy {
       return;
     }
 
-    final targetUrl = Uri.decodeComponent(urlParam);
-
-    // mpv 专属：若分片被标记为 AES-128 加密（由 rewriteToLocalProxy 注入
-    // &decrypt=aes128&key=&iv=），代理侧取 key 并逐段做 AES-128-CBC 解密，
+    // mpv 专属：若分片被标记为 AES-128 加密，代理侧取 key 并逐段做 AES-128-CBC 解密，
     // 把明文吐给播放器。
     //   · 绕过某些内核对「经本地代理的 AES-128 HLS」解密卡死的缺陷；
     //   · mpv：为了能在**明文**上读出 PTS 并做 PTS 归一化（否则加密源的
     //     进度条偏移修不掉）。
-    final decryptParam = request.uri.queryParameters['decrypt'];
+    //
+    // 🔴🔴🔴 2026-12-02：解密参数走**路径** `/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+    //   （不能用 query —— query 会把 `.ts` 挤到中间，ffmpeg 的 `av_match_ext`
+    //   取到的 ext 就变成 `ts?d=aes128&…` ⇒ 不匹配 mpegts，见 [_proxyUrl]）。
+    //   旧形态 `?decrypt=aes128&key=&iv=` 仍兼容。
+    final (pathKeyUri, pathIv) =
+        extractDecryptParamsFromProxyPath(request.uri.toString());
+    final decryptParam = pathKeyUri != null
+        ? 'aes128'
+        : (request.uri.queryParameters['d'] ??
+            request.uri.queryParameters['decrypt']);
     if (decryptParam == 'aes128') {
-      final keyParam = request.uri.queryParameters['key'];
-      final ivParam = request.uri.queryParameters['iv'];
-      if (keyParam == null || ivParam == null) {
+      final keyB64 = request.uri.queryParameters['k'];
+      final keyLegacy = request.uri.queryParameters['key'];
+      final ivParam = pathIv ??
+          request.uri.queryParameters['v'] ??
+          request.uri.queryParameters['iv'];
+      String? keyUri = pathKeyUri;
+      if (keyUri == null || keyUri.isEmpty) {
+        if (keyB64 != null && keyB64.isNotEmpty) {
+          keyUri = decodeBase64Url(keyB64);
+        } else if (keyLegacy != null && keyLegacy.isNotEmpty) {
+          keyUri = Uri.decodeComponent(keyLegacy);
+        }
+      }
+      if (keyUri == null || keyUri.isEmpty || ivParam == null || ivParam.isEmpty) {
         request.response
           ..statusCode = HttpStatus.badRequest
           ..write('Missing decrypt params');
@@ -2689,10 +3209,12 @@ class LocalM3u8Proxy {
       //   绝对化规则：按**分片自身的 CDN URL** 解析（key 通常与分片同目录）。
       //   不做这一步 ⇒ 代理去拉 "key.key" 这个相对地址必然失败 ⇒
       //   加密源全部分片 502 ⇒ 根本播不出来。
-      var keyUri = Uri.decodeComponent(keyParam);
-      if (!keyUri.startsWith('http://') && !keyUri.startsWith('https://')) {
+      // 🔴 2026-12-02：`keyUri` 已在上方解码（base64url 或 percent），
+      //   这里**不再**叠一层 `Uri.decodeComponent`（会造成二次解码 → 破坏性）。
+      var key = keyUri;
+      if (!key.startsWith('http://') && !key.startsWith('https://')) {
         try {
-          keyUri = Uri.parse(targetUrl).resolve(keyUri).toString();
+          key = Uri.parse(targetUrl).resolve(key).toString();
         } catch (_) {
           // 解析失败就保留原值，交给后续取 key 报错（错误信息更直观）。
         }
@@ -2701,7 +3223,7 @@ class LocalM3u8Proxy {
         request,
         isHead: isHead,
         targetUrl: targetUrl,
-        keyUri: keyUri,
+        keyUri: key,
         iv: _hexToBytes(ivParam),
       );
       return;
@@ -2813,6 +3335,8 @@ class LocalM3u8Proxy {
         final requestUri = Uri.parse(targetUrl);
         final client = _client ?? http.Client();
         _log('proxySegment request: $targetUrl');
+        // 📊 调试统计（2026-12-04）：分片请求计数（含 HEAD 探测，按实际发出计）。
+        _statSegmentRequests++;
 
         // 🔴🔴🔴 第十轮：**媒体分片** ⇒ 完整下载（单飞 + 完整性校验 + 重试）。
         //
@@ -2844,6 +3368,17 @@ class LocalM3u8Proxy {
         final contentType = streamed.headers['content-type'];
         if (contentType != null && contentType.isNotEmpty) {
           out.headers.contentType = _parseContentType(contentType);
+        }
+        // 🔴🔴 2026-12-01：若这是**媒体分片**（不是播放列表），
+        //   Content-Type 固定为 `video/mp2t`，不透传上游的 MIME。
+        //
+        // 【为什么】上游可能给媒体分片回一个**误导性**的 MIME
+        //   （实测源 `play.ly166.com:65` 的 `.png` 分片回 `content-type: image/png`，
+        //    而内容其实是 TS 负载）。ffmpeg 的 hls demuxer 会**按内容探测**选 demuxer，
+        //   Content-Type 仍参与部分判断 ⇒ 误导性 MIME 会让 mpv 走错分支。
+        //   ⇒ 媒体分片一律声明 `video/mp2t`（HLS 媒体分片的唯一正确 MIME）。
+        if (!isPlaylistUrl) {
+          out.headers.contentType = ContentType('video', 'mp2t');
         }
         final acceptRanges = streamed.headers['accept-ranges'];
         if (acceptRanges != null && acceptRanges.isNotEmpty) {
@@ -3454,6 +3989,24 @@ class LocalM3u8Proxy {
       '.avi',
       '.mov',
       '.key',
+      // 🔴🔴 2026-12-01：**图片扩展名也可能是伪装的 TS 分片**。
+      //
+      // 【真机实锤：hilog 2026-12-01 12:34（真机 20:34）】
+      //   源 `play.ly166.com:65` 的分片是 `index1cBeb95cgb8g7b1a.png`，
+      //   上游 `content-type: image/png`，实测内容 = 181 字节 PNG + 828516 字节 TS。
+      //   旧实现里 `.png` 不在白名单 ⇒ 被判成**播放列表** ⇒
+      //     ① 跳过 Range（分片不能续拉）；
+      //     ② 走「流式透传」而非「完整下载」⇒ 实测
+      //        `declared=828697 sent=11461`（残缺分片）；
+      //     ③ 上游的 `image/png` 被原样透传给 mpv ⇒ ffmpeg 探测成 PNG
+      //        ⇒ png 解码器解 TS ⇒ fatal error ⇒ eof ⇒ 无限跳下一集。
+      //   ⇒ 图片扩展名必须按**媒体分片**处理。
+      '.png',
+      '.jpg',
+      '.jpeg',
+      '.gif',
+      '.webp',
+      '.bmp',
     ];
     for (final ext in mediaExts) {
       if (lastSegment.endsWith(ext)) return false;
@@ -3656,17 +4209,34 @@ class LocalM3u8Proxy {
       if (trimmed.isNotEmpty &&
           !trimmed.startsWith('#') &&
           !trimmed.startsWith('data:')) {
-        final proxySeg = _proxyUrl(proxyBaseUrl, trimmed);
-        String finalSeg = proxySeg;
         // 当前分片属于 AES-128 加密区间 → 注入解密参数，
         // 由代理侧取 key 后逐段解密（mpv 为了在**明文**上做 PTS 归一化）。
+        //
+        // 🔴🔴🔴 2026-12-04 修复：此处原先是 `finalSeg += (finalSeg = ...)`，
+        //   Dart 求值为 `finalSeg = finalSeg + finalSeg` ⇒ 最终 URL 里出现**两段完整地址**：
+        //     `http://127.0.0.1:45841/s/xxx.plist0.tshttp://127.0.0.1:45841/s/xxx.plist0.ts/d/.../0000.ts`
+        //   ffmpeg hls demuxer 拿它去加载首段必然失败
+        //   （hilog 2026-12-04 实锤：`Error when loading first segment` → `avformat_open_input() failed`）
+        //   ⇒ 鸿蒙 mpv 播 AES-128 源直接起播失败。
+        //   现在只做**整体赋值**，绝不叠加。
+        String finalSeg;
         if (proxyDecrypt && activeAesKeyUri != null) {
           final ivHex = activeAesIv != null
               ? _bytesToHex(activeAesIv)
               : _bytesToHex(_ivFromSeq(mediaSequence + segEmitIndex));
-          finalSeg +=
-              '&decrypt=aes128&key=${Uri.encodeComponent(activeAesKeyUri)}&iv=$ivHex';
+          // 🔴🔴🔴 2026-12-02：解密参数也必须放进**路径**（不能用 query！）——
+          //   因为 ffmpeg `av_match_ext` 要求扩展名是整条 URL 的**最后一段**，
+          //   query 会把 `.ts` 挤到中间 ⇒ ext 变成 `ts?d=aes128&…` ⇒ 不匹配。
+          //
+          //   路径形态：`/s/<cdnB64>/d/<keyB64>/<ivHex>.ts`
+          //   —— cdnB64 / keyB64 是 base64url（无点号），ivHex 是十六进制（无点号）
+          //   ⇒ 整条路径唯一的字面点就是末尾的 `.ts` ✓
+          finalSeg =
+              '$proxyBaseUrl/s/${encodeBase64Url(trimmed)}/d/'
+              '${encodeBase64Url(activeAesKeyUri)}/$ivHex.ts';
           segEmitIndex++;
+        } else {
+          finalSeg = _proxyUrl(proxyBaseUrl, trimmed);
         }
         result.add(finalSeg);
         continue;
@@ -3715,9 +4285,75 @@ class LocalM3u8Proxy {
   static String _proxyUrl(String proxyBaseUrl, String originalUrl) {
     if (originalUrl.startsWith('http://') ||
         originalUrl.startsWith('https://')) {
-      return '$proxyBaseUrl/segment?url=${Uri.encodeComponent(originalUrl)}';
+      // 🔴🔴🔴 2026-12-02：**分片代理 URL 改为 base64url 形态**。
+      //
+      // 【真机实锤：hilog 2026-12-02 09:30:00（真机复测 2026-12-02 09:03 包）】
+      //   09:30:00.821 Prefetch: 缓存命中(Range) …/index9cbadeA6C499gCaC.png
+      //                bytes=0-224283          ← 224284 = 224465 − 181 ⇒ 字节**已是纯 TS**
+      //   [mpv][warn] [ffmpeg/demuxer:warn] image2: Custom AVIOContext makes no
+      //                sense and will be ignored with AVFMT_NOFILE format.
+      //   [mpv][warn] [ffmpeg/demuxer:warn] hls: Could not find codec parameters
+      //                for stream 0 (Video: png, none): unspecified size
+      //   [mpv][info] ● Video  --vid=1  (png)          ← ★
+      //   [mpv][warn] [lavf:warn] error reading packet: Invalid argument. ×9
+      //   [mpv][error][lavf:error] ...treating it as fatal error.
+      //
+      // 【根因（ffmpeg 源码级）】`av_match_ext()`（libavformat/format.c）：
+      //       ext = strrchr(filename, '.');   // ★ 整串最后一个字面点，不做 URL 解析
+      // `hls.c` 的 `read_data()` 正是用它选分片 demuxer：
+      //       url = av_strdup(pls->segments[0]->url);
+      //       ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
+      // ⇒ **query 参数里的点号会决定 demuxer**。
+      //   旧 URL：…/segment.ts?url=…%2Findex9cbadeA6C499gCaC.png
+      //   最后一个点在 query 里的 `.png` ⇒ ext="png" ⇒ image2 ⇒ 把 TS 当 PNG 解。
+      //
+      // ⚠️ **上一版把路径 `/segment` 改成 `/segment.ts` 是无效的** ——
+      //    点号在 query 里，位置比路径更靠后，`strrchr` 根本看不到路径的 `.ts`。
+      //
+      // 【修法】CDN URL 用 **base64url**（字符集 `A-Za-z0-9-_`，无点号）编码，
+      //   放在**路径**里、扩展名放在**最末尾**：
+      //       /s/<base64url>.ts
+      //   ⇒ 整条路径唯一的字面点是末尾的 `.ts` ⇒ `av_match_ext` 得 "ts"
+      //   ⇒ 命中 mpegts demuxer ✓
+      //
+      //   ⚠️ 注意：扩展名**必须在整条 URL 的最末尾**。
+      //      若写成 `/s.ts?u=<base64url>`，ext 会变成 `"ts?u=aHR0cHM6…"`
+      //      ⇒ 仍不匹配 mpegts（这是本轮实测踩到的第二个坑）。
+      //
+      //   ⚠️ fMP4 源（`.m4s` / `.mp4` / `.aac`）不能按 mpegts 解！
+      //      它们的字节是 ISO-BMFF，不是 TS ⇒ 必须保留**真实**扩展名。
+      //      做法：把原扩展名单独编码进路径（同样无点号），
+      //      形如 `/s/<b64>/e/<extB64>.ts` 里的 `e/<extB64>` 段携带真实扩展名。
+      //      —— 但这样末尾的 `.ts` 又会盖掉它… 所以对 fMP4 走**另一条路径**：
+      //      `/s/f/<cdnB64>/<ext>.m4s` 等，末尾扩展名即真实扩展名。
+      //
+      // 【兼容性】
+      //   · 服务端仍**同时支持**旧形态 `/segment?url=` 与 `/segment.ts?url=`
+      //     （老缓存列表、已在播放的会话不会断）；
+      //   · AVPlayer 不看后缀 ⇒ 对 avplayer 后端无副作用；
+      //   · base64url 编码是**无损可逆**的，不影响回源。
+      final ext = _mediaExtOf(originalUrl);
+      if (ext == 'm4s' || ext == 'mp4' || ext == 'aac' || ext == 'm4a') {
+        // fMP4 / AAC 源：末尾扩展名必须是**真实**扩展名。
+        return '$proxyBaseUrl/s/f/${encodeBase64Url(originalUrl)}.$ext';
+      }
+      return '$proxyBaseUrl/s/${encodeBase64Url(originalUrl)}.ts';
     }
     return originalUrl;
+  }
+
+  /// 取 URL 路径的**真实**媒体扩展名（小写，无点）。
+  /// 只认 HLS 媒体分片常见的几种；其余（含 `.png` 伪装）一律返回 `ts`。
+  ///
+  /// 🔴 2026-12-02：`.png` 这类**伪装**扩展名必须映射成 `ts`
+  ///   （内容其实是 TS 负载 + PNG 头），否则 ffmpeg 会按 image2 解。
+  static String _mediaExtOf(String url) {
+    final path = Uri.tryParse(url)?.path ?? url;
+    final i = path.lastIndexOf('.');
+    if (i < 0) return 'ts';
+    final ext = path.substring(i + 1).toLowerCase();
+    const known = {'ts', 'm4s', 'mp4', 'aac', 'm4a', 'm4v', 'cmfv', 'cmfa'};
+    return known.contains(ext) ? ext : 'ts';
   }
 
   // ===== HLS 并发分片预取实现（借鉴 LunaTV OptimizedHlsLoader）=====
@@ -3893,22 +4529,39 @@ class LocalM3u8Proxy {
       // 【改法】avp 路径下**不投机插队**：AVPlayer 要哪段，代理就让它排队，
       //   队列里已有的「头部建索引段 + 落点段」自然会先下完（都是它马上要的）。
       //   投机只在 mpv 路径保留（mpv 不建索引，投机对 mpv 无害）。
-      final probeItems = <String>[];
-      var probeHi = idx;
-      if (!_avPlayerFastStart) {
-        const kIndexProbeSegments = 3;
-        probeHi = (idx + kIndexProbeSegments).clamp(0, _segmentUrls.length - 1);
-        for (var i = idx; i <= probeHi; i++) {
-          final url = _segmentUrls[i];
-          if (_prefetchCache.containsKey(url) || _prefetchQueue.contains(url)) continue;
-          probeItems.add(url);
-        }
-        if (probeItems.isNotEmpty) {
-          _prefetchQueue.insertAll(0, probeItems);
-          _log('Prefetch: 建索引段插队首 $idx..$probeHi（${probeItems.length} 项）'
-              '—— 播放器正等这几段建立播放列表索引');
-        }
-      }
+      //
+      // 🔴🔴🔴 2026-12-01：**mpv 路径也关闭投机插队**。
+      //
+      // 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+      //   22:50:33.806 Prefetch: 建索引段插队首 1..4（2 项）
+      //   —— 每当播放头前进一段，投机逻辑就把「idx..idx+3」再插一次队首
+      //   ⇒ 队列被反复重排 ⇒ **刚插到队首的落点段 785 被一次次挤到队尾**
+      //   ⇒ 8 秒预取等待超时（22:50:41.809）⇒ mpv 起播失败。
+      //
+      //   而 mpv 根本不需要投机插队：
+      //   · mpv 用 `--start` 直接 seek，**不建播放列表索引**
+      //     （旧注释说「投机对 mpv 无害」，判断错了 —— 它有害：挤掉落点段）；
+      //   · mpv 实测只拉 plist0 / plist1 两段（真机 2026-10-28 14-22-03），
+      //     这 2 段已由「建索引头部段插队首」（_indexHeadSegments 段）覆盖；
+      //   · mpv 真正需要的落点段，由下面的「落点窗口插队首」保证。
+      // 🔴 2026-12-01：投机插队已删除（见下），probeItems 恒为空、
+      //   probeHi 恒等于 idx（仅用于日志里「+ 建索引段」后缀的显示）。
+      const probeItems = <String>[];
+      const int probeHi = 0;
+      // 🔴 2026-12-01：投机插队**对 avp 与 mpv 都关闭**。
+      //   两者的头部段统一由「建索引头部段插队首」（_indexHeadSegments 段）负责。
+      //
+      // 【为什么直接删除而不是留开关】
+      //   原投机插队（把「idx..idx+3」再插一次队首）在 mpv 路径上**有害**：
+      //   播放头每前进一段就重排一次队列 ⇒ 刚插到队首的落点段被反复挤到队尾
+      //   ⇒ 落点段永远轮不到 ⇒ 8 秒预取超时 ⇒ mpv 起播失败
+      //   （真机 hilog 2026-12-01 22:50 实证，见上）。
+      //   两端的头部段都已由「建索引头部段插队首」（_indexHeadSegments 段，
+      //   mpv=2 / avp=4，均为真机实测所需）覆盖，无需投机插队。
+      //
+      // 【与 avp 的差异】avp 早已关闭投机插队（2026-10-24 第十轮，
+      //   同样是「反复重排挤掉落点段」的同类问题）。
+      //   现在 avp 与 mpv 行为一致。
       // ⚠️ 这里**只入队目标窗口**，不排「旧播放头窗口」的新项，
       //    也**不丢弃**已在队列里的旧播放头项（那部分已由上面的
       //    [keepPrefetchItem] 双锚点窗口保留）——
@@ -3928,7 +4581,7 @@ class LocalM3u8Proxy {
       // 【改法】avp：落点窗口 `insertAll(0, ...)` 插队首。
       //   头部建索引段与落点段是 AVPlayer **同时**在等的两类段，
       //   8 路并发下一批 8 段能把「头部 4 + 落点 2」同批下完，谁也不排队。
-      //   mpv：保持原样（`add` 追加），mpv 不建索引，落点段不需要抢队首。
+      //   mpv：🔴 2026-12-01 **也必须插队首** —— 见下方「mpv 落点段饿死」分析。
       final targetItems = <String>[];
       for (var i = lo; i <= hi; i++) {
         final url = _segmentUrls[i];
@@ -3937,12 +4590,43 @@ class LocalM3u8Proxy {
       }
       if (targetItems.isEmpty) {
         // 落点窗口已在队列/缓存中（可能已被插到更靠前的位置）⇒ 无需重复入队。
-      } else if (_avPlayerFastStart) {
+      } else {
+        // 🔴🔴🔴 2026-12-01：**落点窗口一律插队首**（avp 与 mpv 同等对待）。
+        //
+        // 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+        //   mpv 续播 3145s（落点段 = 下标 785），整段起播失败：
+        //     22:50:33.613 Prefetch: 预热目标 3145000ms ⇒ 分片下标 785
+        //              （新增 0 项入队到队列）
+        //     22:50:33.794 Prefetch: 预热目标未达成（当前下标=0，目标=785）
+        //     22:50:33.806 Prefetch: 预热目标未达成（当前下标=1，目标=785）
+        //     22:50:41.809 ⚠️ 等待分片预取超时/失败，回退到直连回源   ← 8s 超时
+        //     22:50:43.838 硬解探针 hwdec-current='' video-format=''  ← demuxer 没认出轨道
+        //     22:50:53.689 MobilePlayerScreen 等待播放就绪超时 [mpv]
+        //
+        //   「新增 0 项」的含义：**落点段 785 压根没进队列**。
+        //   原因链：
+        //     ① mpv 路径的落点窗口用 `_prefetchQueue.addAll(...)` **追加到队尾**；
+        //     ② 而队尾压着「建索引段 + 投机插队段 + 旧播放头窗口」，队列里
+        //        已有几十项（786 段的源，mpv 路径 depth=16）；
+        //     ③ 4 路 worker 要跑十几轮才轮到 785 ⇒ 8 秒预取等待必然超时；
+        //     ④ mpv 的 `--start=3145s` 需要**第 785 段已在手**才能 seek 到，
+        //        拿不到 ⇒ mpv 一直停在 start-file，**永远不发出 file-loaded**
+        //        ⇒ `video-format=''`（demuxer 没拿到轨道信息）⇒ 硬解探针判定
+        //           「源加载中」⇒ 20 秒后「等待播放就绪超时」。
+        //
+        //   注意：旧注释说「mpv 不建索引，落点段不需要抢队首」——
+        //   那是**误解**。mpv 的 `--start` 并非「自己会拉目标段」：
+        //   它需要**列表 + 目标段**都在手才能算准落点；
+        //   落点段排在队尾 ⇒ mpv 等 8 秒 ⇒ 预取超时回退直连 ⇒ 而直连回源
+        //   在这个源上是**残缺分片**（见 [_doFetchSegmentBytes] 的剥前缀逻辑）
+        //   ⇒ 双重打击。
+        //
+        //   【修法】落点窗口 `insertAll(0, ...)` 插队首（avp/mpv 一致）。
+        //   落点段是**唯一必须提前备好**的段 —— 它是起播的阻塞项，
+        //   其余段（头部建索引段、旧播放头窗口）都不是。
         _prefetchQueue.insertAll(0, targetItems);
         _log('Prefetch: 落点窗口**插队首** $lo..$hi（${targetItems.length} 项）'
-            '—— AVPlayer 正在等这几段，不能排在队尾');
-      } else {
-        _prefetchQueue.addAll(targetItems);
+            '—— 播放器（${_avPlayerFastStart ? 'AVPlayer' : 'mpv'}）正在等这几段，不能排在队尾');
       }
       _log('Prefetch: 预热目标未达成（当前下标=$idx，目标=$target）'
           ' ⇒ 预取目标窗口 $lo..$hi'
@@ -4207,11 +4891,24 @@ class LocalM3u8Proxy {
     if (existing != null) return existing;
     final fut = _doFetchSegmentBytes(cdnUrl);
     _segmentFetchInFlight[cdnUrl] = fut;
+    // 🔴🔴🔴 2026-12-02：计数「正在下载的分片数」。
+    //
+    //   供 avplayer 的冻结自愈判据区分两种同样表象：
+    //     · 代理侧供给中断（分片卡住/超时）⇒ **不是**播放器死了 ⇒ 不重建；
+    //     · 真的没有下载在进行 ⇒ 才是 AVPlayer 死了。
+    //   （详见 [activeSegmentFetchCount] 的说明与真机 hilog 2026-12-02 22:09 实证。）
+    _activeSegmentFetches++;
     // 完成后清理登记。用 then(onError:) 而不是 whenComplete：
     // 后者在原始 Future 出错时会再抛出一个无人接管的异常（unhandled）。
     fut.then<void>(
-      (_) => _dropInFlight(cdnUrl, fut),
-      onError: (Object _, StackTrace __) => _dropInFlight(cdnUrl, fut),
+      (_) {
+        _dropInFlight(cdnUrl, fut);
+        _activeSegmentFetches = (_activeSegmentFetches - 1).clamp(0, 1 << 30);
+      },
+      onError: (Object _, StackTrace __) {
+        _dropInFlight(cdnUrl, fut);
+        _activeSegmentFetches = (_activeSegmentFetches - 1).clamp(0, 1 << 30);
+      },
     );
     return fut;
   }
@@ -4242,7 +4939,7 @@ class LocalM3u8Proxy {
         final client = _client ?? http.Client();
         final resp = await client
             .get(Uri.parse(cdnUrl), headers: headers)
-            .timeout(const Duration(seconds: 30));
+            .timeout(_kSegmentFetchTimeout);
         if (resp.statusCode < 200 || resp.statusCode >= 300) {
           throw HttpException('分片下载失败 status=${resp.statusCode} $cdnUrl');
         }
@@ -4262,12 +4959,37 @@ class LocalM3u8Proxy {
         if (attempt > 1) {
           _log('Proxy: 分片第 $attempt 次重试成功（完整 ${body.length} bytes） $cdnUrl');
         }
-        return body;
+        // 🔴🔴 2026-12-01：**剥掉伪装容器前缀**（PNG/JPEG 头 + TS 负载）。
+        //
+        // 【真机实锤：hilog 2026-12-01 12:34（真机 20:34）】
+        //   源 `play.ly166.com:65` 的分片是 `.png`、上游 `content-type: image/png`，
+        //   实测内容 = 181 字节完整 PNG（IEND 结束）+ 828516 字节 TS 栅格。
+        //   ffmpeg 的 hls demuxer **按内容探测**选 demuxer ⇒ 认成 PNG
+        //   ⇒ png 解码器解 TS ⇒ `[lavf:error] ...treating it as fatal error.`
+        //   ⇒ mpv position 直接写成 duration ⇒ eof-reached
+        //   ⇒ Dart `completedStream` 触发 `_nextEpisode()` ⇒ **无限跳下一集**。
+        //   （同一源 avp 正常：AVPlayer 不对分片做内容探测。）
+        //
+        // 【为什么在这里剥，而不是在出口】剥完的字节才是「可缓存、可平移、可校验」
+        //   的纯 TS：Content-Length 自校验、PTS 归一化、预取缓存全都基于它。
+        //   若在出口才剥，缓存里存的仍是带 PNG 头的字节，各处判定都会偏。
+        final stripped = stripDisguisedContainerPrefix(body);
+        if (!identical(stripped, body) && stripped.length != body.length) {
+          _log('Proxy: 剥掉伪装容器前缀 ${body.length} → ${stripped.length} bytes '
+              '（疑似 PNG/JPEG 头 + TS 负载） $cdnUrl');
+        }
+        return stripped;
       } catch (e) {
         lastError = e;
         if (attempt < _kSegmentFetchAttempts) {
           _log('Proxy: 分片下载失败，重试 $attempt/$_kSegmentFetchAttempts $cdnUrl: $e');
-          await Future<void>.delayed(Duration(milliseconds: 250 * attempt));
+          // 🔴 2026-12-01：退避基数 250ms → 600ms（见 [_kSegmentRetryBackoff]）。
+          //   该源在连续快速重试时容易整条失败，稍等换条连接成功率更高。
+          await Future<void>.delayed(
+            Duration(
+              milliseconds: _kSegmentRetryBackoff.inMilliseconds * attempt,
+            ),
+          );
         }
       }
     }
@@ -4327,6 +5049,10 @@ class LocalM3u8Proxy {
       await out.close();
       return;
     }
+    // 📊 调试统计（2026-12-04）：回源成功计数 + 字节数 + 耗时。
+    _statOriginFetched++;
+    _statDownloadBytes += bytes.length;
+    _statDownloadMs += fetchMs;
     // 落缓存 + 算 delta（与预取线程同源同值，幂等覆盖）。
     if (_ptsNormalize) {
       try {
@@ -4343,6 +5069,16 @@ class LocalM3u8Proxy {
     // 预取未启用 ⇒ 直接整段写出（字节守恒）。
     out.statusCode = HttpStatus.ok;
     out.headers
+      // 🔴🔴 2026-12-01：媒体分片的 Content-Type **固定为 video/mp2t**。
+      //
+      // 【为什么】上游可能给媒体分片回一个**误导性的** MIME
+      //   （实测源 `play.ly166.com:65` 的 `.png` 分片回 `content-type: image/png`，
+      //    而内容其实是 TS 负载）。
+      //   ffmpeg 的 hls demuxer 会**按内容探测**选 demuxer，
+      //   但 Content-Type 仍参与部分判断 ⇒ 透传上游的 `image/png`
+      //   会让 mpv/ffmpeg 走错分支。
+      //   ⇒ 代理出口一律声明 `video/mp2t`（HLS 媒体分片的唯一正确 MIME）。
+      ..contentType = ContentType('video', 'mp2t')
       ..set('Content-Length', bytes.length.toString())
       ..set('Accept-Ranges', 'bytes');
     out.add(bytes);
@@ -4416,8 +5152,13 @@ class LocalM3u8Proxy {
     }
   }
 
-  /// 从代理分片 URL 解析出 CDN 原始 URL（/segment?url=<encoded>）。
+  /// 从代理分片 URL 解析出 CDN 原始 URL。
+  ///
+  /// 🔴🔴🔴 2026-12-02：兼容 base64url 新形态 `/s.ts?u=<base64url>`
+  ///   （ffmpeg `av_match_ext` 依赖 URL 里无字面点号，见 [_proxyUrl]）。
   String _extractTargetUrl(String proxyUrl) {
+    final cdn = extractCdnUrlFromProxyUrl(proxyUrl);
+    if (cdn.isNotEmpty) return cdn;
     try {
       final uri = Uri.parse(proxyUrl);
       final encoded = uri.queryParameters['url'];
@@ -4500,6 +5241,10 @@ class LocalM3u8Proxy {
         final (start, end) = parsed;
         out.statusCode = HttpStatus.partialContent;
         out.headers
+          // 🔴🔴 2026-12-01：媒体分片一律声明 `video/mp2t`，
+          //   不透传上游的 MIME（上游可能给媒体分片回 `image/png` 这类
+          //   误导性类型，会让 ffmpeg 选错 demuxer —— 见 [_serveSegmentComplete]）。
+          ..contentType = ContentType('video', 'mp2t')
           ..set('Content-Length', (end - start + 1).toString())
           ..set('Content-Range', 'bytes $start-$end/$fullLen')
           ..set('Accept-Ranges', 'bytes');
@@ -4528,18 +5273,22 @@ class LocalM3u8Proxy {
         //     这次是「复用预取缓存的路径」上的同一类截断。）
         await out.close();
         _log('Prefetch: 缓存命中(Range) $proxyUrl bytes=$start-$end');
+        _statCacheHits++;
         return true;
       }
     }
     out.statusCode = HttpStatus.ok;
     out.headers
       ..removeAll('Content-Range') // 200 响应不得携带 Content-Range
+      // 🔴 2026-12-01：同上，媒体分片固定声明 `video/mp2t`。
+      ..contentType = ContentType('video', 'mp2t')
       ..set('Content-Length', fullLen.toString())
       ..set('Accept-Ranges', 'bytes');
     out.add(body);
     // 🔴 同上：必须 await close()，否则整段响应也会被截断。
     await out.close();
     _logOnce('whole:$proxyUrl', 'Prefetch: 缓存命中(整段) $proxyUrl');
+    _statCacheHits++;
     return true;
   }
 

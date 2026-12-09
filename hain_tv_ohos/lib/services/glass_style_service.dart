@@ -50,9 +50,13 @@ extension GlassLevelX on GlassLevel {
   /// 太淡，弱档下图标与文字会被透出的海报干扰到看不清。故整体上调不透明度，
   /// 以「强」档 0.58 为基准，中、弱在其上继续加深。
   double get alphaLight => switch (this) {
-    GlassLevel.strong => 0.58,
-    GlassLevel.medium => 0.66,
-    GlassLevel.weak => 0.74,
+    // 【2026-11-30 浅色可视性】浅色主题下背景本身是白的，叠加色若只有
+    // 0.58～0.74，海报/图标的颜色会透上来把顶栏与导航栏的文字搅花
+    // （真机截图：顶栏透出粉色海报块）。这里把浅色叠加整体压实到
+    // 0.80～0.94，保留模糊观感但不再透色。暗色主题维持原值（深底对比已足）。
+    GlassLevel.strong => 0.80,
+    GlassLevel.medium => 0.88,
+    GlassLevel.weak => 0.94,
     GlassLevel.off => 0,
   };
 
@@ -109,9 +113,18 @@ class GlassStyleService extends ChangeNotifier {
   /// 底部手势条安全区。
   static const double navBarContentHeight = 68;
 
-  /// 底部导航栏总高（内容区 + 手势条安全区）。供各分页滚动底部留白使用。
+  /// 悬浮导航条与屏幕底部的间距（dp）。
+  ///
+  /// 【2026-11-20 视觉打磨】导航栏由「贴边通栏」改为「悬浮玻璃条」，
+  ///   底部离屏 [_navBarBottomMargin]，故各分页滚动底部留白须额外加上这一段。
+  static const double navBarBottomMargin = 6;
+
+  /// 底部导航栏总高（内容区 + 离屏间距 + 手势条安全区）。
+  /// 供各分页滚动底部留白使用。
   static double navBarTotalHeight(BuildContext context) =>
-      navBarContentHeight + MediaQuery.paddingOf(context).bottom;
+      navBarContentHeight +
+      navBarBottomMargin +
+      MediaQuery.paddingOf(context).bottom;
 
   /// 当前档位，默认「关」。真实值由 [load] 从磁盘读取后覆盖。
   ///

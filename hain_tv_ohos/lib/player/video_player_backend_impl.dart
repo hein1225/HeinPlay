@@ -1385,9 +1385,34 @@ class VideoPlayerBackendImpl implements VideoPlayerBackend {
           _avpLastPosition = value.position;
           _avpLastBufferedEnd = _avpBufEnd;
           final _avpFrozenAt = _avpFrozenSince;
+          // 🔴🔴🔴 2026-12-02：**排除「代理侧供给中断」这一误判来源**。
+          //
+          // 【为什么必须排除】本判据的原始前提是：
+          //   「position 停 + buffered 也停 ⇒ 原生冻结了 buffered ⇒ 播放器已死」。
+          //   但**代理没吐新字节**也会造成完全相同的表象 ——
+          //   真机 hilog 2026-12-02 22:09:01~22:09:14（同一片源）：
+          //     22:09:01  buffering=true position=7278ms buffered=7374ms
+          //     22:09:03  proxySegment request: …indexC24FAeE2F392gBaa.png
+          //     22:09:07  buffering=true position=7278ms buffered=37278ms
+          //     22:09:12  buffering=true position=7278ms buffered=37278ms  ← 两个都冻住
+          //     22:09:14  [AVP-FREEZE-RECOVER] …同时冻结 6s ⇒ 判定 AVPlayer 已死
+          //     22:09:18  分片下载失败，重试 1/3: TimeoutException（15 秒空窗）
+          //   ⇒ **AVPlayer 好好的，是代理侧那一次分片下载卡住了**。
+          //   ⇒ 误判重建 ⇒ 重建后又要重新下载全部字节 ⇒ 恶性循环
+          //     （用户看到的「avp 播放时出现两次重新加载」）。
+          //
+          // 【修法】冻结满 6s 时先问代理「有没有分片正在下载」：
+          //   有 ⇒ 判定为「**供给慢**」⇒ **不重建**，继续等（下载一完成就恢复）。
+          //   无 ⇒ 保持原判据（AVPlayer 真死）⇒ 重建。
+          //
+          // ⚠️ 仅对 avp 后端生效（mpv 的冻结语义不同，见 [_avpMode]）。
+          final _avpSupplyBusy = LocalM3u8Proxy.currentInstance
+                  ?.activeSegmentFetchCount ??
+              0;
           if (_avpMode && // ⚠️ 仅 avp 后端：mpv 的冻结语义不同，不在此自愈
               _avpFrozenAt != null &&
               !_avpRecoveryFired &&
+              _avpSupplyBusy == 0 && // 🔴 代理正在下载 ⇒ 是供给慢，不是播放器死
               value.position.inMilliseconds >= 0 && // 🔴 2026-10-31：直播无进度语义
               now.difference(_avpFrozenAt).inMilliseconds >=
                   _avpFreezeRecoverMs.inMilliseconds) {

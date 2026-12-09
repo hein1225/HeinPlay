@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart' show VideoFormat;
 
+import '../services/local_m3u8_proxy.dart';
 import '../services/user_data_service.dart';
 import '../utils/app_logger.dart';
 import '../utils/windows_logger.dart';
@@ -90,7 +91,7 @@ class MpvDesktopBackend implements VideoPlayerBackend {
   //
   //   壳里的 mpv 是**进程级全局单例**（g_mpv），而 Dart 侧每个
   //   MpvDesktopBackend 实例都会调 `init` / `dispose` 这一对通道方法。
-  //   LivePlayer.dispose() 为了规避纹理竞态，**延迟 500ms** 才真正
+  //   LivePlayer.dispose() 为了规避 FVP 纹理竞态，**延迟 500ms** 才真正
   //   dispose 后端（见 live_player.dart 的延迟销毁）。于是进回放时：
   //
   //     ① 旧 LivePlayer dispose → 排入 500ms 延迟销毁
@@ -186,6 +187,11 @@ class MpvDesktopBackend implements VideoPlayerBackend {
   @override
   bool get requiresEagerMount => true;
 
+  /// 🔍 调试浮层的播放参数：MPV 侧走 `getProperties` 批量属性，
+  ///   此处**不重复提供**（浮层采样时按后端类型分流）。
+  @override
+  Map<String, String>? get debugPlaybackInfo => null;
+
   @override
   BoxFit get fit => _fit;
 
@@ -262,6 +268,7 @@ class MpvDesktopBackend implements VideoPlayerBackend {
           final ms = (value * 1000).round();
           _positionController.add(Duration(milliseconds: ms));
           if (!_firstFrameEmitted) _firstFrameEmitted = true;
+          _checkSeekLatency(ms);
           // 🔴 2026-10-27 诊断埋点（限流 2 秒一次）：属性事件链一旦断掉，
           //   症状只会表现为「进度条/时间全空」而画面照播，极难定位。
           //   这里定期打出 position/duration/buffered 三元组，
@@ -286,16 +293,19 @@ class MpvDesktopBackend implements VideoPlayerBackend {
         }
         break;
       case 'demuxer-cache-end':
-        // 🔴🔴 2026-10-27 Linux 端缓冲条：改用 `demuxer-cache-state` 的
-        //   `cache-end` = demuxer 已缓冲到的**文件位置（秒）**，语义与进度条
-        //   需要的「缓冲右端」完全一致。
+        // 🔴🔴 2026-12-08 **Windows 端缓冲条修正**：改用 `demuxer-cache-state`
+        //   的 `cache-end` = demuxer 已缓冲到的**文件位置（秒）**，语义与进度条
+        //   需要的「缓冲右端」完全一致。Linux 自 2026-10-27 起已用此值。
         //
-        //   为什么不能用 `demuxer-cache-time`：它是**已缓冲总时长**，
-        //   随播放持续堆积（真机上可达数百秒），当作位置会把缓冲条撑到
-        //   远超播放点的位置（截图：播放 46% 而缓冲条画到 65%）。
+        //   为什么不能用 `demuxer-cache-time`：它是**已缓冲时长**（不是位置），
+        //   且 mpv 会丢弃已播出的旧缓存 ⇒ 该值只是「当前还留着多少缓冲」。
+        //   当作位置画条，得到的灰条长度与播放点无关，表现为
+        //   **灰条与主进度条重合 / 看不见提前量**，用户感知就是
+        //   「进度条到了才开始继续缓冲」。
         //
-        //   ⚠️ 仅 Linux 生效：Windows 的缓冲显示目前正常，行为保持不变。
-        if (Platform.isLinux && value is num) {
+        //   （2026-10-27 当时判断「Windows 的缓冲显示目前正常」而只对 Linux 启用，
+        //     2026-12-08 用户实测确认 Windows 同属此症状 ⇒ 两端统一。）
+        if (value is num) {
           final ms = (value * 1000).round();
           if (ms > 0) {
             _lastBufferedMs = ms;
@@ -305,9 +315,11 @@ class MpvDesktopBackend implements VideoPlayerBackend {
         }
         break;
       case 'demuxer-cache-time':
-        // ⚠️ 仅 Windows 沿用旧语义（已缓冲时长当位置）；Linux 走上面的
-        //   `demuxer-cache-end`，这里对 Linux 不做任何处理。
-        if (!Platform.isLinux && value is num) {
+        // ⚠️ 仅作**兜底**：若始终收不到 `demuxer-cache-end`（例如某些 mpv 构建
+        //   未暴露 cache-state 节点），才退回用「已缓冲时长」。
+        //   一旦收到过 cache-end（_lastBufferedMs > 0），本值一律忽略，
+        //   避免把「时长」混进「位置」造成缓冲条乱跳。
+        if (_lastBufferedMs == 0 && value is num) {
           _bufferedController.add(
             Duration(milliseconds: (value * 1000).round()),
           );
@@ -325,7 +337,68 @@ class MpvDesktopBackend implements VideoPlayerBackend {
       case 'unrecoverable-stall':
         _onUnrecoverableStall?.call();
         break;
+      // ---- 🔴 2026-12-08 直播画质诊断（Windows）----
+      //  用户反馈「Windows 播直播时画面一移动就明显像分辨率下降」。
+      //  这几个属性能把「编码分辨率真的变了」与「掉帧造成的运动拖影」区分开：
+      //    · video-w/video-h 变化 ⇒ 源端真的降了分辨率（IPTV 自适应码率）
+      //    · video-w/h 不变而 drop 计数在涨 ⇒ 是掉帧/渲染性能问题
+      case 'video-w':
+        _videoW = value is num ? value.toInt() : 0;
+        _logQualityDiag();
+        break;
+      case 'video-h':
+        _videoH = value is num ? value.toInt() : 0;
+        _logQualityDiag();
+        break;
+      case 'decoder-frame-drop-count':
+        _decoderDrop = value is num ? value.toInt() : 0;
+        _logQualityDiag();
+        break;
+      case 'mistimed-frame-count':
+        _mistimedFrames = value is num ? value.toInt() : 0;
+        _logQualityDiag();
+        break;
+      case 'vo-drop-frame-count':
+        _voDrop = value is num ? value.toInt() : 0;
+        _logQualityDiag();
+        break;
+      case 'estimated-vf-fps':
+        _srcFps = value is num ? value.toDouble() : 0;
+        _logQualityDiag();
+        break;
+      case 'video-bitrate':
+        // 单位 bps（mpv 按包统计、每个关键帧更新一次）⇒ 运动场景码率是否被压低。
+        _videoBitrate = value is num ? value.toDouble() : 0;
+        _logQualityDiag();
+        break;
     }
+  }
+
+  int _videoW = 0;
+  int _videoH = 0;
+  int _decoderDrop = 0;
+  int _mistimedFrames = 0;
+  int _voDrop = 0;
+  double _srcFps = 0;
+  double _videoBitrate = 0;
+  DateTime _lastQualityDiagAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 画质诊断日志（限流 3 秒一次）。
+  ///
+  /// 输出形如：
+  /// `[MPV-QUAL] 画质 分辨率=1920x1080 fps=50.0 解码丢帧=0 A/V失步=0 输出丢帧=12`
+  void _logQualityDiag() {
+    final now = DateTime.now();
+    if (now.difference(_lastQualityDiagAt) <
+        const Duration(milliseconds: 3000)) {
+      return;
+    }
+    _lastQualityDiagAt = now;
+    debugPrint(
+      '[MPV-QUAL] 画质 分辨率=${_videoW}x$_videoH fps=${_srcFps.toStringAsFixed(1)} '
+      '码率=${(_videoBitrate / 1000000).toStringAsFixed(2)}Mbps '
+      '解码丢帧=$_decoderDrop A/V失步=$_mistimedFrames 输出丢帧=$_voDrop',
+    );
   }
 
   int _lastDurationMs = 0;
@@ -444,6 +517,30 @@ class MpvDesktopBackend implements VideoPlayerBackend {
     final bufCfg = bufferConfig ?? await BufferProfileConfig.current();
     final cacheSecs = (bufCfg.exoMaxBufferMs / 1000).round();
 
+    // 🔴🔴 2026-11-14：**落点分片预热**（与安卓 mpv 对齐）。
+    //
+    //   【为什么 Windows 缺这一环】`MpvBackend`（安卓）在 open 之前会调
+    //   `LocalM3u8Proxy.primePrefetchAt(startAt)`，把「恢复点所在的那一段」
+    //   连同其后的窗口提前并发备好；Windows 桌面后端**没有这一步** ⇒
+    //   mpv 起来后自己去要落点段，只能干等 CDN 的一个 RTT + 整段下载。
+    //
+    //   Windows 真机日志 2026-11-14（mpv 后端，恢复点 716633ms）：
+    //     11:24:50 proxySegment request: .../53CA5gNw.ts status=206
+    //              ← 这就是落点段，**此刻才**开始下载（620KB）
+    //     11:24:52 该段才拿到（2 秒）
+    //
+    //   【只在走本地代理时做】直连 CDN 时没有本地代理，预热无意义；
+    //   且 `LocalM3u8Proxy.currentInstance` 可能残留着上一个源的代理实例，
+    //   对它预热会白抓甚至抓错源。
+    if (url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')) {
+      try {
+        LocalM3u8Proxy.currentInstance
+            ?.primePrefetchAt(startAt ?? Duration.zero);
+      } catch (e) {
+        debugPrint('[MPV-DIAG] 起播预热失败（不影响播放）: $e');
+      }
+    }
+
     await _channel.invokeMapMethod<String, dynamic>('open', {
       'url': url,
       'startAtMs': startAt?.inMilliseconds ?? 0,
@@ -502,8 +599,71 @@ class MpvDesktopBackend implements VideoPlayerBackend {
   }
 
   @override
-  Future<void> seek(Duration position) =>
-      _channel.invokeMethod<void>('seek', {'positionMs': position.inMilliseconds});
+  Future<void> seek(Duration position) {
+    // 🔴🔴🔴 2026-11-21：**seek 响应耗时打点**。
+    //   用户反馈：“mpv 快进快退要卡一段时间”。这里记下「下达 seek 指令」到「
+    //   播放位置真正越过目标」的耗时 ⇒ 下次真机日志里一眼就知道是「等分片」
+    //   还是「等解密/平移」、怎么改。
+    _pendingSeekTargetMs = position.inMilliseconds;
+    debugPrint('[MPV-DIAG] seek 请求 target=${position.inMilliseconds}ms');
+
+    // 🔴🔴🔴 2026-11-21（快退后无法恢复的根因之三）：
+    //   **seek 必须同步预热落点分片**。
+    //
+    //   对比另外两个后端，本后端此前**漏了这一步**：
+    //     · MpvBackend（安卓，mpv_backend.dart:447）
+    //     · VlcBackend（vlc_backend.dart:523）
+    //   两者 seek 后都会调 `LocalM3u8Proxy.currentInstance?.primePrefetchAt(position)`，
+    //   只有桌面 mpv 后端没调 ⇒ seek 后落点段没人预热，mpv 只能自己去要，
+    //   每段干等 CDN 的一个 RTT + 整段下载。
+    //
+    //   掌机真机日志（Bazzite 2026-11-21 22:23:07，512s → 493s 快退）：
+    //     22:23:07  seek 请求 target=493476ms
+    //     22:23:07  proxySegment request: .../fXHVyQRx.ts   ← 此刻才开始下
+    //     22:23:12  该段才拿到（5 秒）
+    //     22:23:36  populate 频率 0.1 fps                    ← 29 秒没出画
+    //   ⇒ 用户看到的「快进快退直接无法恢复播放」。
+    //
+    //   修法：与另两个后端对齐，seek 同时把落点段连同其后窗口并发预热。
+    //   放在 invokeMethod **之前**：预热与 seek 命令并行，省掉串行等待。
+    if (_ownsEngine) {
+      try {
+        LocalM3u8Proxy.currentInstance?.primePrefetchAt(position);
+      } catch (e) {
+        debugPrint('[MPV-DIAG] seek 落点预热失败（不影响 seek）: $e');
+      }
+    }
+
+    return _channel
+        .invokeMethod<void>('seek', {'positionMs': position.inMilliseconds});
+  }
+
+  /// 待落地的 seek 目标（ms）。
+  int? _pendingSeekTargetMs;
+
+  /// 🔴🔴🔴 2026-11-21：seek 落地判定**改用原生 PLAYBACK_RESTART 信号**。
+  ///
+  /// 旧实现（`_checkSeekLatency`）用「time-pos 越过目标」判定 seek 完成，
+  /// 但 mpv 的 `time-pos` 在 seek 命令**下达的瞬间**就跳到目标值（不等解码
+  /// 出新帧）⇒ 该判定恒在几毫秒内成立，**永远是假信号**。
+  ///
+  /// 掌机真机铁证（Bazzite 2026-11-21 22:23:07，512s 快退到 493s）：
+  ///   seek 请求 target=493476ms
+  ///   seek 落地耗时=3ms target=493476ms now=493476ms   ← 报「3ms 完成」
+  ///   22:23:36 populate 频率 0.1 fps（累计 224 次）    ← 实际 29 秒没出画
+  /// 这个假信号直接掩盖了「快退后卡死」的真实故障。
+  ///
+  /// 现在改由原生层在 `MPV_EVENT_PLAYBACK_RESTART`（mpv 定义：播放/seek/缓冲
+  /// 结束后重新出帧时触发）时打点并写日志，Dart 侧不再自己猜。
+  /// 保留本方法仅为兼容旧调用点，**不再据此打「落地耗时」**。
+  void _checkSeekLatency(int posMs) {
+    // 仅清理陈旧状态：若 time-pos 已明显越过目标（播放确实在推进），
+    // 说明 seek 状态已由原生层收尾，这里只做兜底复位，不打耗时日志。
+    final target = _pendingSeekTargetMs;
+    if (target == null) return;
+    if (posMs < target - 1500) return;
+    _pendingSeekTargetMs = null;
+  }
 
   @override
   Future<void> setSpeed(double speed) =>

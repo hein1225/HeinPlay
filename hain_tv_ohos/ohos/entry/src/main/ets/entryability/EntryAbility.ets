@@ -1,6 +1,6 @@
 import { FlutterAbility, FlutterEngine, MethodChannel, MethodCall, MethodResult } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
-import { MpvPlugin } from '@mpv-ohos/mpv-arkts/MpvBridge';
+import { MpvPlugin, setVideoRefreshEnabled } from '@mpv-ohos/mpv-arkts/MpvBridge';
 import {
   VolumePanelPlugin,
   SYSTEM_VOLUME_KEY,
@@ -9,9 +9,11 @@ import {
   writeSystemVolumeByAudioManager
 } from '../plugins/VolumePanelPlugin';
 import common from '@ohos.app.ability.common';
+import bundleManager from '@ohos.bundle.bundleManager';
 import window from '@ohos.window';
 import audio from '@ohos.multimedia.audio';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 
 /// 与安卓 MainActivity.kt 中 SPLASH_CHANNEL 完全一致的 channel 名。
 /// Dart 侧 SplashScreen._notifyCoverReady 用同一名字调用，无需按平台分支。
@@ -73,6 +75,54 @@ const SYSTEM_VOLUME_CHANNEL = 'hain_tv/system_volume';
 ///   本应用不需要长期读取相册/媒体库，因此不申请任何媒体读取权限，
 ///   也就不需要在隐私政策里声明敏感权限（保持单机工具的最小权限面）。
 const LOCAL_MEDIA_CHANNEL = 'hain_tv/local_media';
+
+/// 🔴🔴 2026-11-30 新增：**视频播放期屏幕刷新率通道**。
+///
+/// 【为什么需要】
+///   本机面板硬件 120Hz，但 Flutter 引擎的 vsync 投票在**无触摸**时恒定落到
+///   60Hz 分支（引擎源码 ohos_vsync_voting_mgr.cpp:314：
+///   `touch_voting == FPS_NO_VOTING → FPS_60 → break`，
+///   这一条**早于** platformview 的 120Hz 分支）。
+///   于是播放页（无论 AVPlayer 还是 mpv）里，视频纹理都被 Flutter 以 60Hz 采样：
+///   24fps 源每帧占 2.5 个采样槽（2-3-2-3 交替）⇒ 3:2 judder，
+///   观感就是用户说的「播放视频帧数有问题、不流畅」。
+///   24fps 源在 120Hz 下每帧正好占 5 个槽 ⇒ 完全均匀 ⇒ 无 judder。
+///
+/// 【怎么做到】
+///   引擎暴露了 `LTPODispatchHighFrameRate()`（flutter_ohos 的 FlutterNapi）：
+///   它内部等价于「投一次 touch-up 票」，从而让投票走 120Hz 分支。
+///   但 touch 票会在 3 秒后被引擎回收（TOUCH_UP_MILLIS_TIME_OUT_FPS_60），
+///   所以这里**周期性重投**，让播放期间一直维持 120Hz。
+///
+/// 【与 mpv 的关系】
+///   mpv 的 vsync 栅格必须与合成节奏同频，否则会重演 2026-10-28 的
+///   「mpv 以为 120Hz、合成器仍 60Hz」错位（vsync-ratio 冲到 20、A/V 失同步）。
+///   故这里调用同一个 `setVideoRefreshEnabled()` 开关把 mpv 侧一起切到 120Hz，
+///   **两侧由同一次开关动作驱动**，不会出现单边错位。
+///
+/// 【参数】方法 setVideoRefreshRate，参数 { fps: number }（120 或 60）。
+const VIDEO_REFRESH_CHANNEL = 'hain_tv/video_refresh';
+
+/// 🔴🔴 2026-12-01 新增：**应用信息**通道（版本号 / 构建号）。
+///
+/// 【为什么需要】
+///   `package_info_plus` 在鸿蒙上**没有原生实现**（其 plugin.platforms
+///   不含 ohos），于是 `PackageInfo.fromPlatform()` 抛 `MissingPluginException`
+///   —— 真机 hilog 2026-12-01 12:34 实锤：
+///     `AppInfoService 初始化失败: MissingPluginException(No implementation found for method getAll on channel plugins.flutter.io/package_info)`
+///   ⇒ 版本号只能落到**兜底常量** `_fallbackVersion = '1.4.1'`。
+///   后果：改版本号后鸿蒙包显示的仍是旧版本（且各端版本号会悄悄漂移）。
+///
+/// 【实现】
+///   原生用 `bundleManager.getBundleInfoForSelfSync` 直接读当前包的
+///   `versionName` / `versionCode`，经 MethodChannel 回给 Dart。
+///
+/// 【参数】无参调用 `getAppInfo`，返回 { versionName: string, versionCode: number }。
+const APP_INFO_CHANNEL = 'hain_tv/app_info';
+
+/// 日志导出通道（2026-12-03）。Dart 侧 OtherSettingsPage 用同一名字调用。
+/// 方法：exportLog({srcPath, fileName}) → 弹系统保存选择器，把日志复制到用户选的文件夹。
+const LOG_EXPORT_CHANNEL = 'hain_tv/log_export';
 
 export default class EntryAbility extends FlutterAbility {
   configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -426,5 +476,188 @@ export default class EntryAbility extends FlutterAbility {
     } catch (err) {
       console.warn(`[HeinPlay] 注册音量变化监听失败（不影响主功能）: ${(err as Error)?.message ?? err}`);
     }
+
+    // ── 视频播放期屏幕刷新率通道（2026-11-30 新增）──────────────────
+    //
+    // 【作用】让 Flutter 合成器在播放期间真的跑 120Hz，从而消除
+    //   24fps 源在 60Hz 采样下的 3:2 judder（详见 VIDEO_REFRESH_CHANNEL 注释）。
+    //
+    // 【实现要点】
+    //   ① 引擎的 `LTPODispatchHighFrameRate()` 相当于投一次「touch-up」票，
+    //      使投票走 120Hz 分支；但该票 3 秒后被引擎回收，
+    //      故这里用一个 2 秒的定时器**持续重投**，播放期间维持 120Hz。
+    //   ② 同一时刻调用 mpv 侧的 `setVideoRefreshEnabled(true)`，
+    //      让 mpv 的 vsync 栅格与合成器同频（120Hz），避免单边错位。
+    //
+    // 【回执】必须 success，否则 Dart 侧 await 永久挂起（本文件既有教训）。
+    const videoRefreshChannel = new MethodChannel(flutterEngine.dartExecutor, VIDEO_REFRESH_CHANNEL);
+    let highFpsTimer: number = -1;
+
+    this.stopVideoRefreshTimer = (): void => {
+      if (highFpsTimer >= 0) {
+        clearInterval(highFpsTimer);
+        highFpsTimer = -1;
+      }
+    };
+
+    const startHighFpsTimer = (): void => {
+      this.stopVideoRefreshTimer();
+      highFpsTimer = setInterval(() => {
+        try {
+          flutterEngine.getFlutterNapi()?.LTPODispatchHighFrameRate();
+        } catch (e) {
+          console.warn(`[HeinPlay] 请求 120Hz 失败: ${(e as Error)?.message ?? e}`);
+        }
+      }, 2000);
+      console.info('[HeinPlay] 已启动 120Hz 刷新率请求（每 2s 重投一次）');
+    };
+
+    videoRefreshChannel.setMethodCallHandler({
+      onMethodCall: (call: MethodCall, result: MethodResult) => {
+        if (call.method === 'setVideoRefreshRate') {
+          const fps: number = (call.argument('fps') as number) ?? 60;
+          const wantHigh = fps >= 120;
+          // mpv 侧先切（栅格），再切合成器；顺序反了会出现短暂的错位窗口。
+          setVideoRefreshEnabled(wantHigh);
+          if (wantHigh) {
+            startHighFpsTimer();
+          } else {
+            this.stopVideoRefreshTimer();
+          }
+          console.info(`[HeinPlay] 视频刷新率切换 → ${fps}Hz`);
+          result.success(null);
+        } else {
+          result.notImplemented();
+        }
+      }
+    });
+
+    // ── 应用信息通道（2026-12-01 新增）──────────────────────────────
+    //
+    // 【为什么需要】`package_info_plus` 在鸿蒙上**没有原生实现**
+    //   （其 plugin.platforms 不含 ohos）⇒ `PackageInfo.fromPlatform()` 抛
+    //   `MissingPluginException`（真机 hilog 2026-12-01 12:34 实锤：
+    //   `AppInfoService 初始化失败: MissingPluginException(...)`）
+    //   ⇒ 版本号只能落到兜底常量 ⇒ 改版本号后鸿蒙包显示的仍是旧版本。
+    //
+    // 【实现】用 bundleManager 直接读当前包的 versionName / versionCode。
+    //
+    // 【回执】必须 success/error，不能既不 success 也不 error
+    //   —— 否则 Dart 侧 await 永久挂起（见本文件既有教训）。
+    const appInfoChannel = new MethodChannel(flutterEngine.dartExecutor, APP_INFO_CHANNEL);
+    appInfoChannel.setMethodCallHandler({
+      onMethodCall: (call: MethodCall, result: MethodResult) => {
+        if (call.method === 'getAppInfo') {
+          try {
+            const info = bundleManager.getBundleInfoForSelfSync(
+              bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
+            );
+            console.info(`[HeinPlay] 应用信息: versionName=${info.versionName} versionCode=${info.versionCode}`);
+            result.success({
+              versionName: info.versionName,
+              versionCode: info.versionCode
+            });
+          } catch (e) {
+            console.warn(`[HeinPlay] 读取应用信息失败: ${(e as Error)?.message ?? e}`);
+            result.error('APP_INFO_FAILED', `${(e as Error)?.message ?? e}`, null);
+          }
+        } else {
+          result.notImplemented();
+        }
+      }
+    });
+
+    this.setupLogExportChannel(flutterEngine);
   }
+
+  /**
+   * ── 日志导出通道（2026-12-03 新增）──────────────────────────────────
+   *
+   * 【为什么需要】
+   * 鸿蒙移动版的日志落在 `getExternalStorageDirectory()/app_logs/`
+   * （见 `lib/utils/app_logger.dart` 的 ohos 分支），路径形如
+   * `/storage/Users/currentUser/...`。该目录虽然「用户可见」，但鸿蒙文件
+   * 管理器不给三方应用直接写入**其它**目录的权限，用户想把日志挪到
+   * 「下载」或自建文件夹时无从下手 —— 设置页只显示了路径，没有任何导出动作。
+   *
+   * 【本通道】
+   *   · `exportLog` 入参 `{ srcPath, fileName }`，弹系统
+   *     `DocumentViewPicker.save()` 让用户在文件管理里**任选文件夹**，
+   *     再把沙箱里的日志文件复制过去。返回 `{ ok, uri, name }`；
+   *     用户取消返回 `{ ok: false, cancelled: true }`（不是 error，
+   *     避免 Dart 侧把「用户主动取消」当失败弹红条）。
+   *
+   * 【为什么不自己拼 URI 直接写】
+   * 鸿蒙的媒体/文件库（photoAccessHelper / fileIo on user file URI）都要
+   * 走系统授权后的 URI，绕开 Picker 自己拼 `file://media/...` 会因无权限
+   * 直接抛 13900001。故唯一合规通路就是 Picker 拿 URI 再 copyFileSync。
+   *
+   * ⚠️ 与本文件其它通道同一教训：必须回执，绝不能漏 success/error，
+   *    否则 Dart 侧 await 永久挂起。
+   */
+  private setupLogExportChannel(flutterEngine: FlutterEngine): void {
+    const logExportChannel = new MethodChannel(flutterEngine.dartExecutor, LOG_EXPORT_CHANNEL);
+    logExportChannel.setMethodCallHandler({
+      onMethodCall: (call: MethodCall, result: MethodResult) => {
+        if (call.method !== 'exportLog') {
+          result.notImplemented();
+          return;
+        }
+        const srcPath = (call.argument('srcPath') as string) ?? '';
+        let fileName = (call.argument('fileName') as string) ?? '';
+        if (fileName.length === 0) {
+          fileName = 'hain_tv_log.txt';
+        }
+        if (srcPath.length === 0 || !fs.accessSync(srcPath)) {
+          console.warn(`[HeinPlay] 导出日志失败: 源文件不存在 ${srcPath}`);
+          result.error('LOG_SOURCE_MISSING', `日志文件不存在: ${srcPath}`, null);
+          return;
+        }
+        const ctx = this.context as common.UIAbilityContext;
+        const docPicker = new picker.DocumentViewPicker(ctx);
+        const options: picker.DocumentSaveOptions = {
+          newFileNames: [fileName],
+          fileSuffixChoices: ['日志文件|.log,.txt']
+        };
+        docPicker.save(options).then((uris: string[]) => {
+          if (!uris || uris.length === 0) {
+            console.info('[HeinPlay] 用户取消导出日志');
+            result.success({ ok: false, cancelled: true, uri: '', name: '' });
+            return;
+          }
+          const uri = uris[0];
+          try {
+            // Picker 会先创建一个空文件并返回其 URI，直接覆盖写入即可。
+            const dest = fs.openSync(uri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+            try {
+              fs.copyFileSync(srcPath, dest.fd);
+            } finally {
+              fs.closeSync(dest);
+            }
+            const stat = fs.statSync(uri);
+            console.info(`[HeinPlay] 导出日志成功: ${uri} 大小=${stat.size}`);
+            result.success({ ok: true, cancelled: false, uri: uri, name: fileName, size: stat.size });
+          } catch (err) {
+            const e = err as Error;
+            const code = (e as BusinessError)?.code ?? -1;
+            console.error(`[HeinPlay] 复制日志失败 code=${code}: ${e?.message ?? e}`);
+            result.error('LOG_EXPORT_FAILED', `${code}:${e?.message ?? e}`, null);
+          }
+        }).catch((err: Error) => {
+          // 用户取消选择同样走 reject，按「取消」而非「失败」处理。
+          console.info(`[HeinPlay] 导出日志 Picker 取消/异常: ${err?.message ?? err}`);
+          result.success({ ok: false, cancelled: true, uri: '', name: '' });
+        });
+      }
+    });
+  }
+
+  /** 页面销毁时停掉高刷定时器（避免后台继续投票）。 */
+  onDestroy(): void {
+    this.stopVideoRefreshTimer();
+    super.onDestroy();
+  }
+
+  /** 停止高刷定时器（由 configureFlutterEngine 里的闭包赋值）。 */
+  private stopVideoRefreshTimer: () => void = (): void => {};
 }

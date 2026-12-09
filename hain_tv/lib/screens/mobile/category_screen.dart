@@ -96,22 +96,17 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
 
   final ScrollController _scrollController = ScrollController();
 
-  /// 顶栏实测高度用 GlobalKey 量取（不用写死）：顶栏行数随分类配置变化，
-  /// 「每日放送」会多一行 weekday row，写死会导致海报被遮挡或留白过多。
-  final GlobalKey _filterBarKey = GlobalKey();
-  double _filterBarHeight = 0;
-
-  /// 磨砂档位变化（设置页切换）时重建顶栏。
-  void _onGlassChanged() {
-    if (mounted) setState(() {});
-  }
-
   List<BangumiCalendarItem> _bangumiCalendarItems = [];
   late String _selectedWeekday;
 
   int _loadToken = 0;
 
   late String _currentKind;
+
+  /// 顶部分类导航（磨砂玻璃）实测高度，用于内容层顶部避让。
+  /// 顶栏行数随分类配置变化，故用 GlobalKey 实测而非写死。
+  final GlobalKey _filterBarKey = GlobalKey();
+  double _filterBarHeight = 0;
 
   // 各 kind 的状态缓存：电影/电视剧/综艺/动漫切换时保存，切回时恢复。
   final Map<String, _KindStateCache> _kindCaches = {};
@@ -446,6 +441,25 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
     _loadData(refresh: true);
   }
 
+  void _onGlassChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 顶栏高度实测：顶栏内容随分类切换而变高/变矮，实测后更新内容层顶部避让，
+  /// 避免内容被磨砂顶栏永久遮挡。
+  void _measureFilterBar() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _filterBarKey.currentContext?.findRenderObject();
+      if (box is RenderBox && box.hasSize) {
+        final h = box.size.height;
+        if ((h - _filterBarHeight).abs() > 0.5) {
+          setState(() => _filterBarHeight = h);
+        }
+      }
+    });
+  }
+
   _KindStateCache _createCache(String kind) {
     final config = _categoryConfigs[kind] ?? _categoryConfigs['movie']!;
     return _KindStateCache(
@@ -500,23 +514,9 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
 
   @override
   void dispose() {
-    _scrollController.dispose();
     GlassStyleService.instance.removeListener(_onGlassChanged);
+    _scrollController.dispose();
     super.dispose();
-  }
-
-  /// 顶栏行数随分类配置变化，故用 GlobalKey 实测而非写死。
-  void _measureFilterBar() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final box = _filterBarKey.currentContext?.findRenderObject();
-      if (box is RenderBox && box.hasSize) {
-        final h = box.size.height;
-        if ((h - _filterBarHeight).abs() > 0.5) {
-          setState(() => _filterBarHeight = h);
-        }
-      }
-    });
   }
 
   void _onScroll() {
@@ -877,13 +877,10 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
           horizontal: AppSpacing.md,
           vertical: AppSpacing.xs,
         ),
-        decoration: BoxDecoration(
-          color: selected ? AppColors.primary : AppColors.bgElevated,
-          borderRadius: BorderRadius.circular(AppRadius.full),
-          border: Border.all(
-            color: selected ? AppColors.primary : AppColors.border,
-          ),
-        ),
+        // 【2026-11-30 风格统一】筛选胶囊改用统一玻璃面板装饰（选中态描边主色）。
+        decoration: selected
+            ? AppGlass.panelDecoration(radius: AppRadius.full, selected: true)
+            : AppGlass.panelDecoration(radius: AppRadius.full),
         child: Text(
           label,
           style: TextStyle(
@@ -1009,11 +1006,7 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
           horizontal: AppSpacing.md,
           vertical: AppSpacing.xs,
         ),
-        decoration: BoxDecoration(
-          color: AppColors.bgElevated,
-          borderRadius: BorderRadius.circular(AppRadius.sm),
-          border: Border.all(color: AppColors.border),
-        ),
+        decoration: AppGlass.panelDecoration(radius: AppRadius.full),
         child: Text(
           label,
           style: TextStyle(
@@ -1125,22 +1118,12 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
     return const SizedBox.shrink();
   }
 
-  /// 顶部分类导航栏。
-  ///
-  /// 🔴 2026-10-23：改为「浮动磨砂玻璃层」（对齐鸿蒙版设计）。开启档位时用
-  /// `BackdropFilter` 实时模糊其背后已绘制的内容；关闭档位回退纯色实心栏。
-  ///
-  /// 【实现要点】
-  /// · 状态栏安全区放进磨砂层内部：让模糊与半透明色一直铺到屏幕最顶端，
-  ///   滚动内容穿过状态栏区域时同样被磨砂，不留「裸奔」的实底死区。
-  /// · 内容层必须铺满全屏、不在顶部收缩（见 build 的 Stack），否则顶栏的
-  ///   BackdropFilter 只会模糊到纯色 bgApp，档位看不出差别。顶部避让改由滚动
-  ///   内容自身的 padding 承担（见 _buildBody 的 MobilePosterGrid padding）。
   Widget _buildTopFilterBar() {
     final glass = GlassStyleService.instance;
     // 顶栏与底部导航栏共用同一档位参数，透明度一致。
     final isLight = ThemeModeService.instance.effectiveIsLight;
-    // 状态栏安全区放进磨砂层内部。
+    // 状态栏安全区放进磨砂层内部：让模糊与半透明色一直铺到屏幕最顶端，
+    // 滚动内容穿过状态栏区域时同样被磨砂，不留「裸奔」的实底死区。
     final topInset = MediaQuery.paddingOf(context).top;
     final body = Container(
       key: _filterBarKey,
@@ -1151,7 +1134,9 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
         bottom: AppSpacing.sm,
       ),
       decoration: BoxDecoration(
-        color: glass.enabled ? Colors.transparent : AppColors.bgSurface,
+        // 【2026-11-30 浅色可视性】栏体底色用 barSurface（浅色下为灰白），
+        // 白色筛选胶囊才与栏体分得开。
+        color: glass.enabled ? Colors.transparent : AppColors.barSurface,
         border: Border(bottom: BorderSide(color: AppColors.border)),
       ),
       child: Column(
@@ -1176,7 +1161,7 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
         ),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: AppColors.bgSurface.withValues(
+            color: AppColors.barSurface.withValues(
               alpha: glass.alphaFor(isLight: isLight),
             ),
           ),
@@ -1268,7 +1253,6 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
               // 顶部留出浮动磨砂顶栏高度（实测值已含状态栏安全区），底部留出
               // 浮动导航栏总高：保证首行海报不被顶栏遮挡、最后一行可滚到导航栏
               // 之上；滚动过程中海报会从顶栏/导航栏下方穿过，形成真磨砂。
-              // 「关」档时顶栏为实色，padding 仍生效，内容照常不被遮挡。
               padding: EdgeInsets.only(
                 left: MediaQuery.paddingOf(context).left + AppSpacing.md,
                 right: MediaQuery.paddingOf(context).right + AppSpacing.md,
@@ -1301,12 +1285,11 @@ class _MobileCategoryScreenState extends State<MobileCategoryScreen> {
 
     return Scaffold(
       backgroundColor: AppColors.bgApp,
-      // 🔴 2026-10-23：顶部分类导航改为「浮动磨砂玻璃层」，与底部导航栏同档位。
+      // 🔴 2026-10-07：顶部分类导航改为「浮动磨砂玻璃层」，与底部导航栏同档位。
       // 【关键】内容层铺满全屏、**不在顶部收缩**：滚动时海报会从顶栏下方穿过，
       // 顶栏的 BackdropFilter 才能模糊到真实内容形成真磨砂。顶部避让改由滚动
       // 内容自身的 padding 承担（见 _buildBody 的 MobilePosterGrid padding）。
-      // 原来外层的 SafeArea 已移除 —— 状态栏安全区改由 _buildTopFilterBar
-      // 内部的 topInset 承担，内容层需要真正铺到状态栏之下才能被磨砂。
+      // 「关」档时顶栏为实色，滚动 padding 仍生效，内容照常不被遮挡。
       body: Stack(
         children: [
           Positioned.fill(child: _buildBody(context)),

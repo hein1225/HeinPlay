@@ -7,11 +7,14 @@ import 'package:hain_tv/screens/tv/login_screen.dart';
 import 'package:hain_tv/player/mpv_desktop_backend.dart';
 import 'package:hain_tv/utils/app_logger.dart';
 import 'package:hain_tv/services/gamepad_input_service.dart';
+import 'package:hain_tv/services/segment_fetcher.dart';
 import 'package:hain_tv/services/remote_input_service.dart';
 import 'package:hain_tv/services/theme_mode_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/common/splash_screen.dart';
 import 'package:hain_tv/widgets/tv/tv_shell.dart';
+
+
 
 class HainTvApp extends StatefulWidget {
   const HainTvApp({super.key});
@@ -51,6 +54,12 @@ class _HainTvAppState extends State<HainTvApp> with WindowListener {
     // 复用全部既有按键逻辑，无需改动任何页面。
     GamepadInputService.instance.start();
     _startRemoteControl();
+    // 🔴 2026-11-09：提前拉起常驻「分片回源下载器」Isolate —— spawn 有同步开销，
+    //   放在启动阶段做，播放路径上就只剩「发任务 + 等结果」。
+    SegmentFetcher.instance.ensureStarted().catchError((e) {
+      debugPrint('SegmentFetcher 启动失败（将退回主 isolate 回源）: $e');
+      return Future<void>.value();
+    });
   }
 
   void _startRemoteControl() {
@@ -69,7 +78,7 @@ class _HainTvAppState extends State<HainTvApp> with WindowListener {
     RemoteInputService().setAccountActionHandler(
       (d) => handleRemoteAccountAction(d, _navigatorKey),
     );
-    // 🔴 2026-11-04（1.4.2 F3）：手机 → TV 播放记录分享处理器常驻注册。
+    // 🔴 2026-11-09（1.4.1 · F3）：手机 → TV 播放记录推送处理器常驻注册。
     RemoteInputService().setCastHandler(
       (d) => handleRemoteCast(d, _navigatorKey),
     );

@@ -857,7 +857,7 @@ class MpvPlayerView(
         //
         //   真机实测（Xiaomi 12S Pro，2026-10-24 09:41，legacy）：
         //   `E HeinPlayMpvJni: command err=-4 (invalid parameter)` 与 9 次 open 一一对应；
-        //   同批 hain_tv 手机版 / TV 版日志 err=-4 均为 0 —— 唯一差异就是 legacy 多传的 "-1"。
+        //   同批 hain_tv 移动版 / TV 版日志 err=-4 均为 0 —— 唯一差异就是 legacy 多传的 "-1"。
         //
         //   改法：start 从 loadfile 的 **options** 挪到 **property**（file-local option），
         //   在 loadfile 之前下发。mpv 官方即支持「loadfile 前设 start 属性」，

@@ -389,47 +389,6 @@ JNIEXPORT jint JNICALL Java_com_heinplay_hain_1tv_MpvCore_command(JNIEnv *env, j
     return (jint)err;
 }
 
-// 🔴🔴🔴 2026-11-08 新增：**异步**命令（mpv_command_async）。
-//
-// 【为什么必须有】
-//   `mpv_command` 是**同步**调用：它会一直等到 mpv 核心把这条命令处理完。
-//   在 Android 上，Kotlin 侧的调用点在**主线程**，于是：
-//     主线程 → mpv_command(loadfile http://127.0.0.1:PORT/playlist.m3u8)
-//   只要 mpv 核心在处理这条 loadfile 时还没拿到播放列表（代理在 Dart UI isolate
-//   上、UI isolate 正在预热/解析），主线程就一直被占死：
-//     · InputDispatcher 5s 超时 ⇒ WindowManager 判「App 无响应」⇒ ANR
-//     · MethodChannel 的回包也递不回 Dart ⇒ flutter 侧**零日志输出**
-//   真机证据（XiaoPaiTech BA001，22:01:38.063 打印 open url= 之后）：
-//     硬解探针 0 次、画面心跳 0 次 —— 两者都在 open() 里 command 之后的代码路径上，
-//     一次都没跑到 ⇒ command 那一行就没返回。
-//
-// 【做法】
-//   `mpv_command_async` 只把命令**入队**就立即返回（0=入队成功），由 mpv 核心
-//   在自己的线程上执行。主线程因此永远不会被 mpv 拖住。
-//   参数会被 mpv 复制（文档保证），本地随即释放 argv 是安全的。
-JNIEXPORT jint JNICALL Java_com_heinplay_hain_1tv_MpvCore_commandAsync(JNIEnv *env, jobject thiz,
-    jlong handle, jobjectArray args) {
-    auto *inst = reinterpret_cast<MpvInstance *>(handle);
-    jsize len = env->GetArrayLength(args);
-    const char **argv = (const char **)calloc(len + 1, sizeof(char *));
-    jstring *jstrs = (jstring *)calloc(len, sizeof(jstring));
-    for (jsize i = 0; i < len; i++) {
-        jstring s = (jstring)env->GetObjectArrayElement(args, i);
-        jstrs[i] = s;
-        argv[i] = env->GetStringUTFChars(s, NULL);
-    }
-    argv[len] = NULL;
-    // mpv 0.41 的 mpv_command_async 签名带 reply_userdata（0 = 不需要回执）。
-    int err = mpv_command_async(inst->ctx, 0, argv);
-    if (err < 0) LOGE("commandAsync err=%d (%s)", err, mpv_error_string(err));
-    for (jsize i = 0; i < len; i++) {
-        env->ReleaseStringUTFChars(jstrs[i], argv[i]);
-        env->DeleteLocalRef(jstrs[i]);
-    }
-    free(jstrs); free(argv);
-    return (jint)err;
-}
-
 JNIEXPORT void JNICALL Java_com_heinplay_hain_1tv_MpvCore_setPropertyString(JNIEnv *env, jobject thiz,
     jlong handle, jstring name, jstring value) {
     auto *inst = reinterpret_cast<MpvInstance *>(handle);
@@ -451,6 +410,25 @@ JNIEXPORT jstring JNICALL Java_com_heinplay_hain_1tv_MpvCore_getPropertyString(J
     jstring ret = env->NewStringUTF(val);
     mpv_free(val);
     return ret;
+}
+
+// 🔴 2026-12-04：读 **int64** 属性。
+//
+//   【为什么需要】`mpv_get_property_string()` 只能取「字符串型」属性；
+//   `video-params/w`、`video-params/h`（视频宽高）、`frame-drop-count`（丢帧数）
+//   都是 **int64** 属性 ⇒ 用 string 接口取回来是空 ⇒ 调试浮层里「分辨率」永远缺。
+//   ⇒ 这里补一个 MPV_FORMAT_INT64 读取，作为浮层取尺寸的兜底通道。
+//
+//   返回 -1 表示「该属性不是 int64 或不存在」（Kotlin 侧据此跳过）。
+JNIEXPORT jint JNICALL Java_com_heinplay_hain_1tv_MpvCore_getPropertyInt(JNIEnv *env, jobject thiz,
+    jlong handle, jstring name) {
+    auto *inst = reinterpret_cast<MpvInstance *>(handle);
+    const char *cname = env->GetStringUTFChars(name, NULL);
+    int64_t val = 0;
+    int err = mpv_get_property(inst->ctx, cname, MPV_FORMAT_INT64, &val);
+    env->ReleaseStringUTFChars(name, cname);
+    if (err < 0) return -1;
+    return (jint)val;
 }
 
 JNIEXPORT void JNICALL Java_com_heinplay_hain_1tv_MpvCore_observeProperty(JNIEnv *env, jobject thiz,

@@ -6,20 +6,22 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:hain_tv/models/account_info.dart';
 import 'package:hain_tv/models/favorite.dart';
 import 'package:hain_tv/models/play_record.dart' as models;
+import 'package:hain_tv/screens/mobile/hein_apps_screen.dart';
 import 'package:hain_tv/screens/mobile/detail_screen.dart';
-import 'package:hain_tv/screens/tv/settings_screen.dart';
-import 'package:hain_tv/screens/tv/account_management_screen.dart';
-import 'package:hain_tv/screens/tv/server_management_screen.dart';
-import 'package:hain_tv/screens/tv/update_screen.dart';
+import 'package:hain_tv/screens/settings/settings_screen.dart';
+import 'package:hain_tv/screens/settings/account_management_screen.dart';
+import 'package:hain_tv/screens/settings/server_management_screen.dart';
+import 'package:hain_tv/screens/settings/privacy_policy_screen.dart';
+import 'package:hain_tv/screens/mobile/update_screen.dart';
 import 'package:hain_tv/services/favorite_refresh_notifier.dart';
-import 'package:hain_tv/services/glass_style_service.dart';
 import 'package:hain_tv/services/favorite_service.dart';
+import 'package:hain_tv/services/glass_style_service.dart';
 import 'package:hain_tv/services/play_record_refresh_notifier.dart';
 import 'package:hain_tv/services/play_record_service.dart';
 import 'package:hain_tv/services/profile_refresh_notifier.dart';
 import 'package:hain_tv/services/app_info_service.dart';
-import 'package:hain_tv/services/update_service.dart';
 import 'package:hain_tv/services/user_data_service.dart';
+import 'package:hain_tv/services/update_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/widgets/mobile/record_manage_view.dart';
 import 'package:hain_tv/widgets/tv/tv_grid.dart';
@@ -139,6 +141,13 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
     ).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
   }
 
+  /// 打开「更新设置」页（默认更新仓库选择 + 检测更新）。
+  void _openUpdateScreen() {
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const MobileUpdateScreen()));
+  }
+
   void _openAccountManagement() {
     Navigator.of(
       context,
@@ -151,10 +160,17 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
     ).push(MaterialPageRoute(builder: (_) => const ServerManagementScreen()));
   }
 
-  void _openUpdateScreen() {
+  /// 打开隐私政策与用户协议（上架合规要求）。
+  void _openPrivacyPolicy() {
     Navigator.of(
       context,
-    ).push(MaterialPageRoute(builder: (_) => const UpdateScreen()));
+    ).push(MaterialPageRoute(builder: (_) => const PrivacyPolicyScreen()));
+  }
+
+  void _openHeinApps() {
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const HeinAppsScreen()));
   }
 
   void _showFavorites() {
@@ -181,12 +197,20 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
       title: '播放记录',
       items: _history,
       emptyMessage: '暂无播放记录',
-      toKey: (r) => r.title,
+      // 🔴 2026-11-04：本地视频记录按**路径**作 key，
+      //   否则两个同名本地文件会被当成同一条（删除/合并都会出错）。
+      toKey: (r) => PlayRecordService.isLocalVideoRecord(r)
+          ? '${PlayRecordService.kLocalVideoSource}|${r.id}'
+          : r.title,
       toPosterItem: (r) => PosterItem(
         id: r.id,
         title: r.title,
         posterUrl: r.cover.isNotEmpty ? r.cover : null,
-        subtitle: r.sourceName.isNotEmpty ? r.sourceName : r.source,
+        // 🔴 2026-11-04：本地视频记录显示「本地视频 · 已看 xx%」，
+        //   而不是把内部标记 `__local_video__` 露给用户。
+        subtitle: PlayRecordService.isLocalVideoRecord(r)
+            ? '本地视频${r.totalTime > 0 ? ' · 已看 ${((r.playTime / r.totalTime) * 100).clamp(0, 100).round()}%' : ''}'
+            : (r.sourceName.isNotEmpty ? r.sourceName : r.source),
         onTap: () => _openHistory(r),
       ),
       onDeleteKeys: (keys) => PlayRecordService.deleteByKeys(keys),
@@ -236,13 +260,9 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
     required VoidCallback onTap,
     Widget? trailing,
   }) {
-    return Card(
-      color: AppColors.bgElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        side: BorderSide(color: AppColors.border),
-      ),
-      margin: EdgeInsets.zero,
+    // 【2026-11-30 风格统一】菜单卡片改用影视播放页同款玻璃面板。
+    return Container(
+      decoration: AppGlass.panelDecoration(radius: 16),
       child: ListTile(
         leading: Icon(icon, color: AppColors.primary, size: 28),
         title: Text(
@@ -275,11 +295,7 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
   Widget _buildFooter() {
     return Container(
       padding: const EdgeInsets.all(AppSpacing.lg),
-      decoration: BoxDecoration(
-        color: AppColors.bgElevated,
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        border: Border.all(color: AppColors.border),
-      ),
+      decoration: AppGlass.panelDecoration(radius: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -294,7 +310,7 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
           ),
           const SizedBox(height: AppSpacing.sm),
           Text(
-            '海因影视是一款基于 Flutter 开发的跨平台影视应用，TV 版支持多源播放、豆瓣数据展示等功能。手机版与 Windows 版本可前往下方开源仓库下载。',
+            '海因影视是一款基于 Flutter 开发的跨平台影视应用，共 5 个版本：鸿蒙移动版、安卓移动版、安卓 TV 版、安卓 TVLegacy 版、桌面版（Windows / Linux）。各版本均支持多源播放与豆瓣数据展示，可前往下方开源仓库下载。',
             style: TextStyle(
               fontFamily: 'NotoSansSC',
               fontSize: 13,
@@ -366,20 +382,23 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
     return VisibilityDetector(
       key: const Key('mobile_profile_screen'),
       onVisibilityChanged: (info) {
-        // 手机版切换到“我的”分页时强制刷新服务器播放记录与收藏夹。
+        // 移动版切换到“我的”分页时强制刷新服务器播放记录与收藏夹。
         if (info.visibleFraction > 0.5) {
           refresh();
         }
       },
       child: Scaffold(
         backgroundColor: AppColors.bgApp,
+        // bottom:false —— 内容视口延伸至屏幕最底，列表可滚到底部磨砂导航栏之下
+        // 被真实模糊；底部避让由滚动 padding 承担。
         body: SafeArea(
+          bottom: false,
           child: SingleChildScrollView(
-            // 底部留出浮动磨砂导航栏总高，避免最后一项被导航栏永久遮挡。
+            // 底部留出浮动磨砂导航栏总高，避免最后一项被永久遮挡。
             padding: EdgeInsets.only(
-              top: AppSpacing.md,
               left: AppSpacing.md,
               right: AppSpacing.md,
+              top: AppSpacing.md,
               bottom:
                   AppSpacing.md + GlassStyleService.navBarTotalHeight(context),
             ),
@@ -392,9 +411,10 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
                     '我的',
                     style: TextStyle(
                       fontFamily: 'NotoSansSC',
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
                       color: AppColors.textPrimary,
+                      letterSpacing: 0.5,
                     ),
                   ),
                 ),
@@ -447,6 +467,20 @@ class _MobileProfileScreenState extends State<MobileProfileScreen> {
                   title: '更新设置',
                   subtitle: '当前版本 ${UpdateService.currentVersion}',
                   onTap: _openUpdateScreen,
+                ),
+                const SizedBox(height: AppSpacing.md),
+                _buildMenuTile(
+                  icon: Icons.privacy_tip_outlined,
+                  title: '隐私政策与用户协议',
+                  subtitle: '了解数据处理与使用约定',
+                  onTap: _openPrivacyPolicy,
+                ),
+                const SizedBox(height: AppSpacing.md),
+                _buildMenuTile(
+                  icon: Icons.apps_outlined,
+                  title: '海因软件',
+                  subtitle: '海因成长助手、海因分享',
+                  onTap: _openHeinApps,
                 ),
                 const SizedBox(height: AppSpacing.xl),
                 _buildFooter(),

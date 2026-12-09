@@ -53,13 +53,40 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
+# Application build; see runner/CMakeLists.txt.
+add_subdirectory("runner")
+
 # 🔴 桌面 mpv 壳：官方 libmpv 内核 + 自写 C++ 壳（src/mpv_desktop/）。
 #   产物 heinplay_mpv_desktop.dll 由下方安装规则放到可执行文件同级，
 #   runner 的 main.cpp 再 GetProcAddress 调它的注册函数。
-include(${CMAKE_CURRENT_SOURCE_DIR}/../src/mpv_desktop/CMakeLists.txt)
+#
+# 🔴🔴 2026-11-14：**必须放在 add_subdirectory("runner") 之后**。
+#   壳的 install 规则用 `$<TARGET_FILE_DIR:hein_tv>` 指定落点，
+#   而 `hain_tv` 可执行目标是在 runner/CMakeLists.txt 里创建的 ——
+#   include 早于它 ⇒ generate 阶段求值该生成器表达式时报
+#   「No target "hein_tv"」⇒ 整个构建失败。
+#   （runner 通过 LoadLibrary 动态加载壳，不依赖壳目标，故调序安全。）
+# === Installation prefix（2026-11-14 前置）===
+# 🔴🔴 2026-11-14：**必须早于**下面的 include(src/mpv_desktop)。
+#   src/mpv_desktop/CMakeLists.txt 是被 include()（不是 add_subdirectory）
+#   引入的，其 install(FILES ... DESTINATION "${CMAKE_INSTALL_PREFIX}") 会在
+#   **规则定义处**把 prefix 展开成字面量。若此刻 prefix 还是 CMake 默认值
+#   `C:/Program Files/hain_tv`，则 libmpv-2.dll 与 heinplay_mpv_desktop.dll
+#   被装到那里，**Release 目录里根本没有它们** ⇒ 分发包缺 mpv 内核与壳 DLL
+#   ⇒ 桌面 mpv 后端完全不可用（实测 2026-11-14；同一根因也让 CI 打出的
+#   Windows 包缺内核，见 2026-11-01 工作日志）。
+#
+#   支持文件拷到可执行文件旁边（而不是单独 bundle），这样在 Visual Studio
+#   里构建完可直接运行。
+set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+# Make the "install" step default, as it's required to run.
+set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
+endif()
 
-# Application build; see runner/CMakeLists.txt.
-add_subdirectory("runner")
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/../src/mpv_desktop/CMakeLists.txt)
 
 
 # Generated plugin build rules, which manage building the plugins and adding
@@ -71,13 +98,6 @@ include(flutter/generated_plugins.cmake)
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)
 # so that building and running from within Visual Studio will work.
-set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
-# Make the "install" step default, as it's required to run.
-set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-endif()
-
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 

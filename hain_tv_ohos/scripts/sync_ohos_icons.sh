@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 #
-# sync_ohos_icons.sh —— 把安卓手机版图标同步到鸿蒙工程
+# sync_ohos_icons.sh —— 把安卓移动版图标同步到鸿蒙工程
 #
 # 背景
 # ----
 # 鸿蒙工程初建时用的是 DevEco 默认模板图标（四个圆角方块的灰色图），
 # 启动器实际读取的是 AppScope/resources/base/media/ 下的 layered_image
 # （background + foreground），因此只改 entry 侧不会生效。
-# 本脚本以「安卓手机版」图标为唯一来源，同时刷新 AppScope 与 entry 两侧，
-# 保证鸿蒙版与安卓手机版图标完全一致。
+# 本脚本以「安卓移动版」图标为唯一来源，同时刷新 AppScope 与 entry 两侧，
+# 保证鸿蒙版与安卓移动版图标完全一致。
 #
 # 图标来源
 # --------
 #   hain_tv/android/app/src/mobile/res/drawable-xxxhdpi/ic_launcher_foreground.png
 #   该图由 flutter_launcher_icons（flutter_launcher_icons-mobile.yaml）从
-#   ../plan/mo_ico.png 生成，是手机版的权威图标资产（432x432，带圆角透明）。
+#   ../plan/mo_ico.png 生成，是移动版的权威图标资产（432x432，带圆角透明）。
 #   注：plan/mo_ico.png 源图已不在仓库中，故直接以该生成物为准。
 #
 # 产出（1024x1024，鸿蒙分层图标规范）
@@ -32,7 +32,7 @@ PROJ_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"          # hain_tv_ohos/
 REPO_DIR="$(cd "$PROJ_DIR/.." && pwd)"            # HeinPlay/
 
 SRC="$REPO_DIR/hain_tv/android/app/src/mobile/res/drawable-xxxhdpi/ic_launcher_foreground.png"
-[ -f "$SRC" ] || { echo "找不到安卓手机版图标: $SRC" >&2; exit 1; }
+[ -f "$SRC" ] || { echo "找不到安卓移动版图标: $SRC" >&2; exit 1; }
 
 command -v magick >/dev/null || { echo "需要 ImageMagick (magick)" >&2; exit 1; }
 
@@ -75,4 +75,4 @@ ALPHA=$(magick "$TMP/foreground.png" -alpha extract -format '%[fx:minima]' info:
 echo "==> 前景层 alpha 最小值 = $ALPHA（应为 0，保留圆角透明）"
 echo "==> 背景层四角 = $(magick "$TMP/background.png" -format '%[pixel:p{0,0}]' info:)"
 echo
-echo "完成。重新构建后启动器图标将与安卓手机版一致。"
+echo "完成。重新构建后启动器图标将与安卓移动版一致。"

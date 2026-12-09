@@ -177,10 +177,7 @@ class _ServerManagementScreenState extends State<ServerManagementScreen> {
       );
       url = _remoteInputService.settingsUrlWithCat('server');
     } catch (e) {
-      // 🔴 2026-11-07：不要再用「请检查网络权限」这种误导文案。
-      // 真实失败原因最常见是**控制端口被占用**（同机同时装了 TV 版与 legacy 版），
-      // 与网络权限毫无关系。这里直接展示真实异常，便于用户判断。
-      error = '启动失败：$e';
+      error = '启动失败，请检查网络权限';
     }
 
     if (!mounted) return;

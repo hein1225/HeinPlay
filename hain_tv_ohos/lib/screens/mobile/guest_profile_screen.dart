@@ -140,12 +140,9 @@ class _MobileGuestProfileScreenState extends State<MobileGuestProfileScreen> {
     required String subtitle,
     required VoidCallback onTap,
   }) {
-    return Card(
-      color: AppColors.bgElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-      ),
-      margin: EdgeInsets.zero,
+    // 【2026-11-30 风格统一】与「我的」页同款玻璃面板卡片。
+    return Container(
+      decoration: AppGlass.panelDecoration(radius: 16),
       child: ListTile(
         leading: Icon(icon, color: AppColors.primary),
         title: Text(
@@ -204,9 +201,10 @@ class _MobileGuestProfileScreenState extends State<MobileGuestProfileScreen> {
                     '我的',
                     style: TextStyle(
                       fontFamily: 'NotoSansSC',
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
                       color: AppColors.textPrimary,
+                      letterSpacing: 0.5,
                     ),
                   ),
                 ),

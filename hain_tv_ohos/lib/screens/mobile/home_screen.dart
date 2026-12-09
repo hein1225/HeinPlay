@@ -199,12 +199,29 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         DoubanService.getHotAnimes(pageLimit: pageLimit),
       ]);
 
-      final syncSucceeded = await syncFuture;
-      if (isFirstEntry && syncSucceeded) {
-        await UserDataService.markHomeFirstEntryCompleted();
-      }
-
-      await _loadContinueWatching(localOnly: true);
+      // 🔴🔴🔴 2026-12-01：**首屏渲染不再被「服务器全量同步」阻塞**。
+      //
+      // 【真机实锤：hilog 2026-12-01 22:50（真机 22:50，本包首测）】
+      //   App 启动时间线：
+      //     22:50:00.932 GET /api/favorites
+      //     22:50:01.084 GET /api/playrecords
+      //     22:50:03.796 响应 200（playrecords，36116 bytes）
+      //     22:50:04.326 响应 200（favorites，188 bytes）
+      //     22:50:07.150 豆瓣海报批量匹配超时（3s 预算）      ← 播放记录里的豆瓣匹配
+      //     22:50:07.150 → 22:50:11.446  **4.3 秒完全空档**   ← 首屏卡在这里
+      //     22:50:11.446 复用共享 HTTP 客户端（豆瓣热门请求才开始）
+      //   ⇒ 首屏至少要等 **10.5 秒**才出内容（用户报「十几秒」）。
+      //
+      // 【根因】原代码是**严格串行**：
+      //     await syncFuture;          ← 先等「播放记录 + 收藏夹」全量同步
+      //     await _loadContinueWatching(); ← 再等本地播放记录（含豆瓣海报匹配，3s）
+      //     final results = await resultsFuture;  ← 最后才等豆瓣热门四栏
+      //   三段串行 ⇒ 首屏时间 = 同步 + 播放记录 + 热门，任一段慢就整体慢。
+      //
+      // 【修法】改为**并行**：
+      //   · 豆瓣热门四栏（首屏主体内容）**最先等**，它决定首屏何时可见；
+      //   · 播放记录/收藏夹同步**并行**跑，完成后**再补一次刷新**，
+      //     不阻塞首屏（它们只影响「继续观看」与收藏，不影响主体布局）。
       final results = await resultsFuture;
 
       if (mounted) {
@@ -216,6 +233,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _loading = false;
         });
       }
+
+      // 同步在后台收尾：完成后刷新「继续观看」，让首屏尽快出现。
+      final syncSucceeded = await syncFuture;
+      if (isFirstEntry && syncSucceeded) {
+        await UserDataService.markHomeFirstEntryCompleted();
+      }
+
+      await _loadContinueWatching(localOnly: true);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -489,7 +514,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     return VisibilityDetector(
       key: const Key('mobile_home_screen'),
       onVisibilityChanged: (info) {
-        // 手机版 IndexedStack 切回首页时读取本地缓存即可；
+        // 移动版 IndexedStack 切回首页时读取本地缓存即可；
         // 播放后的增量更新已通过 PlayRecordRefreshNotifier 刷新。
         if (info.visibleFraction > 0.5) {
           _loadContinueWatching(localOnly: true);

@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'utils/isolate_watchdog.dart';
 import 'package:hain_tv/app_windows.dart';
 import 'package:hain_tv/platform/device_utils.dart';
 import 'package:hain_tv/services/portable_storage_windows.dart';
@@ -12,14 +11,6 @@ import 'package:window_manager/window_manager.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // 🔴 2026-11-08：**构建标识**（真机排障用，一眼确认装的是哪一版）。
-  //   日志里搜 BUILD_TAG= 即可确认版本；此前多轮复现因分不清包版本而绕远路。
-  debugPrint('[HeinPlay] BUILD_TAG=20261108-2210-workerfix-v2');
-
-  // 🔴 2026-11-08：启动主 isolate 卡顿看门狗。
-  //   Android 上 UI isolate 与主线程同线程，主 isolate 长时间不让出 ⇒ ANR
-  //   （2026-11-08 真机：ANR 21206ms）。看门狗会打印「阻塞时长 + 当前阶段」。
-  IsolateWatchdog.instance.start();
 
   // 提升内存图片缓存上限，确保各页面海报在切换页/返回时不重新解码或重新联网，
   // 直到软件重启（配合 CachedNetworkImage 的磁盘缓存，切换页即瞬时显示，不再刷新）。
@@ -54,7 +45,7 @@ void main() async {
   //       不存在 mdkio 那样的「子请求丢 header」缺陷，无需该绕行开关
   // Windows 端与 Linux 端保持一致：isTv=true 只影响直播页/设置页里
   // 「TV 布局 vs 电脑版布局」的分支（这些分支内部以 `isTv && isDesktop` 组合
-  // 判断，桌面端行为与手机版不同），**不**决定播放页走哪套页面。
+  // 判断，桌面端行为与移动版不同），**不**决定播放页走哪套页面。
   // 播放页是桌面专用的 screens/windows/player_screen.dart（WindowsPlayerScreen）。
   DeviceUtils.isTvOverride = true;
   // 🔴 2026-10-23：启动卡死诊断心跳（HB-UI 主 isolate + HB-ISO 独立 isolate）。

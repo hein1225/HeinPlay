@@ -616,7 +616,6 @@ class SearchService {
     return aggregateByTitleYear(results);
   }
 
-
   /// 🔴🔴 2026-11-04（1.4.2 F2 修正）：搜索页专用入口 —— **先聚合、再补海报**。
   ///
   /// 【为什么不能沿用「先补海报、再聚合」】豆瓣海报是**逐条来源**补的：
@@ -629,14 +628,18 @@ class SearchService {
   /// 【聚合关闭时】完全走原路径（每条来源各补一次），行为与开关前一致。
   static Future<ApiResponse<List<SearchResult>>> searchForPage({
     required String keyword,
+    String? source,
     http.Client? cancelClient,
+    bool exactMatch = false,
     bool fuzzy = false,
     void Function(List<SearchResult> results, String progressText)? onProgress,
   }) async {
     if (!await UserDataService.getAggregateSearch()) {
       return search(
         keyword: keyword,
+        source: source,
         cancelClient: cancelClient,
+        exactMatch: exactMatch,
         fuzzy: fuzzy,
         onProgress: onProgress,
       );
@@ -644,6 +647,7 @@ class SearchService {
 
     final lunaResponse = await LunaTVService.search(
       keyword: keyword,
+      source: source,
       cancelClient: cancelClient,
     );
     if (!lunaResponse.success || lunaResponse.data == null) {
@@ -988,6 +992,25 @@ class SearchService {
 
     var i = 0;
     while (i < sourcesToSpeedTest.length) {
+      // 🔴 2026-11-14：**起播窗口**内不启动新批次。
+      //
+      //   起播窗口 = 播放页已发出 open、首帧/时长尚未就绪的那段时间。
+      //   这段时间里主 isolate 正被本地代理的 playlist 下载 + 播放器起播
+      //   占着，任何一次测速的 TLS 握手都会把主 isolate 卡住
+      //   （Windows 真机日志 2026-11-14：VLC 起播 19 秒里有 ~16 秒在等它）。
+      //   故此处先等起播窗口结束（最多 30 秒），再继续测速。
+      if (PlaybackActivity.instance.isStarting) {
+        final waitDeadline = DateTime.now().add(const Duration(seconds: 30));
+        while (PlaybackActivity.instance.isStarting &&
+            DateTime.now().isBefore(waitDeadline)) {
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
+        if (PlaybackActivity.instance.isStarting) {
+          debugPrint('[SpeedTest] 起播窗口持续过久，放弃本轮剩余测速');
+          break;
+        }
+      }
+
       // 每批开始前重新读取播放状态：播放可能在上一批期间才起播。
       final budget = speedTestBudget(
         playbackActive: PlaybackActivity.instance.isActive,
@@ -1014,6 +1037,35 @@ class SearchService {
           () async {
             final option = sourcesToSpeedTest[j];
             if (option.episodes.isEmpty) {
+              completedCount++;
+              onProgressText?.call(completedCount, totalToTest);
+              return;
+            }
+
+            // 🔴🔴 2026-11-14：**起播窗口内完全跳过测速**（不只是降档）。
+            //
+            // 【为什么必须彻底停手，而不只是降采样】
+            //   测速的 HTTP 客户端（LunaTVService 的 `HttpClient` + `IOClient`）
+            //   跑在**主 isolate** 上，而它的 **TLS 握手是同步阻塞主 isolate**
+            //   的（这一点与本地代理把变体下载搬进常驻 Isolate 的原因完全相同）。
+            //   ⇒ 起播期间只要有一个测速在做 TLS 握手，主 isolate 就会被卡住，
+            //   而**本地代理的 HttpServer 也跑在主 isolate** ⇒ 代理无法及时
+            //   响应 VLC 的 `/playlist.m3u8` 请求。
+            //
+            //   Windows 真机日志 2026-11-14 11:24:01（VLC 起播慢 19 秒）实锤：
+            //     11:24:01  VlcBackend open（请求代理 playlist）
+            //     11:24:04  LunaTVService 复用共享 HTTP 客户端（测速开始握手）
+            //     11:24:09~11:24:17  连续 4 条 SpeedTestRes（每次一次 TLS 握手）
+            //     11:24:20  代理才终于完成 master 展开（下载 2531ms）
+            //   ⇒ 19 秒里有 ~16 秒是在等主 isolate 空出来，不是网络慢。
+            //
+            // 【代价】这些源这一轮没有速度/分辨率数据（速度记为未知）。
+            //   测速是后台辅助功能，起播是关键路径，优先级明确低于起播。
+            if (PlaybackActivity.instance.isStarting) {
+              debugPrint(
+                '[SpeedTest] 起播窗口内，跳过本源测速（让路给播放）'
+                '：${option.source}/${option.id}',
+              );
               completedCount++;
               onProgressText?.call(completedCount, totalToTest);
               return;

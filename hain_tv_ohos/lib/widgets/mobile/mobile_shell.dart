@@ -12,6 +12,8 @@ import 'package:hain_tv/services/app_mode_service.dart';
 import 'package:hain_tv/services/glass_style_service.dart';
 import 'package:hain_tv/theme.dart';
 import 'package:hain_tv/services/theme_mode_service.dart';
+import 'package:hain_tv/services/update_service.dart';
+import 'package:hain_tv/services/user_data_service.dart';
 
 class MobileShell extends StatefulWidget {
   const MobileShell({super.key});
@@ -51,6 +53,28 @@ class _MobileShellState extends State<MobileShell> {
     // 🔴 2026-11-04（1.4.2 五轮修正）：监听运行态 → 游客态/服务器态切换时
     //   立即增减底栏导航项（分类 / 搜索 / 我的），无需重启应用。
     AppModeService.instance.addListener(_onModeChanged);
+
+    // 🔴 2026-12-08：补回鸿蒙版的「启动时静默检查更新」（对齐安卓移动版）。
+    //   · 自动检查**尊重**「跳过该版本」记录（用户跳过 ⇒ 启动不再提示）；
+    //   · 用户从「我的 → 检查更新」手动检查时**忽略**跳过记录（可反悔）。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (mounted) await _checkUpdate();
+    });
+  }
+
+  /// 静默检查更新（对齐安卓移动版：仅在有更新时静默提示，无更新不打扰）。
+  Future<void> _checkUpdate() async {
+    final channel = await UserDataService.getDefaultUpdateChannel();
+    if (!mounted) return;
+    final updateChannel = channel == 'github'
+        ? UpdateChannel.github
+        : UpdateChannel.domestic;
+    await UpdateService.checkAndPrompt(
+      context,
+      silent: true,
+      channel: updateChannel,
+      platform: 'ohos',
+    );
   }
 
   void _onGlassChanged() {
@@ -317,12 +341,29 @@ class _MobileShellState extends State<MobileShell> {
                 ],
               ),
             ),
-            // 磨砂玻璃导航栏：浮动于内容层之上；「关」档回退为实色普通栏。
+            // 磨砂玻璃导航栏：**悬浮玻璃条**（左右留白 + 底部离屏），浮动于内容层之上。
+            // 「关」档保持同样的悬浮造型，仅改用不透明实色，保证两种档位观感一致。
+            //
+            // 🔴 2026-11-30（用户真机反馈）：导航栏**位置偏高**——底部留了一大片
+            //   未经处理的内容（海报）直接暴露在玻璃条下方，看起来像「内容被切断」。
+            //   处理：① 玻璃条整体下移（不再完全让开系统手势条安全区，只保留
+            //   必要的安全距离）；② 玻璃条**下方**补一条通栏磨砂渐隐带，
+            //   把残留内容模糊并渐隐进背景，底部不再是生硬的截断。
+            //
+            // 【为什么下移只让开一部分手势条安全区】完全贴到屏幕最底会盖住
+            //   系统手势指示条、并让图标紧贴屏幕边缘；只让开 35% 则既明显下移，
+            //   又保留了指尖上滑手势的落点余量。
             Positioned(
               left: 0,
               right: 0,
               bottom: 0,
-              child: _glassNavBar ? _buildGlassNavBar() : _buildPlainNavBar(),
+              child: _buildBottomFrostBand(),
+            ),
+            Positioned(
+              left: _kNavBarSideMargin,
+              right: _kNavBarSideMargin,
+              bottom: _navBarBottomOffset,
+              child: _buildGlassNavBar(),
             ),
           ],
         ),
@@ -330,86 +371,241 @@ class _MobileShellState extends State<MobileShell> {
     );
   }
 
-  /// 磨砂玻璃底部导航栏：真实高斯模糊（BackdropFilter）＋半透明叠加＋顶部细分割线。
+  /// 悬浮磨砂玻璃底部导航栏（2026-11-20 视觉打磨：abyss 风格）。
+  ///
+  /// 【与旧版的区别】旧版是「贴边通栏 + 顶部一条分割线」，视觉上仍是一条实心栏；
+  ///   新版改为**悬浮玻璃条**：左右留白 [_kNavBarSideMargin]、底部离屏
+  ///   [_kNavBarBottomMargin]、圆角 22 的独立玻璃卡片，内容从其下方穿过并被
+  ///   真实模糊 → 画面与内容「浮」在玻璃之上，沉浸感更强。
   ///
   /// 【实现要点】
-  /// · `BackdropFilter(ImageFilter.blur(...))` 模糊其背后已绘制的内容（即下方滚动
-  ///   的列表/画面），是「光线透出」的核心。
-  /// · 内容必须真正画到导航栏区域之下（见 build 的 Stack），否则 Blur 只会模糊空白。
-  /// · 叠加一层半透明 `bgSurface`（磨砂主色），保证图标/文字可读而不遮死背景。
-  /// · 顶部 1px 分割线用于区分内容与导航栏，磨砂下仍保持清晰的层级边界。
-  /// · 底部手势条区由 NavigationBar 内置的 SafeArea 保留，该区域同样透出毛玻璃
-  ///   → 沉浸光感一直延伸到底，不留实底死区。
+  /// · 单层 [BackdropFilter]（不叠加多层，控制 GPU 开销）。
+  /// · 玻璃视觉参数统一取自 [AppGlass]（明暗主题自适应）。
+  /// · 「关」档（[GlassLevel.off]）不生成 BackdropFilter，改用不透明实色，
+  ///   但**保持同样的悬浮造型**，避免观感割裂。
   Widget _buildGlassNavBar() {
-    // 磨砂参数统一由 [GlassStyleService] 的当前档位（强/中/弱）提供：
-    // 档位越低越透明、模糊越轻，兼顾观感与性能。随主题自动选择明/暗透明度。
     final glass = GlassStyleService.instance;
+    final isLight = ThemeModeService.instance.effectiveIsLight;
+    final glassOn = _glassNavBar;
+
+    // 磨砂档位参数：档位越高越通透、模糊越强（沿用既有语义，不改设置项）。
     final sigma = glass.sigma;
-    final tint = AppColors.bgSurface.withValues(
-      alpha: glass.alphaFor(
-        isLight: ThemeModeService.instance.effectiveIsLight,
+    final tintAlpha = glass.alphaFor(isLight: isLight);
+
+    // 「关」档用不透明底色；开启档位用半透明渐变叠加，让背景光线透出。
+    final List<Color> glassColors = glassOn
+        ? [
+            AppColors.barSurface.withValues(alpha: tintAlpha),
+            AppColors.barSurface.withValues(alpha: tintAlpha * 0.72),
+          ]
+        : [AppColors.barSurface, AppColors.barSurface];
+
+    // 图标 / 文字半透明融合：未选中用弱化色，选中用高亮色 + 主色柔光。
+    final navTheme = Theme.of(context).copyWith(
+      navigationBarTheme: NavigationBarThemeData(
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return IconThemeData(
+              color: AppGlass.iconColorSelected,
+              shadows: [
+                Shadow(color: AppGlass.selectedGlow, blurRadius: 10),
+              ],
+            );
+          }
+          return IconThemeData(color: AppGlass.iconColor);
+        }),
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontFamily: 'NotoSansSC',
+            fontSize: 11,
+            height: 1.1,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected
+                ? AppGlass.iconColorSelected
+                : AppGlass.iconColor,
+          );
+        }),
+        // 【2026-11-30 浅色可视性】浅色主题下用加深的主色做选中指示器，
+        // 原来的浅青指示器在白底上几乎看不见。
+        indicatorColor: AppColors.accent.withValues(alpha: isLight ? 0.22 : 0.18),
+        elevation: 0,
+        backgroundColor: Colors.transparent,
       ),
     );
-    // 【为什么必须 removePadding(removeTop: true)】导航栏原本放在 Scaffold 的
-    // bottomNavigationBar 槽，该槽会以 `removeTopPadding: true` 包裹子树
-    // （scaffold.dart:3169-3171），因此栏体不会吃到状态栏高度。现在栏体被拆到
-    // body 内（body 槽的 removeTopPadding 仅为 `appBar != null`，我们无 appBar
-    // → false），若不再手动剥离，NavigationBar 内置的 SafeArea（默认 top/bottom
-    // 均为 true，safe_area.dart:65-68）会把**状态栏高度**当作空白垫在图标上方，
-    // 真机上就是「背景框上下太高、图标上方一大片空白」。
-    // 剥掉顶部 padding 后，栏体 = 内容区 52dp + 底部手势条安全区，上下都紧凑。
+
+    // 🔴 2026-11-04（1.4.2 五轮修正）：用**可见索引**（游客态 3 项 / 服务器态 5 项）。
     final navigationBar = NavigationBar(
-      // 🔴 2026-11-04（1.4.2 五轮修正）：用**可见索引**（游客态 3 项 / 服务器态 5 项）。
       selectedIndex: _effectiveSelectedIndex,
       onDestinationSelected: _onDestinationSelected,
       backgroundColor: Colors.transparent,
-      indicatorColor: AppColors.primary.withValues(alpha: 0.2),
+      indicatorColor: AppColors.primary.withValues(alpha: 0.18),
       height: _kNavigationBarHeight,
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
       destinations: _destinations,
     );
 
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: tint,
-            // 顶部细分割线：磨砂层上缘，区分内容层。
-            border: Border(
-              top: BorderSide(color: AppColors.border, width: 0.6),
-            ),
+    // 【为什么必须 removePadding(removeTop: true)】栏体在 body 槽内，body 槽的
+    // removeTopPadding 仅为 `appBar != null`（我们无 appBar → false），若不剥离，
+    // NavigationBar 内置的 SafeArea 会把**状态栏高度**垫在图标上方。
+    final content = MediaQuery.removePadding(
+      context: context,
+      removeTop: true,
+      removeBottom: true,
+      child: Theme(data: navTheme, child: navigationBar),
+    );
+
+    // 【层级顺序】投影在最外层（不被圆角裁掉）→ 圆角裁切 → 高斯模糊 → 玻璃底色。
+    Widget bar = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(AppGlass.radius),
+        boxShadow: [
+          BoxShadow(
+            color: AppGlass.shadowColor,
+            blurRadius: 28,
+            spreadRadius: -6,
+            offset: const Offset(0, 10),
           ),
-          child: MediaQuery.removePadding(
-            context: context,
-            removeTop: true,
-            child: navigationBar,
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(AppGlass.radius),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: glassColors,
+              ),
+              borderRadius: BorderRadius.circular(AppGlass.radius),
+              border: Border.all(
+                color: AppGlass.borderColor,
+                width: AppGlass.borderWidth,
+              ),
+            ),
+            child: content,
           ),
         ),
       ),
     );
-  }
 
-  /// 「关」档回退的普通底部导航栏（实色、无模糊）。
-  Widget _buildPlainNavBar() {
-    return MediaQuery.removePadding(
-      context: context,
-      removeTop: true,
-      child: NavigationBar(
-        // 🔴 2026-11-04（1.4.2 五轮修正）：用**可见索引**（游客态 3 项 / 服务器态 5 项）。
-        selectedIndex: _effectiveSelectedIndex,
-        onDestinationSelected: _onDestinationSelected,
-        backgroundColor: AppColors.bgSurface,
-        indicatorColor: AppColors.primary.withValues(alpha: 0.2),
-        height: _kNavigationBarHeight,
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        destinations: _destinations,
-      ),
+    // 顶部内高光：光线落在玻璃上沿的反射，进一步削弱「边框感」。
+    bar = Stack(
+      children: [
+        bar,
+        Positioned(
+          top: 0,
+          left: AppGlass.radius,
+          right: AppGlass.radius,
+          child: IgnorePointer(
+            child: Container(
+              height: 1,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    Colors.transparent,
+                    AppGlass.highlight,
+                    Colors.transparent,
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
+
+    return bar;
   }
 
   /// 底部导航栏内容区高度（dp），统一取自 [GlassStyleService.navBarContentHeight]。
   /// 不含系统手势条安全区 —— 后者由 NavigationBar 内置的 SafeArea 自动保留。
   static const double _kNavigationBarHeight =
       GlassStyleService.navBarContentHeight;
+
+  /// 悬浮导航条左右留白（dp）。
+  static const double _kNavBarSideMargin = 12;
+
+  /// 悬浮玻璃条与屏幕底部的**实际**间距（dp）。
+  ///
+  /// 🔴 2026-11-30（用户真机反馈「导航栏位置应该再靠下一些」）：
+  ///   原实现是 `navBarBottomMargin + 系统手势条安全区`，在带手势条的鸿蒙机型上
+  ///   底部会空出 ~60dp，玻璃条被顶到屏幕中下方，其下方露出的内容是**完全没处理
+  ///   的原始海报**（真机截图里一片刺眼的黄色海报角）。
+  ///
+  /// 【现在的取法】只让开系统手势条安全区的 **35%**（外加 4dp 固定余量）：
+  ///   · 明显下移（真机上约 40dp 的观感差）；
+  ///   · 仍给系统上滑手势留了落点，图标不会紧贴屏幕边缘；
+  ///   · 玻璃条正下方补一条通栏磨砂渐隐带（见 [_buildBottomFrostBand]），
+  ///     残留内容被模糊并渐隐，不再是生硬截断。
+  double get _navBarBottomOffset =>
+      4 + MediaQuery.paddingOf(context).bottom * 0.35;
+
+  /// 导航栏**下方**的通栏磨砂渐隐带。
+  ///
+  /// 【为什么需要】玻璃条是「悬浮」造型，它与屏幕底边之间那一小段是内容层直接
+  ///   透出来的（真机反馈里看着像内容被硬生生切掉）。这条带子把那一段做成
+  ///   磨砂玻璃并向下渐隐到背景色 ⇒ 底部收口自然、内容「沉」进背景。
+  ///
+  /// 【为什么用 ShaderMask 做渐入】BackdropFilter 的模糊半径是整块统一的，
+  ///   直接糊会出现「上沿一条硬边」。用 [ShaderMask] 把模糊从上往下渐入
+  ///   （顶透明 → 底实），并叠一层背景色渐变，得到无硬边的渐隐效果。
+  Widget _buildBottomFrostBand() {
+    final glass = GlassStyleService.instance;
+    final isLight = ThemeModeService.instance.effectiveIsLight;
+    // 🔴🔴 2026-11-30（用户真机反馈「导航栏下方的空间没有模糊显示」）：
+    //   原实现里 sigma 直接取玻璃档位，而**玻璃档位默认是「关」**
+    //   （GlassLevel.off ⇒ sigma=0）⇒ 这条带子只有一层渐变色、**完全没有模糊**，
+    //   看起来就是「下方空间没被模糊」。
+    //   现在改为：磨砂带是**功能性**收口（负责把内容沉进背景、遮住系统手势条），
+    //   即使玻璃档位为「关」也保留一个下限模糊；档位开启时用档位的更强模糊。
+    final sigma = glass.enabled ? glass.sigma : 14.0;
+    final fadeAlpha = isLight ? 0.88 : 0.80;
+
+    // 渐隐带高度 = 玻璃条与底边的间距（再向上多留 6dp 与玻璃条衔接）。
+    final height = _navBarBottomOffset + 6;
+
+    Widget band = Container(
+      height: height,
+      alignment: Alignment.bottomCenter,
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                AppColors.bgApp.withValues(alpha: 0),
+                AppColors.bgApp.withValues(alpha: fadeAlpha),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // 模糊从上往下渐入，避免上沿出现一条生硬的模糊边界。
+    band = ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (rect) {
+        return ui.Gradient.linear(
+          rect.topCenter,
+          rect.bottomCenter,
+          [
+            Colors.white.withValues(alpha: 0.55),
+            Colors.white.withValues(alpha: 0.85),
+            Colors.white,
+          ],
+          const [0.0, 0.5, 1.0],
+        );
+      },
+      child: band,
+    );
+
+    // 纯装饰层，不能吃掉底部的触摸事件（列表在导航栏下仍可滑动）。
+    return IgnorePointer(child: band);
+  }
 }

@@ -1,7 +1,7 @@
 # 海因影视 鸿蒙版（HarmonyOS NEXT / OpenHarmony）
 
 本目录是 **鸿蒙独立工程**，与主工程 `hain_tv/` 平级，专门用于构建面向
-**HarmonyOS NEXT / OpenHarmony** 的 `.hap` 安装包（手机版形态）。
+**HarmonyOS NEXT / OpenHarmony** 的 `.hap` 安装包（移动版形态）。
 
 ## 为什么独立成工程
 
@@ -23,7 +23,7 @@
 | 目标 SDK | targetSdkVersion **26.0.0** / compatibleSdkVersion **6.1.0(23)** |
 | 应用包名 | `com.heinplay.hain_tv_ohos`（2026-10-12 由 `com.heinplay.hain_tv` 改，已授权） |
 | 播放后端 | **mpv（默认，硬解）+ avplayer（兜底）**；fvp 已于 2026-10-06 彻底移除 |
-| 入口 | `lib/main_ohos.dart`（复用 `MobileApp`，手机版竖屏形态） |
+| 入口 | `lib/main_ohos.dart`（复用 `MobileApp`，移动版竖屏形态） |
 | 工程实体 | `ohos/`（AppScope + entry + har 依赖包） |
 | 签名 | 华为 AGC 正式发布签名，材料在 `ohos/signature/release/`（`heinplay-release.{cer,p7b,p12}`）；一键切换 `bash scripts/use_release_signature.sh` |
 

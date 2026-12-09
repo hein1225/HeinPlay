@@ -109,14 +109,14 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   DateTime? _replayHoldStartAt;
   /// 回放快进/快退“真实重建流”节流时间戳：两次重建之间至少间隔
   /// [_replaySeekRebuildInterval]，避免长按/遥控器连发每 250ms 全量重建播放器
-  /// 导致播放器反复 open() 卡死。
+  /// 导致 fvp/libmdk 反复 open() 卡死。
   DateTime? _replayLastRebuildAt;
   /// 直播播放器控制器（用于回放流内实时定位画面）。
   final LivePlayerController _livePlayerController = LivePlayerController();
 
   /// 用于强制重挂 LivePlayer 的计数：后台关闭播放后，用户点击/确认键恢复时自增，
   /// 触发一个全新的 LivePlayer 实例（等同于首开），可靠地避开“在同一 State 内重建
-  /// 后端”在 Android/Linux 上引起的直播“一直加载/黑屏”脆弱性问题。
+  /// 后端”在 Android/Linux fvp 上引起的直播“一直加载/黑屏”脆弱性问题。
   int _livePlayerNonce = 0;
 
   /// 是否因进入后台（最小化/待机）而处于“已停止”状态。此时 LivePlayer 已被卸载，
@@ -190,7 +190,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   static const double _kEpgBannerWidth = 56.0;
   static const double _kEpgListWidth = 340.0;
 
-  // 手机版紧凑布局参数
+  // 移动版紧凑布局参数
   static const double _kMobileChannelListMargin = 8.0;
   static const double _kMobileCategoryColumnWidth = 88.0;
   static const double _kMobileChannelItemHeight = 64.0;
@@ -1517,7 +1517,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
   /// 回放快进/快退重建节流间隔：长按/连发时两次真实重建流的最小间隔。
   ///
   /// 低于该间隔的连续 seek 只更新逻辑位置（进度条），不重建播放器，
-  /// 从而消除播放器反复 open() 引发的卡死。
+  /// 从而消除 fvp/libmdk 反复 open() 引发的卡死。
   static const Duration _replaySeekRebuildInterval = Duration(milliseconds: 800);
 
   /// 根据按住时长返回本次快进/快退步长（秒）：按住越久步长越大。
@@ -1557,7 +1557,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
 
   /// 显示回放快进/快退手势标识。
   ///
-  /// [persistent] 为 true 时（手机版长按）持续显示直至手动隐藏；
+  /// [persistent] 为 true 时（移动版长按）持续显示直至手动隐藏；
   /// 为 false 时（TV/Windows 按键）1 秒后自动隐藏。
   void _showReplayGestureIndicator(bool forward, {bool persistent = false}) {
     _replayGestureTimer?.cancel();
@@ -1592,7 +1592,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     });
   }
 
-  /// 隐藏回放快进/快退手势标识（手机版长按结束时调用）。
+  /// 隐藏回放快进/快退手势标识（移动版长按结束时调用）。
   void _hideReplayGestureIndicator() {
     _replayGestureTimer?.cancel();
     _replayGestureTimer = null;
@@ -1913,7 +1913,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
         // 直播流无法暂停。进入后台时卸载 LivePlayer 组件（而非在组件仍挂载时手动
-        // dispose 后端），由 Flutter 走正常的平台视图拆除流程：先释放视频纹理
+        // dispose 后端），由 Flutter 走正常的平台视图拆除流程：先释放 fvp 视频纹理
         // 与 SurfaceView，再延迟释放后端，规避“原生 surface 回调打在已释放后端上
         // 导致的 nativeSetSurface SIGSEGV 闪退”。回到前台后停留在“已停止”浮层，
         // 由用户手动点击屏幕/确认键重挂全新实例继续播放。
@@ -2317,7 +2317,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
           onTap: () {
           // 后台关闭播放后，任意点击屏幕即继续播放。
           if (_liveStopped) {
-            // 重挂 LivePlayer（全新实例）重新开播。原生 surface 闪退问题已通过
+            // 重挂 LivePlayer（全新实例）重新开播。fvp 原生 surface 闪退问题已通过
             // “进入后台即卸载 LivePlayer 组件（由 Flutter 走正常平台视图拆除流程释放
             // 视频纹理），而非在组件仍挂载时手动 dispose 后端”解决。
             setState(() {
@@ -2443,7 +2443,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final hasCatchup = channel.catchupSource != null && channel.catchupSource!.isNotEmpty;
     final isMobile = DeviceUtils.isMobile;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    // 手机版换台信息卡更短更窄，避免遮挡画面。
+    // 移动版换台信息卡更短更窄，避免遮挡画面。
     final cardWidth = isMobile
         ? min(240.0, screenWidth - AppSpacing.md * 2)
         : 520.0;
@@ -2757,7 +2757,7 @@ class _LivePlayerScreenState extends State<LivePlayerScreen>
     final channelIndices = _groupedChannelIndices[_groups[_selectedGroupIndex]] ?? [];
     final isMobile = DeviceUtils.isMobile;
     // Windows 版也显示右侧节目单条幅（支持鼠标点击），TV 版使用右键展开。
-    // 手机版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
+    // 移动版显示完整节目单时隐藏“节目单”条幅，由完整节目单替换其位置。
     final showEpgBanner = (!DeviceUtils.isTv || DeviceUtils.isDesktop) &&
         !(isMobile && _showEpgList);
     final showEpgPanel = _showEpgList && (!DeviceUtils.isTv || DeviceUtils.isDesktop);
