@@ -523,11 +523,11 @@ jobs:
     #   单独重发该平台产物、避免重跑全平台。platforms=all 时行为与之前完全一致。
     if: >-
       ${{ always() && inputs.upload-artifacts != false
-      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tv,')) && needs.build-tv.result == 'success'
-      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tvlegacy,')) && needs.build-tvlegacy.result == 'success'
-      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',mobile,')) && needs.build-mobile.result == 'success'
-      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')) && needs.build-windows.result == 'success'
-      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,')) && needs.build-linux.result == 'success' }}
+      && (((inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tv,')) && needs.build-tv.result == 'success') || !(inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tv,')))
+      && (((inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tvlegacy,')) && needs.build-tvlegacy.result == 'success') || !(inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tvlegacy,')))
+      && (((inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',mobile,')) && needs.build-mobile.result == 'success') || !(inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',mobile,')))
+      && (((inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')) && needs.build-windows.result == 'success') || !(inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')))
+      && (((inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,')) && needs.build-linux.result == 'success') || !(inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,'))) }}
     permissions:
       contents: write
     env:
