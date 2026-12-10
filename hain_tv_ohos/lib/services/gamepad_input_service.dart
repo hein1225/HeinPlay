@@ -58,8 +58,11 @@ class GamepadInputService {
 
   static const String _tag = 'Gamepad';
 
-  /// Flutter 把 Android `KEYCODE_BUTTON_A(96)` / `B(97)` 映射成的逻辑键 id。
-  static final int _gameButtonAId = LogicalKeyboardKey.gameButtonA.keyId;
+  /// Flutter 把 Android `KEYCODE_BUTTON_B(97)` 映射成的逻辑键 id。
+  ///
+  /// 只需 B：A 键由 framework 的 defaultShortcuts 绑成 ActivateIntent
+  /// （`SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent()`），
+  /// 系统层面已可用，无需改写。
   static final int _gameButtonBId = LogicalKeyboardKey.gameButtonB.keyId;
 
   bool _started = false;
@@ -86,22 +89,45 @@ class GamepadInputService {
     if (_started) return;
     if (!(Platform.isAndroid || Platform.isWindows || Platform.isLinux)) return;
 
+    // 🔴 Android：手柄 B 键走「系统返回」通道，不接管 onKeyData。
+    //
+    // 历史 bug（真机 AYANEO Pocket FIT 实测）：旧实现在这里同步读取
+    // `PlatformDispatcher.onKeyData`，但该回调由 `ServicesBinding` 在
+    // `_keyboard.syncKeyboardState()` 完成后**异步**注册，`initState` 阶段必然
+    // 还是 null ⇒ 直接 return，整个适配层从未启用（日志「onKeyData 未就绪」）。
+    // A 键与方向键当时"看起来正常"是 Android 系统自身兜底（A 等同 DPAD_CENTER、
+    // 方向键本就是 DPAD），与适配无关；B 键没有这种兜底，于是全场景无反应。
+    //
+    // 更关键的是：即便接管成功，把 B 改写成 [LogicalKeyboardKey.goBack] 也是错的。
+    // Flutter 对 goBack **没有任何默认绑定**（framework 的 defaultShortcuts 只绑
+    // escape/gameButtonA/select/enter 等），只有少数页面显式处理 goBack；首页、
+    // 搜索、设置、我的等页面按 B 依旧无反应。遥控器 BACK 走的是完全不同的路径：
+    // 系统 → `SystemChannels.navigation` 的 `popRoute` → `handlePopRoute()` →
+    // `Navigator.maybePop()` → 各页 `PopScope.onPopInvokedWithResult`，逐页都有处理。
+    //
+    // 因此 B 键改为**直接注入系统返回通道**，与遥控器 BACK 走同一条路：
+    // 一次按键只产生一次返回，不需要同时合成 goBack + escape 双发（双发会被
+    // HardwareKeyboard 广播给所有 handler，导致一次按键返回两层）。
+    if (Platform.isAndroid) {
+      _clock.start();
+      _started = true;
+      _installAndroidBackBridge();
+      AppLogger.log(_tag, '手柄适配已启用（Android：手柄 B → 系统返回，A/方向键沿用系统映射）');
+      return;
+    }
+
     final dispatcher = ui.PlatformDispatcher.instance;
     final downstream = dispatcher.onKeyData;
     if (downstream == null) {
       AppLogger.log(_tag, 'onKeyData 未就绪，手柄适配未启用');
       return;
     }
-
-    _downstream = downstream;
     _clock.start();
-    // 接管按键总入口：Android 在这里改写手柄 A/B 键；桌面轮询也从这个出口注入。
-    dispatcher.onKeyData = _onKeyData;
     _started = true;
-
-    if (Platform.isAndroid) {
-      AppLogger.log(_tag, '手柄适配已启用（Android：手柄 A/B → 确认/返回，方向键沿用系统映射）');
-    } else if (Platform.isWindows) {
+    _downstream = downstream;
+    // 桌面端（Windows / Linux）保持原样：轮询合成按键从这个出口注入。
+    dispatcher.onKeyData = _onKeyData;
+    if (Platform.isWindows) {
       _xinput = _XInputPoller(_emit)..start();
     } else {
       _linuxPad = _LinuxJoystickPoller(_emit)..start();
@@ -114,6 +140,10 @@ class GamepadInputService {
     _xinput = null;
     _linuxPad?.stop();
     _linuxPad = null;
+    if (_androidBackBridgeInstalled) {
+      HardwareKeyboard.instance.removeHandler(_onAndroidHardwareKey);
+      _androidBackBridgeInstalled = false;
+    }
     final downstream = _downstream;
     if (_started && downstream != null) {
       ui.PlatformDispatcher.instance.onKeyData = downstream;
@@ -121,41 +151,72 @@ class GamepadInputService {
     _started = false;
   }
 
+  // ------------------------------------------------ Android：B 键 → 系统返回
+
+  /// 是否已安装 Android 返回桥接。
+  bool _androidBackBridgeInstalled = false;
+
+  /// 安装 Android 手柄 B → 系统返回的桥接。
+  ///
+  /// 用 [HardwareKeyboard.addHandler] 而不是接管 `PlatformDispatcher.onKeyData`：
+  /// 前者由 framework 保证可用、且不必与 `ServicesBinding` 的异步注册抢时序
+  /// （这正是旧实现失效的原因）。Android 的手柄按键本来就会作为 KeyEvent 进入
+  /// Flutter（`KEYCODE_BUTTON_B(97)` → [LogicalKeyboardKey.gameButtonB]），
+  /// 挂在 HardwareKeyboard 上即可收到。
+  void _installAndroidBackBridge() {
+    if (_androidBackBridgeInstalled) return;
+    HardwareKeyboard.instance.addHandler(_onAndroidHardwareKey);
+    _androidBackBridgeInstalled = true;
+  }
+
+  /// 触发一次「系统返回」，与遥控器 BACK 完全同一条路径。
+  ///
+  /// 走 `SystemChannels.navigation` 的 `popRoute`：
+  /// `handlePopRoute()` → `Navigator.maybePop()` → 各页
+  /// `PopScope.onPopInvokedWithResult`。这样首页 / 搜索 / 设置 / 我的 / 详情 /
+  /// 播放页全部复用既有返回逻辑，无需逐页适配。
+  ///
+  /// 这里刻意**不**合成 `goBack` / `escape` 按键：合成键会被
+  /// `HardwareKeyboard._dispatchKeyEvent` 广播给所有 handler（`handled = handled || ...`
+  /// 不会中断），双发会导致一次按键返回两层。
+  void _dispatchSystemBack() {
+    try {
+      ServicesBinding.instance.channelBuffers.push(
+        SystemChannels.navigation.name,
+        const JSONMethodCodec().encodeMethodCall(const MethodCall('popRoute')),
+        (ByteData? _) {},
+      );
+    } catch (e) {
+      AppLogger.log(_tag, '触发系统返回失败: $e');
+    }
+  }
+
+  /// Android 手柄按键监听：只处理 B 键（→ 系统返回），其余记录一次诊断。
+  bool _onAndroidHardwareKey(KeyEvent event) {
+    final key = event.logicalKey;
+    if (key.keyId == _gameButtonBId) {
+      // 只认按下沿：长按重复与抬起都不能再触发返回，否则一次按键退多层。
+      if (event is KeyDownEvent) {
+        _recordPadLog(_PadButton.back, LogicalKeyboardKey.goBack, 'Android');
+        _dispatchSystemBack();
+      }
+      // 消费掉 B 键，避免它继续冒泡给其他 handler。
+      return true;
+    }
+    _logUnmappedGamepadKeyId(key.keyId, event.deviceType);
+    return false;
+  }
+
   // ---------------------------------------------------------------- 按键分发
 
-  /// 按键总入口：Android 上把手柄 A/B 改写为标准确认/返回键，其余原样透传。
+  /// 按键总入口（**仅桌面端**）：Windows / Linux 轮询合成按键从这里注入。
+  ///
+  /// Android 不再走这条路：B 键由 [HardwareKeyboard] 上的
+  /// [_onAndroidHardwareKey] 直接触发系统返回，A 键与方向键沿用系统原生映射。
   bool _onKeyData(ui.KeyData data) {
     final downstream = _downstream;
     if (downstream == null) return false;
-    if (!Platform.isAndroid) return downstream(data);
-
-    final pad = _androidPadFor(data.logical);
-    if (pad == null) {
-      _logUnmappedGamepadKey(data);
-      return downstream(data);
-    }
-
-    final target = _targets[pad]!;
-    if (data.type == ui.KeyEventType.down) {
-      _recordPadLog(pad, target.logical, 'Android');
-    }
-    return downstream(
-      ui.KeyData(
-        timeStamp: data.timeStamp,
-        type: data.type,
-        physical: target.physical.usbHidUsage,
-        logical: target.logical.keyId,
-        character: null,
-        synthesized: data.synthesized,
-        deviceType: ui.KeyEventDeviceType.gamepad,
-      ),
-    );
-  }
-
-  _PadButton? _androidPadFor(int logicalId) {
-    if (logicalId == _gameButtonAId) return _PadButton.confirm;
-    if (logicalId == _gameButtonBId) return _PadButton.back;
-    return null;
+    return downstream(data);
   }
 
   /// Flutter 的手柄按键（gameButton1..16 / gameButtonA..Z）的 keyId 落在该区间，
@@ -166,22 +227,21 @@ class GamepadInputService {
   /// 已上报过的「未映射手柄按键」，避免刷屏。
   final Set<int> _reportedUnmappedKeys = <int>{};
 
-  /// 诊断：手柄发来未映射的按键时记录一次。
+  /// 诊断：手柄发来未映射的按键时记录一次（[KeyEvent] 版本）。
   ///
   /// 用途是实测核对映射是否漏项（例如个别手柄的 A 键并不上报为 gameButtonA）。
-  void _logUnmappedGamepadKey(ui.KeyData data) {
-    final deviceType = data.deviceType;
+  void _logUnmappedGamepadKeyId(int logicalId, ui.KeyEventDeviceType deviceType) {
     final isGamepadDevice = deviceType == ui.KeyEventDeviceType.gamepad ||
         deviceType == ui.KeyEventDeviceType.joystick;
     final inGameButtonRange =
-        data.logical >= _gameButtonIdMin && data.logical <= _gameButtonIdMax;
+        logicalId >= _gameButtonIdMin && logicalId <= _gameButtonIdMax;
     if (!isGamepadDevice && !inGameButtonRange) return;
-    if (!_reportedUnmappedKeys.add(data.logical)) return;
+    if (!_reportedUnmappedKeys.add(logicalId)) return;
 
-    final label = LogicalKeyboardKey.findKeyByKeyId(data.logical)?.keyLabel ?? '未知';
+    final label = LogicalKeyboardKey.findKeyByKeyId(logicalId)?.keyLabel ?? '未知';
     AppLogger.log(
       _tag,
-      '手柄按键未映射: logical=0x${data.logical.toRadixString(16)} ($label) '
+      '手柄按键未映射: logical=0x${logicalId.toRadixString(16)} ($label) '
       'deviceType=${deviceType.name}',
     );
   }

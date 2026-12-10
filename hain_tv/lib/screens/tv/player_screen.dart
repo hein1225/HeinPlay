@@ -184,18 +184,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
           final maxMs = durMs > 500 ? durMs - 500 : durMs;
           final clampedMs = targetMs.clamp(0, maxMs);
           _seekTo(Duration(milliseconds: clampedMs), showControls: false);
-          debugPrint(
-            '[HeinPlay] 就绪后定位到恢复点: ${clampedMs}ms（时长=${durMs}ms）',
-          );
+          debugPrint('[HeinPlay] 就绪后定位到恢复点: ${clampedMs}ms（时长=${durMs}ms）');
           _pendingInitialPositionMs = 0;
           return;
         }
         if (DateTime.now().isAfter(deadline)) {
           t.cancel();
           _initialPositionRestoreTimer = null;
-          debugPrint(
-            '[HeinPlay] 恢复点定位超时（时长始终未就绪），放弃定位: ${targetMs}ms',
-          );
+          debugPrint('[HeinPlay] 恢复点定位超时（时长始终未就绪），放弃定位: ${targetMs}ms');
           _pendingInitialPositionMs = 0;
         }
       },
@@ -223,9 +219,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     //    69 物理屏 1080x1920，若这里报出 2880x1526（=4.4M 像素，
     //    是屏幕的 2.2 倍），说明逻辑尺寸/DPR 取值有问题，
     //    白白让 mpv 每帧渲染 2 倍以上的像素 —— 直接导致幻灯片。
-    debugPrint('[MPV-DIAG] 视频层尺寸上报 ${w}x$h '
-        '(逻辑 ${constraints.maxWidth.toStringAsFixed(1)}x'
-        '${constraints.maxHeight.toStringAsFixed(1)} dpr=$dpr)');
+    debugPrint(
+      '[MPV-DIAG] 视频层尺寸上报 ${w}x$h '
+      '(逻辑 ${constraints.maxWidth.toStringAsFixed(1)}x'
+      '${constraints.maxHeight.toStringAsFixed(1)} dpr=$dpr)',
+    );
     backend.updateViewSize(w, h);
   }
 
@@ -341,7 +339,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       0,
       _sources.isEmpty ? 0 : _sources.length - 1,
     );
-    _initialSourceKey = _sources.isNotEmpty && _currentSourceIndex < _sources.length
+    _initialSourceKey =
+        _sources.isNotEmpty && _currentSourceIndex < _sources.length
         ? '${_sources[_currentSourceIndex].source}+${_sources[_currentSourceIndex].id}'
         : '${_currentVideoDetail.source}+${_currentVideoDetail.id}';
     _currentPlayerBackend = widget.playerBackend;
@@ -522,8 +521,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     } catch (_) {
       stream = null;
     }
-    debugPrint('[MPV-DIAG] TV attach backend=${backend.runtimeType} '
-        'stream=${stream == null ? "null" : "ok"}');
+    debugPrint(
+      '[MPV-DIAG] TV attach backend=${backend.runtimeType} '
+      'stream=${stream == null ? "null" : "ok"}',
+    );
     if (stream == null) return;
     _subscriptions.add(
       stream.listen((tid) {
@@ -693,7 +694,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (dcd.isNotEmpty) out['缓存区间'] = '${dcd}s';
     final cs = pick(['cache-speed']);
     if (cs.isNotEmpty) out['缓存速度'] = cs;
-    final br = pick(['demuxer-bitrate', 'packet-video-bitrate', 'video-bitrate']);
+    final br = pick([
+      'demuxer-bitrate',
+      'packet-video-bitrate',
+      'video-bitrate',
+    ]);
     if (br.isNotEmpty) out['码率'] = br;
     final ac = pick(['audio-codec']);
     if (ac.isNotEmpty) out['音频编码'] = ac;
@@ -714,7 +719,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (rsum.isNotEmpty) out['设备能力'] = rsum;
     return out;
   }
-
 
   Future<void> _initBackend({bool autoOpen = true}) async {
     final backend = PlayerBackendFactory.create(_currentPlayerBackend);
@@ -755,7 +759,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       )
       ..add(
         backend.playingStream.listen((playing) {
-          PlaybackActivity.instance.reportPlaying(_playbackSessionId ?? -1, playing);
+          PlaybackActivity.instance.reportPlaying(
+            _playbackSessionId ?? -1,
+            playing,
+          );
           if (mounted) setState(() => _playing = playing);
         }),
       )
@@ -792,7 +799,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if ((targetMs - currentMs).abs() < 500) return;
     _seekTo(Duration(milliseconds: targetMs), showControls: false);
   }
-
 
   /// 🔴 2026-10-17：观测「起播精确定位是否真正落地」，只打日志，不改变行为。
   ///
@@ -839,7 +845,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         : DateTime.now().difference(_pendingStartAt!);
     // 🔴 超时前提：播放器已经跑起来（位置流非零）。
     //    位置恒为 0 时只是「还在加载」，不能断言 seek 失败。
-    final timedOut = elapsed > kPendingStartObserveWindow &&
+    final timedOut =
+        elapsed > kPendingStartObserveWindow &&
         (posMs > 0 || elapsed > kPendingStartHardTimeout);
     if (reached) {
       _pendingStartTargetMs = 0;
@@ -893,7 +900,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     // 跳过 seek 冷却：触发一次跳过后 3 秒内不再重复触发，避免 seek 后画面未更新
     // 导致位置流仍报告在片头片尾区间内而连续 seek。
-    final skipSeekCooldown = _lastSkipSeekAt != null &&
+    final skipSeekCooldown =
+        _lastSkipSeekAt != null &&
         DateTime.now().difference(_lastSkipSeekAt!) < Duration(seconds: 3);
 
     if (_skipConfig != null && _skipConfig!.segments.isNotEmpty) {
@@ -1149,7 +1157,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       originalUrl: url,
       // 🔴 把起播位置告诉探测逻辑：源 PTS 轴错乱的取样点应落在用户真正要看的
       //   那一段附近，而不是播放列表开头。只探测开头会漏判后段才有的错乱。
-      probeAtMs: _pendingInitialPositionMs > 0 ? _pendingInitialPositionMs : null,
+      probeAtMs: _pendingInitialPositionMs > 0
+          ? _pendingInitialPositionMs
+          : null,
       // 🔴 2026-11-14：传实际生效的后端，避免引擎按全局设置误判。
       backendOverride: _currentPlayerBackend,
     );
@@ -1232,9 +1242,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           if (mounted) {
             _seekTo(Duration(milliseconds: clampedMs), showControls: false);
           }
-          debugPrint(
-            '[HeinPlay] 已定位到恢复点: ${clampedMs}ms（时长=${durMs}ms）',
-          );
+          debugPrint('[HeinPlay] 已定位到恢复点: ${clampedMs}ms（时长=${durMs}ms）');
           _pendingInitialPositionMs = 0;
         }
       }
@@ -1377,7 +1385,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           )
           ..add(
             backend.playingStream.listen((playing) {
-              PlaybackActivity.instance.reportPlaying(_playbackSessionId ?? -1, playing);
+              PlaybackActivity.instance.reportPlaying(
+                _playbackSessionId ?? -1,
+                playing,
+              );
               if (mounted) setState(() => _playing = playing);
             }),
           );
@@ -1429,19 +1440,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return false;
   }
 
-  Future<void> _switchSource(int index) =>
-      _switchGate.run(
-        () => _switchSourceImpl(index),
-        label: 'tv 换源 #$index',
-        onTimeout: () {
-          // 🔴 熔断后必须复位 UI 状态，否则「切换中」遮罩永久停留 = 看起来卡死。
-          if (!mounted) return;
-          setState(() {
-            _switchingSource = false;
-            _error = '切换播放源超时，请重试';
-          });
-        },
-      );
+  Future<void> _switchSource(int index) => _switchGate.run(
+    () => _switchSourceImpl(index),
+    label: 'tv 换源 #$index',
+    onTimeout: () {
+      // 🔴 熔断后必须复位 UI 状态，否则「切换中」遮罩永久停留 = 看起来卡死。
+      if (!mounted) return;
+      setState(() {
+        _switchingSource = false;
+        _error = '切换播放源超时，请重试';
+      });
+    },
+  );
 
   Future<void> _switchSourceImpl(int index) async {
     if (index < 0 || index >= _sources.length) return;
@@ -1456,19 +1466,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
       debugPrint(
         '[HeinPlay] 换源开始: index=$index source=${option.source} id=${option.id}',
       );
-      final response = await LunaTVService.getDetail(
-        source: option.source,
-        id: option.id,
-        title: option.title,
-      ).timeout(
-        // 🔴 2026-10-23：详情请求必须带超时。个别源（如 iqiyizyapi.com）
-        //   的 /api/detail 会 404 或长时间不返回，不能让换源流程无限期挂住。
-        const Duration(seconds: 25),
-        onTimeout: () {
-          debugPrint('[HeinPlay] 换源详情请求超时: source=${option.source}');
-          throw TimeoutException('换源详情请求超时', const Duration(seconds: 25));
-        },
-      );
+      final response =
+          await LunaTVService.getDetail(
+            source: option.source,
+            id: option.id,
+            title: option.title,
+          ).timeout(
+            // 🔴 2026-10-23：详情请求必须带超时。个别源（如 iqiyizyapi.com）
+            //   的 /api/detail 会 404 或长时间不返回，不能让换源流程无限期挂住。
+            const Duration(seconds: 25),
+            onTimeout: () {
+              debugPrint('[HeinPlay] 换源详情请求超时: source=${option.source}');
+              throw TimeoutException('换源详情请求超时', const Duration(seconds: 25));
+            },
+          );
 
       if (!mounted) return;
 
@@ -1486,17 +1497,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       //   桌面端改为「复用同一后端实例、只换 URL」：不关壳 → 纹理 id 不变 →
       //   视频层不重建（不闪屏），也不与新实例抢渲染线程（不卡死）。
       final reuseBackend = _reuseDesktopBackend;
-      final previousPositionMs = await _stopSaveAndReleaseBackend(
-        keepBackend: reuseBackend,
-      ).timeout(
-        // 🔴 2026-10-23：释放旧后端带超时。该步骤内部含「保存播放记录」，
-        //   一旦存储层或原生回调不返回，整个换源（连同闸门队列）都会挂死。
-        const Duration(seconds: 30),
-        onTimeout: () {
-          debugPrint('[HeinPlay] 停止/释放旧后端超时，继续走换源起播');
-          return 0;
-        },
-      );
+      final previousPositionMs =
+          await _stopSaveAndReleaseBackend(keepBackend: reuseBackend).timeout(
+            // 🔴 2026-10-23：释放旧后端带超时。该步骤内部含「保存播放记录」，
+            //   一旦存储层或原生回调不返回，整个换源（连同闸门队列）都会挂死。
+            const Duration(seconds: 30),
+            onTimeout: () {
+              debugPrint('[HeinPlay] 停止/释放旧后端超时，继续走换源起播');
+              return 0;
+            },
+          );
       if (reuseBackend) {
         debugPrint('[HeinPlay] 桌面端换源：复用后端实例（不重建，避免闪屏/卡死）');
       } else {
@@ -1509,8 +1519,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 🔴 2026-10-23：新源可能没有剧集（详情为空/404）。此时 clamp(0, -1)
       //   会抛 ArgumentError（min > max），把整条换源流程打断。
       final maxEpisodeIndex = response.data!.episodes.length - 1;
-      final safeEpisodeIndex =
-          maxEpisodeIndex < 0 ? 0 : previousEpisodeIndex.clamp(0, maxEpisodeIndex);
+      final safeEpisodeIndex = maxEpisodeIndex < 0
+          ? 0
+          : previousEpisodeIndex.clamp(0, maxEpisodeIndex);
 
       setState(() {
         _currentVideoDetail = response.data!;
@@ -1635,13 +1646,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _controlsTimer?.cancel();
     // 弹窗打开时保持控制栏可见，不启动隐藏定时器
     if (_dialogOpen) return;
-    _controlsTimer = Timer(
-      Duration(seconds: _controlsAutoHideSeconds),
-      () {
-        debugPrint('控制栏自动隐藏定时器触发');
-        _hideControls();
-      },
-    );
+    _controlsTimer = Timer(Duration(seconds: _controlsAutoHideSeconds), () {
+      debugPrint('控制栏自动隐藏定时器触发');
+      _hideControls();
+    });
   }
 
   void _showControls() {
@@ -1831,7 +1839,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
-
   /// 🔴🔴 统一「停止播放 → 保存播放记录 → 释放旧后端」收尾链（2026-10-23 全平台统一）。
   ///
   /// 【背景】切换播放器 / 切换播放源 / 切换集 三种操作原先都只把 `_initialized`
@@ -1878,9 +1885,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       debugPrint('[HeinPlay] 保存播放记录开始');
       try {
         await _savePlayRecordToLunaTV().timeout(const Duration(seconds: 20));
-        debugPrint(
-          '[HeinPlay] 保存播放记录完成 耗时=${sw.elapsedMilliseconds}ms',
-        );
+        debugPrint('[HeinPlay] 保存播放记录完成 耗时=${sw.elapsedMilliseconds}ms');
       } catch (e) {
         debugPrint(
           '[HeinPlay] 保存播放记录异常/超时（继续切换）: $e '
@@ -2047,9 +2052,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _longPressSeekTimer = Timer(Duration(milliseconds: 400), () {
       _continuousSeekTimer?.cancel();
       final startTime = DateTime.now();
-      _continuousSeekTimer = Timer.periodic(Duration(milliseconds: 200), (
-        _,
-      ) {
+      _continuousSeekTimer = Timer.periodic(Duration(milliseconds: 200), (_) {
         final elapsedMs = DateTime.now().difference(startTime).inMilliseconds;
         int step;
         if (elapsedMs < 1000) {
@@ -2365,9 +2368,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _start3xSeek() {
     _longPressSeekTimer?.cancel();
     _continuousSeekTimer?.cancel();
-    _continuousSeekTimer = Timer.periodic(Duration(milliseconds: 200), (
-      _,
-    ) {
+    _continuousSeekTimer = Timer.periodic(Duration(milliseconds: 200), (_) {
       if (!_isLongPressSeeking || _backend == null) return;
       final step = _longPressDirection == 'right'
           ? _seekStep * 3
@@ -2438,8 +2439,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_gestureStartPosition == null) return;
     final deltaSeconds = _cumulativeDeltaX * _horizontalGestureSensitivity;
     // 同 _seekBy：基准取意图位置，避免拖拽过程中基准随 mpv 落点抖动。
-    _seekTo(_seekBase + Duration(seconds: deltaSeconds.toInt()),
-        showControls: false);
+    _seekTo(
+      _seekBase + Duration(seconds: deltaSeconds.toInt()),
+      showControls: false,
+    );
     _gestureStartPosition = null;
     _cumulativeDeltaX = 0.0;
     _gestureIndicatorTimer?.cancel();
@@ -2579,16 +2582,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _initialized = false;
     if (backend != null) {
       unawaited(
-        backend
-            .dispose()
-            .timeout(const Duration(seconds: 3))
-            .catchError((e) {
+        backend.dispose().timeout(const Duration(seconds: 3)).catchError((e) {
           debugPrint('PlayerScreen 后台释放后端异常/超时（已忽略）：$e');
         }),
       );
     }
   }
-
 
   /// 上报播放缓冲水位，供后台测速让路判断。
   ///
@@ -2603,6 +2602,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       remaining < const Duration(seconds: 3),
     );
   }
+
   @override
   void dispose() {
     _lifecycleListener?.dispose();
@@ -2663,19 +2663,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (_initialSourceKey != null && _initialSourceKey!.isNotEmpty)
           _initialSourceKey!,
       ];
-      final currentKey = _sources.isNotEmpty && _currentSourceIndex < _sources.length
+      final currentKey =
+          _sources.isNotEmpty && _currentSourceIndex < _sources.length
           ? '${_sources[_currentSourceIndex].source}+${_sources[_currentSourceIndex].id}'
           : null;
-      if (currentKey != null && currentKey.isNotEmpty && !candidates.contains(currentKey)) {
+      if (currentKey != null &&
+          currentKey.isNotEmpty &&
+          !candidates.contains(currentKey)) {
         candidates.add(currentKey);
       }
 
       var newIndex = -1;
       for (final key in candidates) {
         if (key.isEmpty || key == '+') continue;
-        final index = _sources.indexWhere(
-          (s) => '${s.source}+${s.id}' == key,
-        );
+        final index = _sources.indexWhere((s) => '${s.source}+${s.id}' == key);
         if (index >= 0) {
           newIndex = index;
           break;
@@ -2814,9 +2815,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     //   （Windows 端已实证同一根因；本页为 Linux/TV 共享页，一并修正。）
     //   切换提示由上层 _buildSwitchingOverlay() 叠加呈现。
     if (!_initialized || _backend == null) {
-      return Center(
-        child: TechLoadingIndicator(),
-      );
+      return Center(child: TechLoadingIndicator());
     }
     // 🔴 非 eager 的 mpv 兜底路径同样需要纹理层（例如平台判定差异时）。
     //    裸 Texture 铺满，理由同上方 eager 分支（去掉写死 1920x1080 的 FittedBox）。
@@ -2932,10 +2931,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             children: [
               IconButton(
                 onPressed: () => _exitPlayer(),
-                icon: Icon(
-                  Icons.arrow_back,
-                  color: Color(0xFFF0F0F5),
-                ),
+                icon: Icon(Icons.arrow_back, color: Color(0xFFF0F0F5)),
               ),
               SizedBox(width: AppSpacing.md),
               Expanded(
@@ -3027,7 +3023,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       LinearProgressIndicator(
                         value: _duration.inMilliseconds > 0
                             ? _buffered.inMilliseconds /
-                                _duration.inMilliseconds
+                                  _duration.inMilliseconds
                             : 0.0,
                         backgroundColor: Color(0x14FFFFFF),
                         valueColor: AlwaysStoppedAnimation<Color>(
@@ -3040,7 +3036,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         //   拽出去再弹回来（真机日志实测跨度可达 115 秒）。
                         value: _duration.inMilliseconds > 0
                             ? _displayPosition.inMilliseconds /
-                                _duration.inMilliseconds
+                                  _duration.inMilliseconds
                             : 0.0,
                         backgroundColor: Colors.transparent,
                         valueColor: AlwaysStoppedAnimation<Color>(
@@ -3053,266 +3049,302 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
             ),
             SizedBox(height: AppSpacing.md),
-            Row(
+            _buildBottomControlRow(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 播放控制栏的按钮行：按可用宽度自动单行 / 双行。
+  ///
+  /// 🔴 2026-12-10：小屏掌机（AYANEO Pocket FIT，1080x1920 @440dpi ≈ 392 逻辑宽）
+  ///   单行放不下全部功能键，右侧按钮被裁到屏幕外、根本看不到。
+  ///
+  /// ## 为什么这样实现
+  /// 用户明确要求：**焦点移动仍然只用左右键，不引入上下移动**，避免打乱既有
+  /// 焦点逻辑。因此这里只按宽度决定「摆成一行还是两行」，上下键一律不参与：
+  /// * 宽屏（**实测**单行放得下）：与改动前完全一致的单个 Row，不接管任何按键，
+  ///   行为零变化。
+  /// * 窄屏：拆成两行（播放控制 + 时间 / 功能键）。因为 Flutter 的方向遍历
+  ///   按几何位置找邻居，两行布局下在行末按右键会卡住，所以这里给按钮排了
+  ///   显式的 [FocusTraversalOrder]，并由 [_ControlRowArrowScope] 把左右键
+  ///   改成按该顺序 next / previous —— 行末右键落到下一行第一个，行首左键
+  ///   回到上一行最后一个，仍是一条纯左右通道。
+  ///
+  /// 🔴 2026-12-10 二次修正：**不能用写死的阈值判断单行能否放下**。
+  ///   首版用 `maxWidth >= 720` 判定，真机掌机横屏逻辑宽 = 1920 / 2.3375
+  ///   ≈ 821（appDensity 374），减去容器内边距 48 后可用 773 ≥ 720，被误判成
+  ///   「宽屏单行」，右侧「选集」仍被裁到屏幕外（真机截图证实）。
+  ///   现改为按 [_measureSingleRowRequiredWidth] **实测文本宽度**求单行所需宽度，
+  ///   与实际可用宽度比较，功能键数量/文案（如「ExoPlayer」）变化时自动跟随。
+  Widget _buildBottomControlRow() {
+    // 播放控制组：播放/暂停、上一集、下一集、时间。
+    final transport = <Widget>[
+      _buildControlIconButton(
+        focusNode: _playPauseFocusNode,
+        onTap: _togglePlay,
+        icon: _playing ? Icons.pause : Icons.play_arrow,
+      ),
+      SizedBox(width: AppSpacing.sm),
+      _buildControlIconButton(
+        onTap: _previousEpisode,
+        icon: Icons.skip_previous,
+      ),
+      SizedBox(width: AppSpacing.sm),
+      _buildControlIconButton(onTap: _nextEpisode, icon: Icons.skip_next),
+      SizedBox(width: AppSpacing.md),
+      Text(
+        '${_formatDuration(_displayPosition)} / ${_formatDuration(_duration)}',
+        style: TextStyle(
+          fontFamily: 'NotoSansSC',
+          fontSize: 14,
+          color: Color(0xFFF0F0F5),
+        ),
+      ),
+    ];
+
+    // 功能组：跳过、画面、后端、倍速、换源、选集。
+    final actions = <Widget>[
+      if (_currentVideoDetail.source.isNotEmpty &&
+          _currentVideoDetail.id.isNotEmpty)
+        FocusableWidget(
+          focusNode: _skipFocusNode,
+          onTap: _showSkipConfigDialog,
+          child: Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: AppSpacing.md,
+              vertical: AppSpacing.xs,
+            ),
+            decoration: BoxDecoration(
+              color: _skipConfig != null && _skipConfig!.segments.isNotEmpty
+                  ? AppColors.primaryTint
+                  : Color(0xFF1C1C2E),
+              borderRadius: BorderRadius.circular(AppRadius.md),
+              border: Border.all(color: Color(0x14FFFFFF)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                _buildControlIconButton(
-                  focusNode: _playPauseFocusNode,
-                  onTap: _togglePlay,
-                  icon: _playing ? Icons.pause : Icons.play_arrow,
-                ),
-                SizedBox(width: AppSpacing.sm),
-                _buildControlIconButton(
-                  onTap: _previousEpisode,
-                  icon: Icons.skip_previous,
-                ),
-                SizedBox(width: AppSpacing.sm),
-                _buildControlIconButton(
-                  onTap: _nextEpisode,
-                  icon: Icons.skip_next,
-                ),
-                SizedBox(width: AppSpacing.md),
+                if (_skipConfigLoading)
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: TechLoadingIndicator(size: 16, strokeWidth: 2),
+                  )
+                else
+                  Icon(
+                    Icons.skip_next,
+                    color:
+                        _skipConfig != null && _skipConfig!.segments.isNotEmpty
+                        ? AppColors.primary
+                        : Color(0xFFF0F0F5),
+                    size: 18,
+                  ),
+                SizedBox(width: AppSpacing.xs),
                 Text(
-                  '${_formatDuration(_displayPosition)} / ${_formatDuration(_duration)}',
+                  '跳过',
                   style: TextStyle(
                     fontFamily: 'NotoSansSC',
-                    fontSize: 14,
-                    color: Color(0xFFF0F0F5),
+                    fontSize: 13,
+                    color:
+                        _skipConfig != null && _skipConfig!.segments.isNotEmpty
+                        ? AppColors.primary
+                        : Color(0xFFF0F0F5),
                   ),
                 ),
-                Spacer(),
-                if (_currentVideoDetail.source.isNotEmpty &&
-                    _currentVideoDetail.id.isNotEmpty)
-                  FocusableWidget(
-                    focusNode: _skipFocusNode,
-                    onTap: _showSkipConfigDialog,
-                    child: Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                        vertical: AppSpacing.xs,
-                      ),
-                      decoration: BoxDecoration(
-                        color:
-                            _skipConfig != null &&
-                                _skipConfig!.segments.isNotEmpty
-                            ? AppColors.primaryTint
-                            : Color(0xFF1C1C2E),
-                        borderRadius: BorderRadius.circular(AppRadius.md),
-                        border: Border.all(color: Color(0x14FFFFFF)),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_skipConfigLoading)
-                            SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: TechLoadingIndicator(
-                                size: 16,
-                                strokeWidth: 2,
-                              ),
-                            )
-                          else
-                            Icon(
-                              Icons.skip_next,
-                              color:
-                                  _skipConfig != null &&
-                                      _skipConfig!.segments.isNotEmpty
-                                  ? AppColors.primary
-                                  : Color(0xFFF0F0F5),
-                              size: 18,
-                            ),
-                          SizedBox(width: AppSpacing.xs),
-                          Text(
-                            '跳过',
-                            style: TextStyle(
-                              fontFamily: 'NotoSansSC',
-                              fontSize: 13,
-                              color:
-                                  _skipConfig != null &&
-                                      _skipConfig!.segments.isNotEmpty
-                                  ? AppColors.primary
-                                  : Color(0xFFF0F0F5),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                SizedBox(width: AppSpacing.md),
-                FocusableWidget(
-                  onTap: _cycleVideoFit,
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: AppSpacing.md,
-                      vertical: AppSpacing.xs,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Color(0xFF1C1C2E),
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      border: Border.all(color: Color(0x14FFFFFF)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.aspect_ratio,
-                          color: Color(0xFFF0F0F5),
-                          size: 18,
-                        ),
-                        SizedBox(width: AppSpacing.xs),
-                        Text(
-                          _videoFitLabel(_videoFit),
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 13,
-                            color: Color(0xFFF0F0F5),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                SizedBox(width: AppSpacing.md),
-                FocusableWidget(
-                  onTap: _showPlayerBackendSelectorDialog,
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: AppSpacing.md,
-                      vertical: AppSpacing.xs,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Color(0xFF1C1C2E),
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      border: Border.all(color: Color(0x14FFFFFF)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.settings_applications,
-                          color: Color(0xFFF0F0F5),
-                          size: 18,
-                        ),
-                        SizedBox(width: AppSpacing.xs),
-                        Text(
-                          _playerBackendLabel(_currentPlayerBackend),
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 13,
-                            color: Color(0xFFF0F0F5),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                SizedBox(width: AppSpacing.md),
-                FocusableWidget(
-                  onTap: _cyclePlaybackSpeed,
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: AppSpacing.md,
-                      vertical: AppSpacing.xs,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Color(0xFF1C1C2E),
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      border: Border.all(color: Color(0x14FFFFFF)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.speed,
-                          color: Color(0xFFF0F0F5),
-                          size: 18,
-                        ),
-                        SizedBox(width: AppSpacing.xs),
-                        Text(
-                          _playbackSpeedLabel(_playbackSpeed),
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 13,
-                            color: Color(0xFFF0F0F5),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                SizedBox(width: AppSpacing.md),
-                if (_canSwitchSource)
-                  FocusableWidget(
-                    onTap: _showSourceSelectorDialog,
-                    child: Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                        vertical: AppSpacing.xs,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Color(0xFF1C1C2E),
-                        borderRadius: BorderRadius.circular(AppRadius.md),
-                        border: Border.all(color: Color(0x14FFFFFF)),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.swap_horiz,
-                            color: Color(0xFFF0F0F5),
-                            size: 18,
-                          ),
-                          SizedBox(width: AppSpacing.xs),
-                          Text(
-                            '换源',
-                            style: TextStyle(
-                              fontFamily: 'NotoSansSC',
-                              fontSize: 13,
-                              color: Color(0xFFF0F0F5),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (_canSwitchSource) SizedBox(width: AppSpacing.md),
-                if (_currentVideoDetail.episodes.length > 1)
-                  FocusableWidget(
-                    onTap: _showEpisodeSelectorDialog,
-                    child: Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                        vertical: AppSpacing.xs,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Color(0xFF1C1C2E),
-                        borderRadius: BorderRadius.circular(AppRadius.md),
-                        border: Border.all(color: Color(0x14FFFFFF)),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.list,
-                            color: Color(0xFFF0F0F5),
-                            size: 18,
-                          ),
-                          SizedBox(width: AppSpacing.xs),
-                          Text(
-                            '选集',
-                            style: TextStyle(
-                              fontFamily: 'NotoSansSC',
-                              fontSize: 13,
-                              color: Color(0xFFF0F0F5),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (_currentVideoDetail.episodes.length > 1)
-                  SizedBox(width: AppSpacing.md),
               ],
+            ),
+          ),
+        ),
+      _buildPillAction(
+        onTap: _cycleVideoFit,
+        icon: Icons.aspect_ratio,
+        label: _videoFitLabel(_videoFit),
+      ),
+      _buildPillAction(
+        onTap: _showPlayerBackendSelectorDialog,
+        icon: Icons.settings_applications,
+        label: _playerBackendLabel(_currentPlayerBackend),
+      ),
+      _buildPillAction(
+        onTap: _cyclePlaybackSpeed,
+        icon: Icons.speed,
+        label: _playbackSpeedLabel(_playbackSpeed),
+      ),
+      if (_canSwitchSource)
+        _buildPillAction(
+          onTap: _showSourceSelectorDialog,
+          icon: Icons.swap_horiz,
+          label: '换源',
+        ),
+      if (_currentVideoDetail.episodes.length > 1)
+        _buildPillAction(
+          onTap: _showEpisodeSelectorDialog,
+          icon: Icons.list,
+          label: '选集',
+        ),
+    ];
+
+    List<Widget> withGaps(List<Widget> items) {
+      final out = <Widget>[];
+      for (var i = 0; i < items.length; i++) {
+        if (i > 0) out.add(SizedBox(width: AppSpacing.md));
+        out.add(items[i]);
+      }
+      return out;
+    }
+
+    // 功能键文案（与上面 actions 的构造条件、顺序严格一致），
+    // 用于实测单行所需宽度。
+    final actionLabels = <String>[
+      if (_currentVideoDetail.source.isNotEmpty &&
+          _currentVideoDetail.id.isNotEmpty)
+        '跳过',
+      _videoFitLabel(_videoFit),
+      _playerBackendLabel(_currentPlayerBackend),
+      _playbackSpeedLabel(_playbackSpeed),
+      if (_canSwitchSource) '换源',
+      if (_currentVideoDetail.episodes.length > 1) '选集',
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxWidth;
+        final required = _measureSingleRowRequiredWidth(
+          actionLabels: actionLabels,
+          timeText:
+              '${_formatDuration(_displayPosition)} / ${_formatDuration(_duration)}',
+        );
+        final singleRow = required <= available;
+        debugPrint(
+          '控制栏布局: 可用=${available.toStringAsFixed(1)} '
+          '单行所需=${required.toStringAsFixed(1)} → '
+          '${singleRow ? '单行' : '双行'}',
+        );
+        if (singleRow) {
+          // 宽屏：保持与改动前完全一致的单行布局（功能键靠右）。
+          return Row(
+            children: [...transport, const Spacer(), ...withGaps(actions)],
+          );
+        }
+        // 窄屏：两行。第一行播放控制 + 时间，第二行功能键。
+        //
+        // ⚠️ 关键：Flutter 的方向遍历按**几何位置**找邻居，两行布局下在行末按
+        //   右键会找不到「更右边的节点」而卡住（Wrap 更糟，它是二维的）。
+        //   用户要求「焦点仍然只用左右键移动」，所以这里用
+        //   [FocusTraversalOrder] 给出显式的线性顺序，并在下面的
+        //   `_ControlRowArrowScope` 里把左右键改成按该顺序 next/previous：
+        //   行末右键自动落到下一行第一个，行首左键回到上一行最后一个。
+        //   上下键完全不参与，行为与改动前一致（宽屏分支甚至不接管按键）。
+        var order = 0.0;
+        Widget ordered(Widget child) => FocusTraversalOrder(
+          order: NumericFocusOrder(order++),
+          child: child,
+        );
+
+        return FocusTraversalGroup(
+          policy: OrderedTraversalPolicy(),
+          child: _ControlRowArrowScope(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(children: [for (final w in transport) ordered(w)]),
+                if (actions.isNotEmpty) ...[
+                  SizedBox(height: AppSpacing.sm),
+                  Wrap(
+                    spacing: AppSpacing.md,
+                    runSpacing: AppSpacing.sm,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [for (final w in actions) ordered(w)],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 实测「单行放下全部控件」所需的逻辑宽度。
+  ///
+  /// 🔴 2026-12-10 二次修正：**不能用写死的阈值**。功能键数量与文案
+  /// （「ExoPlayer」「原始比例」「选集」…）会随播放状态变化，写死阈值必然
+  /// 在某些分辨率上误判——真机掌机横屏逻辑宽 821、内边距后可用 773，
+  /// 首版阈值 720 把小屏误判成宽屏，右侧「选集」仍被裁到屏外。
+  ///
+  /// 现在用 [TextPainter] 量出每个文本的真实宽度，再按控件固定尺寸
+  /// （图标 28 / 18、内外边距、间距）累加，得到单行的真实所需宽度，
+  /// 与实际可用宽度比较 ⇒ 大屏电视照旧单行，小屏掌机自动双行。
+  double _measureSingleRowRequiredWidth({
+    required List<String> actionLabels,
+    required String timeText,
+  }) {
+    double textWidth(String text, double fontSize) {
+      if (text.isEmpty) return 0;
+      final painter = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: TextStyle(fontFamily: 'NotoSansSC', fontSize: fontSize),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width;
+      painter.dispose();
+      return width;
+    }
+
+    // 播放控制组：3 个 28px 图标 + sm*2 + md 间距 + 时间文本。
+    var width = 28.0 * 3 + AppSpacing.sm * 2 + AppSpacing.md;
+    width += textWidth(timeText, 14);
+
+    // 功能键组：每个 = 左右内边距 md*2 + 18 图标 + xs + 文本 + 2 边框。
+    var actionsWidth = 0.0;
+    for (final label in actionLabels) {
+      actionsWidth +=
+          AppSpacing.md * 2 + 18 + AppSpacing.xs + textWidth(label, 13) + 2;
+    }
+    // 功能键之间的间距（md * (n-1)）。
+    if (actionLabels.length > 1) {
+      actionsWidth += AppSpacing.md * (actionLabels.length - 1);
+    }
+
+    return width + actionsWidth;
+  }
+
+  /// 功能键胶囊按钮（图标 + 文字）。
+  Widget _buildPillAction({
+    required VoidCallback onTap,
+    required IconData icon,
+    required String label,
+  }) {
+    return FocusableWidget(
+      onTap: onTap,
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: AppSpacing.md,
+          vertical: AppSpacing.xs,
+        ),
+        decoration: BoxDecoration(
+          color: Color(0xFF1C1C2E),
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          border: Border.all(color: Color(0x14FFFFFF)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Color(0xFFF0F0F5), size: 18),
+            SizedBox(width: AppSpacing.xs),
+            Text(
+              label,
+              style: TextStyle(
+                fontFamily: 'NotoSansSC',
+                fontSize: 13,
+                color: Color(0xFFF0F0F5),
+              ),
             ),
           ],
         ),
@@ -3514,10 +3546,7 @@ class _SourceSelectorDialogState extends State<_SourceSelectorDialog> {
       backgroundColor: Color(0xFF14141F),
       title: Text(
         '切换播放源',
-        style: TextStyle(
-          fontFamily: 'NotoSansSC',
-          color: Color(0xFFF0F0F5),
-        ),
+        style: TextStyle(fontFamily: 'NotoSansSC', color: Color(0xFFF0F0F5)),
       ),
       content: FocusScope(
         child: Actions(
@@ -3528,37 +3557,37 @@ class _SourceSelectorDialogState extends State<_SourceSelectorDialog> {
             ),
           },
           child: SizedBox(
-              width: 640,
-              height: 240,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                controller: _scrollController,
-                child: Row(
-                  children: List.generate(widget.sources.length, (index) {
-                    return Padding(
-                      padding: EdgeInsets.only(
-                        right: index < widget.sources.length - 1
-                            ? AppSpacing.md
-                            : 0,
-                      ),
-                      child: _SourceSelectorCard(
-                        key: _itemKeys[index],
-                        focusNode: _focusNodes[index],
-                        autofocus: index == widget.currentIndex,
-                        source: widget.sources[index],
-                        selected: index == widget.currentIndex,
-                        rank: index + 1,
-                        formatSpeed: widget.formatSpeed,
-                        speedColor: widget.speedColor,
-                        onTap: () => widget.onSelect(index),
-                      ),
-                    );
-                  }),
-                ),
+            width: 640,
+            height: 240,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              controller: _scrollController,
+              child: Row(
+                children: List.generate(widget.sources.length, (index) {
+                  return Padding(
+                    padding: EdgeInsets.only(
+                      right: index < widget.sources.length - 1
+                          ? AppSpacing.md
+                          : 0,
+                    ),
+                    child: _SourceSelectorCard(
+                      key: _itemKeys[index],
+                      focusNode: _focusNodes[index],
+                      autofocus: index == widget.currentIndex,
+                      source: widget.sources[index],
+                      selected: index == widget.currentIndex,
+                      rank: index + 1,
+                      formatSpeed: widget.formatSpeed,
+                      speedColor: widget.speedColor,
+                      onTap: () => widget.onSelect(index),
+                    ),
+                  );
+                }),
               ),
             ),
           ),
         ),
+      ),
     );
   }
 }
@@ -3827,10 +3856,7 @@ class _EpisodeSelectorDialogState extends State<_EpisodeSelectorDialog> {
       backgroundColor: Color(0xFF14141F),
       title: Text(
         '选集',
-        style: TextStyle(
-          fontFamily: 'NotoSansSC',
-          color: Color(0xFFF0F0F5),
-        ),
+        style: TextStyle(fontFamily: 'NotoSansSC', color: Color(0xFFF0F0F5)),
       ),
       content: FocusScope(
         autofocus: true,
@@ -3853,9 +3879,7 @@ class _EpisodeSelectorDialogState extends State<_EpisodeSelectorDialog> {
                 child: Container(
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: selected
-                        ? AppColors.primaryTint
-                        : Color(0xFF1C1C2E),
+                    color: selected ? AppColors.primaryTint : Color(0xFF1C1C2E),
                     borderRadius: BorderRadius.circular(AppRadius.md),
                     border: Border.all(
                       color: selected ? AppColors.primary : Color(0x14FFFFFF),
@@ -3870,9 +3894,7 @@ class _EpisodeSelectorDialogState extends State<_EpisodeSelectorDialog> {
                       fontFamily: 'NotoSansSC',
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
-                      color: selected
-                          ? AppColors.primary
-                          : Color(0xFFF0F0F5),
+                      color: selected ? AppColors.primary : Color(0xFFF0F0F5),
                     ),
                   ),
                 ),
@@ -3881,6 +3903,58 @@ class _EpisodeSelectorDialogState extends State<_EpisodeSelectorDialog> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 把控制栏内部的**左右键**改为按 [FocusTraversalOrder] 顺序线性推进。
+///
+/// ## 为什么需要它
+/// Flutter 默认的方向遍历（`DirectionalFocusTraversalPolicyMixin.inDirection`）
+/// 是按节点在屏幕上的**几何矩形**找邻居的。小屏掌机把控制栏折成两行后：
+/// * 第一行最后一个按钮按右键，找不到「更靠右」的节点 ⇒ 焦点卡住；
+/// * 第二行第一个按钮按左键同理。
+/// 用户明确要求「焦点移动仍然采取左右移动、不采用上下」，所以不能靠上下键
+/// 跨行，只能把左右键的语义改成**按顺序前进/后退**：行末右键落到下一行第一个，
+/// 行首左键回到上一行最后一个，整体是一条线性的左右通道。
+///
+/// ## 作用范围
+/// 只包在「窄屏双行」分支上。宽屏单行分支不经过本控件，按键行为与改动前
+/// 完全一致。上下键在这里**始终返回 ignored**，仍由外层既有逻辑处理。
+class _ControlRowArrowScope extends StatelessWidget {
+  const _ControlRowArrowScope({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+          return KeyEventResult.ignored;
+        }
+        final key = event.logicalKey;
+        final isLeft = key == LogicalKeyboardKey.arrowLeft;
+        final isRight = key == LogicalKeyboardKey.arrowRight;
+        if (!isLeft && !isRight) return KeyEventResult.ignored;
+
+        // 当前焦点节点所在的作用域：用它的 policy 按顺序 next / previous。
+        final focused = FocusManager.instance.primaryFocus;
+        if (focused == null) return KeyEventResult.ignored;
+
+        // 取外层 FocusTraversalGroup 提供的 OrderedTraversalPolicy；
+        // 极端情况下取不到，就退回按阅读顺序的 next / previous。
+        final policy =
+            FocusTraversalGroup.maybeOfNode(focused) ??
+            ReadingOrderTraversalPolicy();
+        final handled = isRight
+            ? policy.next(focused)
+            : policy.previous(focused);
+        return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+      },
+      child: child,
     );
   }
 }
