@@ -12,6 +12,11 @@ on:
         required: true
         default: true
         type: boolean
+      platforms:
+        description: '构建平台选择：all（全部，默认）或逗号分隔的子集，如 tv,tvlegacy。只构建子集时，未选平台的既有 Release 资产保持不变。'
+        required: false
+        default: 'all'
+        type: string
 
 env:
   RELEASE_TAG: ${{ inputs.version }}
@@ -23,6 +28,8 @@ env:
 
 jobs:
   build-tv:
+    # 仅在选中该平台时构建（platforms 输入，默认 all = 全平台，行为与改动前一致）
+    if: ${{ inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tv,') }}
     name: Build TV APK
     runs-on: ubuntu-latest
     defaults:
@@ -96,6 +103,8 @@ jobs:
   # 它与主工程不共用工具链：Flutter 3.32.8 / Dart 3.8.1 + Gradle 8.12 + AGP 8.7.3 + JDK 21，
   # 目标是 Android 5.0+（API 21）、mpv-only。故单独成一个 job，只共用仓库级签名 secrets。
   build-tvlegacy:
+    # 仅在选中该平台时构建（platforms 输入，默认 all = 全平台，行为与改动前一致）
+    if: ${{ inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tvlegacy,') }}
     name: Build tvLegacy APK
     runs-on: ubuntu-latest
     defaults:
@@ -195,6 +204,8 @@ jobs:
           if-no-files-found: error
 
   build-mobile:
+    # 仅在选中该平台时构建（platforms 输入，默认 all = 全平台，行为与改动前一致）
+    if: ${{ inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',mobile,') }}
     name: Build Mobile APK
     runs-on: ubuntu-latest
     defaults:
@@ -265,6 +276,8 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    # 仅在选中该平台时构建（platforms 输入，默认 all = 全平台，行为与改动前一致）
+    if: ${{ inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,') }}
     name: Build Windows Portable
     runs-on: windows-latest
     defaults:
@@ -405,6 +418,8 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    # 仅在选中该平台时构建（platforms 输入，默认 all = 全平台，行为与改动前一致）
+    if: ${{ inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,') }}
     name: Build Linux AppImage
     runs-on: ubuntu-latest
     defaults:
@@ -502,7 +517,17 @@ jobs:
     #   线上只构建这五个平台；鸿蒙因 HarmonyOS SDK 为商业分发、无法在
     #   GitHub runner 上公开拉取，其构建脚本已从本 workflow 移除，
     #   鸿蒙产物（unsigned.hap 与发布版 app）一律本地构建后交付。
-    if: ${{ always() && inputs.upload-artifacts != false && needs.build-tv.result == 'success' && needs.build-tvlegacy.result == 'success' && needs.build-mobile.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' }}
+    # 🆕 2026-12-10：platforms 输入可只构建子集（如 tv,tvlegacy）。
+    #   子集模式下只要求被选中的 job 成功，未选平台的既有 Release 资产原样保留
+    #   （action-gh-release 只覆盖本次提供的同名资产），用于修一个平台后
+    #   单独重发该平台产物、避免重跑全平台。platforms=all 时行为与之前完全一致。
+    if: >-
+      ${{ always() && inputs.upload-artifacts != false
+      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tv,')) && needs.build-tv.result == 'success'
+      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',tvlegacy,')) && needs.build-tvlegacy.result == 'success'
+      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',mobile,')) && needs.build-mobile.result == 'success'
+      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')) && needs.build-windows.result == 'success'
+      && (inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,')) && needs.build-linux.result == 'success' }}
     permissions:
       contents: write
     env:
